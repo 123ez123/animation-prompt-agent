@@ -1,0 +1,4 @@
+interface:
+  display_name: "动画制作准备 Agent"
+  short_description: "原文保真、表演级估时、四项简明导演提示与资产审计"
+  default_prompt: "使用 $animation-preproduction-agent 把完整剧本制作成第一阶段审核页；戏剧目标只写状态变化，分段导演提示只写情绪、空间、必拍镜头和表演尺度。"

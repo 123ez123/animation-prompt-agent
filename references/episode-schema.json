@@ -1,0 +1,44 @@
+{
+  "project": {
+    "name": "项目名称",
+    "visual_style": ""
+  },
+  "episode": {
+    "episode_id": "EP001",
+    "project_name": "项目名称",
+    "theme": "",
+    "summary": "",
+    "director_overview": "",
+    "director_overview_edited": false,
+    "visual_style": "",
+    "target_model": "Seedance 2.0",
+    "review_status": "pending"
+  },
+  "workflow": {
+    "phase": "script_analysis",
+    "clarifications": [],
+    "pending_question": null,
+    "approvals": {
+      "preproduction": false
+    },
+    "preproduction_hash": "",
+    "preproduction_review_note": ""
+  },
+  "analysis": {
+    "scenes": [],
+    "characters": [],
+    "props": [],
+    "vehicles": [],
+    "conflict": "",
+    "emotional_arc": "",
+    "duration_assessment": "",
+    "estimated_total_duration_sec": 0,
+    "duration_method": "",
+    "animatic_validation_items": [],
+    "confirmed_facts": [],
+    "inferences": [],
+    "unknowns": []
+  },
+  "assets": [],
+  "segments": []
+}

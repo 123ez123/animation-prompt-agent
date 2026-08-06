@@ -1,0 +1,60 @@
+# 第一阶段数据模型
+
+```text
+projects/<project>/
+├─ project.json
+├─ assets/characters|locations|props|vehicles/
+└─ episodes/EP001/
+   ├─ episode.json
+   ├─ script/original.txt
+   ├─ references/
+   ├─ preproduction/exports/
+   └─ review/preproduction-editor.html
+```
+
+## episode.json 必填内容
+
+- `episode.director_overview`：AI 预写、导演可修改的整集总阐述。
+- `episode.director_overview_edited`：总阐述是否已被人工修改并保存。
+- `analysis.estimated_total_duration_sec`：与分段时长总和一致。
+- `analysis.duration_method`：表演级估时依据，不能只写“按字数”。
+- `analysis.animatic_validation_items[]`：需要用 scratch dialogue 或 animatic 复核的节拍。
+- `assets[]`：`id`、`type`、`name`、`name_edited`、`status`、`path`、`notes`；`type` 为 `character|location|prop|vehicle`。`name` 可在实时页面修改，`name_edited` 记录是否已人工改名；已上传图片路径不随名称改动，避免引用断裂。
+- `segments[]`：稳定编号、顺序、时长、完整原文、戏剧目标、起始状态、结束落点、场景、资产引用、拆分依据、时长拆解和导演执行项。
+
+## 分段核心字段
+
+```json
+{
+  "segment_id": "EP001-S001",
+  "order": 1,
+  "duration": 12,
+  "original_script_text": "逐字符保留的原文",
+  "scene": "01 小女孩家 内 日",
+  "beat_goal": "一句话总结本段结束后局势、关系或观众认知的变化",
+  "starting_state": "人物、空间和道具的起始状态",
+  "ending_beat": "可剪辑、可承接下一段的明确落点",
+  "timing_breakdown": {
+    "dialogue_sec": 2.4,
+    "pause_reaction_sec": 1.6,
+    "action_sec": 5.0,
+    "camera_transition_sec": 2.0,
+    "safety_buffer_sec": 1.0
+  },
+  "timing_method": "说明语速、停顿、动作链与镜头读取时间",
+  "timing_confidence": "medium",
+  "director_fields": {
+    "emotion_intent": "主情绪类别及一句话情绪变化",
+    "spatial_relationship": "人物前中后景、相互朝向与空间锚点",
+    "camera_must_show": "简短拍法及至少一个必拍镜头",
+    "performance_scale": "明确夸张或克制，并给一个可见控制点"
+  },
+  "director_description": "由四项字段自动合成的四行短阐述，不单独自由撰写",
+  "director_edited_fields": ["camera_must_show"],
+  "asset_ids": ["C01", "L01", "P01"],
+  "forced_split": false,
+  "split_reason": ""
+}
+```
+
+`original_script_text` 的顺序拼接结果必须与 `script/original.txt` 完全相同。项目路径统一使用正斜杠相对路径。

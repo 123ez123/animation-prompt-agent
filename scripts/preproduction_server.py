@@ -19,7 +19,6 @@ from preproduction_common import (
     compose_director_description,
     find_asset,
     load_episode,
-    parse_director_description,
     project_root,
     sync_project_asset,
     write_json_atomic,
@@ -128,7 +127,16 @@ class EditorHandler(BaseHTTPRequestHandler):
                 for segment in data.get("segments", []):
                     sid = segment.get("segment_id")
                     if sid in director_descriptions:
-                        value = parse_director_description(director_descriptions[sid])
+                        description = str(director_descriptions[sid]).strip()
+                        if not description:
+                            raise ValueError(f"{sid} 导演阐述不能为空")
+                        if description != str(segment.get("director_description", "")).strip():
+                            segment["director_description"] = description
+                            segment["director_text_edited"] = True
+                            segment["needs_regeneration"] = True
+                            segment["revision"] = int(segment.get("revision", 1)) + 1
+                            changed = True
+                        continue
                     elif sid in director_fields:
                         value = {
                             key: str(item).strip()

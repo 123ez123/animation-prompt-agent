@@ -51,8 +51,8 @@ def render(data: dict) -> str:
         chips = "".join(f"<span>{esc(aid)}</span>" for aid in segment.get("asset_ids", []))
         fields = segment.get("director_fields") or {}
         edited_fields = set(segment.get("director_edited_fields") or [])
-        description = compose_director_description(fields)
-        field_class = "director-combined saved-edited" if edited_fields else "director-combined"
+        description = str(segment.get("director_description") or compose_director_description(fields)).strip()
+        field_class = "director-combined saved-edited" if edited_fields or segment.get("director_text_edited") else "director-combined"
         field_html = f'<textarea class="{field_class}" data-director-description data-segment="{sid}">{esc(description)}</textarea>'
         split_badge = "强制拆分" if segment.get("forced_split") else "自然节拍"
         rows.append(f'''<tr><td class="script-cell">

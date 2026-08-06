@@ -20,7 +20,7 @@
 
 AI 必须先生成 `episode.director_overview`，页面表格上方不得默认留白。总阐述概括整集主题、核心冲突、情绪弧线、表演基调、视觉重点、镜头策略和声音方向。
 
-每段的 `beat_goal` 只用一句话总结状态变化，不得复制原文台词和动作。右栏只提供一个大输入框，以“情绪、空间、镜头、表演”四行集中展示 AI 预写内容，方便导演整体修改。保存时自动解析回四个 `director_fields` 并生成规范的 `director_description`；四个标题不得删除。
+每段的 `beat_goal` 只用一句话总结状态变化，不得复制原文台词和动作。右栏只提供一个大输入框，初始以“情绪、空间、镜头、表演”四行集中展示 AI 预写内容。导演可以删除标题并自由重写；保存后直接覆盖 `director_description`，设置 `director_text_edited=true`，该文本成为后续制作与导出的权威版本。`director_fields` 保留为 AI 初稿结构，不得反向覆盖导演文本。
 
 ## 资产输入
 
@@ -30,6 +30,6 @@ AI 必须先生成 `episode.director_overview`，页面表格上方不得默认�
 
 右侧导演阐述和整集总阐述输入框必须根据浏览器实际 DOM `scrollHeight` 自动增长，不按字数预估高度。双击静态 HTML 时可跳转到本地制作服务；实际上传和保存通过本地服务完成。
 
-人工修改标记保持极简：输入框内容相对当前保存值发生变化时使用黄色文字与边框；保存成功后改为绿色，并把总阐述的 `director_overview_edited` 或分段的 `director_edited_fields[]` 写入 `episode.json`，确保刷新和跨设备打开后仍可辨认。不要增加审批面板、修改标签或弹窗。
+人工修改标记保持极简：输入框内容相对当前保存值发生变化时使用黄色文字与边框；保存成功后改为绿色，并把总阐述的 `director_overview_edited`、分段的 `director_text_edited` 或资产的 `name_edited` 写入 `episode.json`，确保刷新和跨设备打开后仍可辨认。不要增加审批面板、修改标签或弹窗。
 
 实时编辑页必须提供“导出审核包（HTML + 图片）”按钮。点击时先保存当前导演阐述，再基于最新 `episode.json` 和项目资产生成并下载 ZIP；ZIP 内必须包含只读 `index.html`、`episode.json`、`manifest.json` 及所有状态为 `ready` 的原始图片。`index.html` 必须内嵌轻量图片预览，不得依赖同级资产相对路径，确保直接从压缩包打开或单独发送 HTML 时也能显示图片。静态 `file://` 编辑页不得假装支持导出。

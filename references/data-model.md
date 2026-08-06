@@ -49,7 +49,8 @@ projects/<project>/
     "camera_must_show": "简短拍法及至少一个必拍镜头",
     "performance_scale": "明确夸张或克制，并给一个可见控制点"
   },
-  "director_description": "由四项字段自动合成的四行短阐述，不单独自由撰写",
+  "director_description": "AI 初稿由四项字段合成；导演可在大输入框中自由重写，保存后作为权威执行文本",
+  "director_text_edited": true,
   "director_edited_fields": ["camera_must_show"],
   "asset_ids": ["C01", "L01", "P01"],
   "forced_split": false,

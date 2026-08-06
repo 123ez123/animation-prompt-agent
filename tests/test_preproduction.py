@@ -15,7 +15,6 @@ sys.path.insert(0, str(SCRIPTS))
 
 from project_cli import preproduction_errors  # noqa: E402
 from export_preproduction_package import export_package  # noqa: E402
-from preproduction_common import compose_director_description, parse_director_description  # noqa: E402
 from render_preproduction_editor import render  # noqa: E402
 
 
@@ -107,13 +106,12 @@ class PreproductionValidationTest(unittest.TestCase):
         page = render(changed)
         self.assertIn('class="asset-name saved-edited"', page)
 
-    def test_combined_director_box_round_trips_four_fields(self) -> None:
-        fields = self.data["segments"][0]["director_fields"]
-        self.assertEqual(parse_director_description(compose_director_description(fields)), fields)
-
-    def test_combined_director_box_requires_all_headings(self) -> None:
-        with self.assertRaisesRegex(ValueError, "四个标题"):
-            parse_director_description("情绪：紧张\n空间：门口\n镜头：近景")
+    def test_human_director_text_can_freely_override_four_line_draft(self) -> None:
+        changed = copy.deepcopy(self.data)
+        changed["segments"][0]["director_description"] = "开场压住情绪，从门口关系镜头推进到桌边，演员表演保持克制。"
+        changed["segments"][0]["director_text_edited"] = True
+        self.assertEqual(preproduction_errors(changed, self.episode_path), [])
+        self.assertIn("开场压住情绪", render(changed))
 
     def test_original_text_change_is_rejected(self) -> None:
         changed = copy.deepcopy(self.data)

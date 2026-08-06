@@ -31,24 +31,6 @@ def compose_director_description(fields: dict) -> str:
     )
 
 
-def parse_director_description(description: str) -> dict[str, str]:
-    """把合并输入框中的四行导演提示还原为结构化字段。"""
-    text = str(description).strip()
-    label_to_key = {label: key for key, label in DIRECTOR_FIELD_LABELS.items()}
-    matches = list(re.finditer(r"(?m)^(情绪|空间|镜头|表演)\s*[：:]\s*", text))
-    labels = [match.group(1) for match in matches]
-    if len(matches) != 4 or set(labels) != set(label_to_key):
-        raise ValueError("每段导演提示必须保留情绪、空间、镜头、表演四个标题")
-    fields: dict[str, str] = {}
-    for index, match in enumerate(matches):
-        end = matches[index + 1].start() if index + 1 < len(matches) else len(text)
-        value = text[match.end():end].strip()
-        if not value:
-            raise ValueError(f"导演提示“{match.group(1)}”不能为空")
-        fields[label_to_key[match.group(1)]] = value
-    return fields
-
-
 def load_episode(path: Path) -> dict:
     return json.loads(path.read_text(encoding="utf-8"))
 

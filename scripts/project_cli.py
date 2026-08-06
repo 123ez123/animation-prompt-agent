@@ -182,8 +182,9 @@ def validate_directing(
         errors.append(f"{sid} 导演阐述为空")
     else:
         descriptions.setdefault(normalize_text(description), []).append(sid)
-        if len(description) > 320:
-            errors.append(f"{sid} 导演阐述超过 320 字；四项提示应保持简短可扫描")
+        limit = 500 if segment.get("director_text_edited") else 320
+        if len(description) > limit:
+            errors.append(f"{sid} 导演阐述超过 {limit} 字；应保持简短可执行")
     fields = segment.get("director_fields")
     if not isinstance(fields, dict):
         errors.append(f"{sid} 缺少结构化 director_fields")
@@ -204,7 +205,7 @@ def validate_directing(
         f"{label}：{str(fields[key]).strip()}"
         for key, label in zip(DIRECTOR_FIELDS, ("情绪", "空间", "镜头", "表演"))
     )
-    if description and description != expected:
+    if description and not segment.get("director_text_edited") and description != expected:
         errors.append(f"{sid} director_description 必须由四项导演提示自动合成，避免字段与正文不一致")
 
 

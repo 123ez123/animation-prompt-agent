@@ -1,0 +1,252 @@
+"""AI 客户端封装 — DeepSeek LLM + Minimax Vision + Runninghub 图片生成。"""
+from __future__ import annotations
+
+import asyncio
+import json
+import time
+from pathlib import Path
+from typing import Any
+
+import httpx
+from openai import AsyncOpenAI
+
+from ..config import settings
+
+
+class LLMClient:
+    """DeepSeek LLM — OpenAI 兼容 API。"""
+
+    @property
+    def is_configured(self) -> bool:
+        return bool(settings.llm_api_key)
+
+    def _get_client(self) -> AsyncOpenAI | None:
+        if not self.is_configured:
+            return None
+        return AsyncOpenAI(
+            base_url=settings.llm_api_base,
+            api_key=settings.llm_api_key,
+        )
+
+    async def chat(
+        self,
+        messages: list[dict[str, str]],
+        model: str | None = None,
+        temperature: float = 0,
+        max_tokens: int = 8192,
+        response_format: dict[str, Any] | None = None,
+    ) -> str:
+        kwargs: dict[str, Any] = {
+            "model": model or settings.llm_model,
+            "messages": messages,
+            "temperature": temperature,
+            "max_tokens": max_tokens,
+        }
+        if response_format:
+            kwargs["response_format"] = response_format
+        client = self._get_client()
+        if client is None:
+            raise RuntimeError("LLM (DeepSeek) API Key 未配置，请在设置中填入 API Key")
+        response = await client.chat.completions.create(**kwargs)
+        msg = response.choices[0].message
+        content = msg.content or ""
+        # 推理模型（如 deepseek-reasoner / v4-flash）可能把输出放在 reasoning_content 中
+        if not content and hasattr(msg, "reasoning_content") and msg.reasoning_content:
+            content = msg.reasoning_content or ""
+        return content
+
+
+class VisionClient:
+    """Minimax Vision — 看图理解，OpenAI 兼容 API。
+
+    如果未配置 Minimax API Key，analyze_image 会返回提示文本，
+    让调用方改用 LLM 文字描述代替图片分析。
+    """
+
+    @property
+    def is_configured(self) -> bool:
+        return bool(settings.vision_api_key)
+
+    def _get_client(self) -> AsyncOpenAI | None:
+        if not self.is_configured:
+            return None
+        return AsyncOpenAI(
+            base_url=settings.vision_api_base,
+            api_key=settings.vision_api_key,
+        )
+
+    async def analyze_image(
+        self,
+        image_url: str,
+        prompt: str = "请详细描述这张图片的内容。",
+        model: str | None = None,
+    ) -> str:
+        """分析单张图片。image_url 可以是 http URL 或 base64 data URI。
+        如果 Minimax 未配置，返回空字符串（调用方应回退到 LLM 文字描述）。"""
+        if not self.is_configured:
+            return ""
+        client = self._get_client()
+        if client is None:
+            return ""
+        response = await client.chat.completions.create(
+            model=model or settings.vision_model,
+            messages=[{
+                "role": "user",
+                "content": [
+                    {"type": "image_url", "image_url": {"url": image_url}},
+                    {"type": "text", "text": prompt},
+                ],
+            }],
+            max_tokens=2048,
+        )
+        return response.choices[0].message.content or ""
+
+    async def analyze_images(
+        self,
+        image_urls: list[str],
+        prompt: str = "请详细描述这些图片的内容。",
+        model: str | None = None,
+    ) -> str:
+        """分析多张图片。如果 Minimax 未配置，返回空字符串。"""
+        if not self.is_configured:
+            return ""
+        client = self._get_client()
+        if client is None:
+            return ""
+        content: list[dict] = []
+        for url in image_urls:
+            content.append({"type": "image_url", "image_url": {"url": url}})
+        content.append({"type": "text", "text": prompt})
+
+        response = await client.chat.completions.create(
+            model=model or settings.vision_model,
+            messages=[{"role": "user", "content": content}],
+            max_tokens=2048,
+        )
+        return response.choices[0].message.content or ""
+
+
+class ImageGenClient:
+    """Runninghub 图片生成 — 异步任务 API。"""
+
+    @property
+    def is_configured(self) -> bool:
+        return bool(settings.image_api_key)
+
+    @property
+    def api_key(self) -> str:
+        return settings.image_api_key
+
+    @property
+    def base_url(self) -> str:
+        return settings.image_api_base
+
+    async def submit_task(self, endpoint: str, payload: dict[str, Any]) -> str:
+        """提交异步任务，返回 taskId。"""
+        headers = {
+            "Authorization": f"Bearer {self.api_key}",
+            "Content-Type": "application/json",
+        }
+        url = f"{self.base_url}/openapi/v2/{endpoint}"
+        async with httpx.AsyncClient(timeout=30) as client:
+            resp = await client.post(url, headers=headers, json=payload)
+            if resp.status_code >= 400:
+                detail = resp.text[:500]
+                raise RuntimeError(f"Runninghub API 返回 {resp.status_code}: {detail}")
+            data = resp.json()
+            task_id = data.get("taskId") or data.get("data", {}).get("taskId", "")
+            if not task_id:
+                raise RuntimeError(f"Runninghub 返回中未找到 taskId: {json.dumps(data, ensure_ascii=False)[:500]}")
+            return task_id
+
+    async def poll_task(
+        self,
+        task_id: str,
+        max_wait: int = 300,
+        interval: float = 3.0,
+    ) -> dict[str, Any]:
+        """轮询任务结果。"""
+        headers = {
+            "Authorization": f"Bearer {self.api_key}",
+            "Content-Type": "application/json",
+        }
+        elapsed = 0.0
+        async with httpx.AsyncClient(timeout=15) as client:
+            while elapsed < max_wait:
+                resp = await client.post(
+                    f"{self.base_url}/openapi/v2/query",
+                    headers=headers,
+                    json={"taskId": task_id},
+                )
+                resp.raise_for_status()
+                data = resp.json()
+                status = data.get("status", "")
+                if status in ("SUCCESS", "FAILED", "CANCEL"):
+                    return data
+                await asyncio.sleep(interval)
+                elapsed += interval
+        return {"status": "TIMEOUT", "errorMessage": f"任务 {task_id} 超时（{max_wait}s）"}
+
+    async def generate_image(
+        self,
+        prompt: str,
+        endpoint: str | None = None,
+        aspect_ratio: str = "16:9",
+        resolution: str = "2k",
+        extra_params: dict[str, Any] | None = None,
+    ) -> dict[str, Any]:
+        """提交文生图任务并等待完成。默认 16:9, 2K。
+        参数遵循 Runninghub 标准模型 API：prompt, resolution, aspectRatio。"""
+        ep = endpoint or settings.image_endpoint
+        if not ep:
+            raise ValueError("未配置文生图端点")
+        params: dict[str, Any] = {
+            "prompt": prompt,
+            "aspectRatio": aspect_ratio,
+            "resolution": resolution,
+        }
+        if extra_params:
+            params.update(extra_params)
+        task_id = await self.submit_task(ep, params)
+        result = await self.poll_task(task_id)
+        return {"task_id": task_id, **result}
+
+    async def generate_image_to_image(
+        self,
+        prompt: str,
+        image_urls: list[str],
+        endpoint: str | None = None,
+        aspect_ratio: str = "16:9",
+        resolution: str = "2k",
+        extra_params: dict[str, Any] | None = None,
+    ) -> dict[str, Any]:
+        """提交图生图任务并等待完成。默认 16:9, 2K。
+        参数遵循 Runninghub 标准模型 API：imageUrls (数组, ≤14), prompt, resolution, aspectRatio。"""
+        ep = endpoint or settings.image_to_image_endpoint
+        if not ep:
+            raise ValueError("未配置图生图端点")
+        params: dict[str, Any] = {
+            "imageUrls": image_urls[:14],  # API 限制最多 14 张
+            "prompt": prompt,
+            "aspectRatio": aspect_ratio,
+            "resolution": resolution,
+        }
+        if extra_params:
+            params.update(extra_params)
+        task_id = await self.submit_task(ep, params)
+        result = await self.poll_task(task_id)
+        return {"task_id": task_id, **result}
+
+    async def download_image(self, url: str, save_path: str) -> None:
+        """下载生成的图片到本地。"""
+        async with httpx.AsyncClient(timeout=60) as client:
+            resp = await client.get(url)
+            resp.raise_for_status()
+            Path(save_path).parent.mkdir(parents=True, exist_ok=True)
+            Path(save_path).write_bytes(resp.content)
+
+
+# 全局单例
+llm_client = LLMClient()
+vision_client = VisionClient()
+image_gen_client = ImageGenClient()

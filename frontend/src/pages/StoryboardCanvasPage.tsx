@@ -1,0 +1,2521 @@
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { useParams } from "react-router-dom";
+import {
+  Typography,
+  Button,
+  Spin,
+  Empty,
+  Space,
+  message,
+  Tooltip,
+  Dropdown,
+} from "antd";
+import {
+  SaveOutlined,
+  PictureOutlined,
+  ExpandOutlined,
+  AimOutlined,
+  UndoOutlined,
+  RedoOutlined,
+  ZoomInOutlined,
+  ZoomOutOutlined,
+  LockOutlined,
+  UnlockOutlined,
+  CopyOutlined,
+  DeleteOutlined,
+  ScissorOutlined,
+  FormOutlined,
+  VideoCameraOutlined,
+  FileImageOutlined,
+} from "@ant-design/icons";
+import {
+  ReactFlow,
+  ReactFlowProvider,
+  MiniMap,
+  Controls,
+  Background,
+  useNodesState,
+  useEdgesState,
+  useReactFlow,
+  applyNodeChanges,
+  applyEdgeChanges,
+  MarkerType,
+  type Node,
+  type Edge,
+  type NodeChange,
+  type EdgeChange,
+  BackgroundVariant,
+} from "@xyflow/react";
+import "@xyflow/react/dist/style.css";
+import dagre from "dagre";
+
+import {
+  getProject,
+  getDocument,
+  getStoryboard,
+  saveStoryboard,
+  renderStoryboard,
+  batchRenderStoryboard,
+  getJob,
+  uploadCanvasImage,
+} from "../api/client";
+import { resolveUrl } from "../api/utils";
+import StoryboardNode from "../components/canvas/StoryboardNode";
+import AssetNode from "../components/canvas/AssetNode";
+import TextAnnotationNode from "../components/canvas/TextAnnotationNode";
+import VideoNode from "../components/canvas/VideoNode";
+import GradientEdge from "../components/canvas/GradientEdge";
+import AssetEdge from "../components/canvas/AssetEdge";
+import ImageViewer from "../components/canvas/ImageViewer";
+
+// ── Types ──────────────────────────────────────────────
+
+interface FrameData {
+  segmentId: string;
+  scene: string;
+  duration: number;
+  preview: string;
+  imageUrl?: string;
+  status?: string;
+  order: number;
+}
+
+interface HistoryEntry {
+  nodes: Node[];
+  edges: Edge[];
+}
+
+// ── dagre layout ───────────────────────────────────────
+
+const NODE_W = 280;
+const NODE_H = 460;
+const ASSET_W = 170;
+const ASSET_H = 150;
+const ASSET_GAP = 24;
+
+/** Per-segment asset info for layout + connection. */
+interface AssetInfo {
+  id: string;
+  name: string;
+  kind?: string;
+  imageUrl?: string;
+}
+
+function dagreLayout(
+  frames: FrameData[],
+  segAssets: Map<string, AssetInfo[]>,
+): { nodes: Node[]; edges: Edge[] } {
+  const g = new dagre.graphlib.Graph();
+  g.setDefaultEdgeLabel(() => ({}));
+  g.setGraph({ rankdir: "LR", nodesep: 60, ranksep: 80 });
+
+  for (const f of frames) {
+    g.setNode(f.segmentId, { width: NODE_W, height: NODE_H });
+  }
+  for (let i = 0; i < frames.length - 1; i++) {
+    g.setEdge(frames[i].segmentId, frames[i + 1].segmentId);
+  }
+
+  dagre.layout(g);
+
+  const nodes: Node[] = [];
+  const edges: Edge[] = [];
+  const addedAssets = new Set<string>();
+
+  for (const f of frames) {
+    const pos = g.node(f.segmentId);
+    nodes.push({
+      id: f.segmentId,
+      type: "storyboardNode",
+      position: { x: pos.x - NODE_W / 2, y: pos.y - NODE_H / 2 },
+      draggable: true,
+      data: {
+        segmentId: f.segmentId,
+        scene: f.scene,
+        duration: f.duration,
+        preview: f.preview,
+        imageUrl: f.imageUrl || "",
+        status: f.status || "none",
+        assetChips: (segAssets.get(f.segmentId) || []).map((a) => ({
+          id: a.id,
+          name: a.name,
+          kind: a.kind,
+        })),
+      },
+    });
+
+    // Place asset nodes above this segment
+    const assets = segAssets.get(f.segmentId) || [];
+    if (assets.length > 0) {
+      const totalW = assets.length * ASSET_W + (assets.length - 1) * ASSET_GAP;
+      const startX = pos.x - totalW / 2;
+      assets.forEach((a, i) => {
+        if (addedAssets.has(a.id)) return; // dedup — one asset node per asset
+        addedAssets.add(a.id);
+        nodes.push({
+          id: `asset-${a.id}`,
+          type: "assetNode",
+          position: {
+            x: startX + i * (ASSET_W + ASSET_GAP),
+            y: pos.y - NODE_H / 2 - ASSET_H - 40,
+          },
+          draggable: true,
+          data: {
+            assetId: a.id,
+            name: a.name,
+            kind: a.kind,
+            imageUrl: a.imageUrl || "",
+          },
+        });
+
+        // Asset → segment edge
+        edges.push({
+          id: `ae-${a.id}-${f.segmentId}`,
+          source: `asset-${a.id}`,
+          target: f.segmentId,
+          type: "assetEdge",
+          style: { strokeDasharray: "6 4" },
+          markerEnd: {
+            type: MarkerType.ArrowClosed,
+            color: "#a78bfa",
+            width: 14,
+            height: 14,
+          },
+        });
+      });
+    }
+  }
+
+  // Segment → segment edges
+  for (let i = 0; i < frames.length - 1; i++) {
+    edges.push({
+      id: `e-${frames[i].segmentId}-${frames[i + 1].segmentId}`,
+      source: frames[i].segmentId,
+      target: frames[i + 1].segmentId,
+      type: "gradient",
+      animated: false,
+      style: { stroke: "#1a2232", strokeWidth: 1, strokeDasharray: "4 6" },
+      markerEnd: { type: MarkerType.ArrowClosed, color: "#1a2232", width: 10, height: 10 },
+    });
+  }
+
+  return { nodes, edges };
+}
+
+// ── Save debounce ─────────────────────────────────────
+
+function debouncedSave(
+  pid: string,
+  nodes: Node[],
+  edges: Edge[],
+  timerRef: React.MutableRefObject<ReturnType<typeof setTimeout> | null>,
+) {
+  if (timerRef.current) clearTimeout(timerRef.current);
+  timerRef.current = setTimeout(async () => {
+    try {
+      const payload = {
+        nodes: nodes.map((n: any) => {
+          const nodeType = n.type || "storyboardNode";
+          // Pick data fields based on node type
+          if (nodeType === "assetNode") {
+            return {
+              id: n.id, type: nodeType, position: n.position,
+              data: { assetId: n.data?.assetId, name: n.data?.name, kind: n.data?.kind, imageUrl: n.data?.imageUrl },
+            };
+          }
+          if (nodeType === "textAnnotationNode") {
+            return {
+              id: n.id, type: nodeType, position: n.position,
+              data: { text: n.data?.text, _nodeId: n.data?._nodeId || n.id },
+            };
+          }
+          if (nodeType === "videoNode") {
+            return {
+              id: n.id, type: nodeType, position: n.position,
+              data: { segmentId: n.data?.segmentId, scene: n.data?.scene, duration: n.data?.duration, prompt: n.data?.prompt, videoUrl: n.data?.videoUrl, status: n.data?.status },
+            };
+          }
+          // storyboardNode (default)
+          return {
+            id: n.id, type: nodeType, position: n.position,
+            data: { segmentId: n.data?.segmentId, scene: n.data?.scene, duration: n.data?.duration, preview: n.data?.preview, imageUrl: n.data?.imageUrl, status: n.data?.status, assetChips: n.data?.assetChips, renderJobId: n.data?.renderJobId },
+          };
+        }),
+        edges: edges.map((e) => ({
+          id: e.id,
+          source: e.source,
+          target: e.target,
+          type: e.type || "gradient",
+          animated: e.animated,
+          style: e.style,
+          markerEnd: e.markerEnd,
+        })),
+      };
+      await saveStoryboard(pid, payload);
+    } catch {
+      // silent
+    }
+  }, 2000);
+}
+
+// ── Inner canvas component (needs ReactFlowProvider context) ──
+
+const nodeTypes = { storyboardNode: StoryboardNode, assetNode: AssetNode, textAnnotationNode: TextAnnotationNode, videoNode: VideoNode };
+const edgeTypes = { gradient: GradientEdge, assetEdge: AssetEdge };
+
+const defaultEdgeOptions = {
+  type: "gradient",
+  animated: false,
+  style: { stroke: "#1a2232", strokeWidth: 1, strokeDasharray: "4 6" },
+  markerEnd: { type: MarkerType.ArrowClosed, color: "#1a2232", width: 10, height: 10 } as const,
+};
+
+interface InnerCanvasProps {
+  pid: string;
+  frames: FrameData[];
+  initialNodes: Node[];
+  initialEdges: Edge[];
+  renderingJobs: Set<string>;
+  onRender: (segmentId: string, prompt: string, model?: string) => void;
+  onLayoutChange: (nodes: Node[], edges: Edge[]) => void;
+  // Undo/redo
+  history: HistoryEntry[];
+  historyIndex: number;
+  onUndo: () => void;
+  onRedo: () => void;
+  canUndo: boolean;
+  canRedo: boolean;
+  // Batch render
+  onBatchRender: () => void;
+  batchRendering: boolean;
+  batchTotal: number;
+  batchDone: number;
+  // Save debounce timer ref (shared between page & InnerCanvas)
+  saveTimerRef: React.MutableRefObject<ReturnType<typeof setTimeout> | null>;
+  nodesVersion: number;
+}
+
+function InnerCanvas({
+  pid,
+  frames,
+  initialNodes,
+  initialEdges,
+  renderingJobs,
+  onRender,
+  onLayoutChange,
+  history,
+  historyIndex,
+  onUndo,
+  onRedo,
+  canUndo,
+  canRedo,
+  onBatchRender,
+  batchRendering,
+  batchTotal,
+  batchDone,
+  saveTimerRef,
+  nodesVersion,
+}: InnerCanvasProps) {
+  const [nodes, setNodes, onNodesChangeRaw] = useNodesState(initialNodes);
+  const [edges, setEdges, onEdgesChangeRaw] = useEdgesState(initialEdges);
+  const { fitView, setCenter, zoomIn, zoomOut, getZoom } = useReactFlow();
+  const [zoomLevel, setZoomLevel] = useState(100);
+
+  // ── Clipboard for copy/paste ──
+  const clipboardRef = useRef<Node[]>([]);
+
+  // ── Canvas lock ──
+  const [isLocked, setIsLocked] = useState(false);
+
+  // ── Insert-node popover ──
+  const [insertMenu, setInsertMenu] = useState<{ x: number; y: number } | null>(null);
+  const closeInsertMenu = useCallback(() => setInsertMenu(null), []);
+
+  // ── Shortcuts panel ──
+  const [shortcutsOpen, setShortcutsOpen] = useState(false);
+
+  // ── Image viewer state ──
+  const [viewerOpen, setViewerOpen] = useState(false);
+  const [viewerIndex, setViewerIndex] = useState(0);
+  const viewerImages = useMemo(
+    () =>
+      nodes
+        .filter((n: any) => n.type !== "assetNode")
+        .map((n: any) => ({
+          src: n.data?.imageUrl || "",
+          label: n.data?.segmentId || n.id,
+        }))
+        .filter((img) => img.src),
+    [nodes],
+  );
+
+  const handleImageClick = useCallback(
+    (imageUrl: string, label: string) => {
+      const idx = viewerImages.findIndex((img) => img.src === imageUrl);
+      setViewerIndex(idx >= 0 ? idx : 0);
+      setViewerOpen(true);
+    },
+    [viewerImages],
+  );
+
+  // ── Context menu state ──
+  const [ctxMenu, setCtxMenu] = useState<{
+    x: number;
+    y: number;
+    nodeId?: string;
+    edgeId?: string;
+  } | null>(null);
+  const closeCtxMenu = useCallback(() => setCtxMenu(null), []);
+
+  // ── Track zoom ──
+  useEffect(() => {
+    const timer = setInterval(() => {
+      setZoomLevel(Math.round(getZoom() * 100));
+    }, 200);
+    return () => clearInterval(timer);
+  }, [getZoom]);
+
+  // ── Re-sync only on explicit version bump (render completion / page load) ──
+  // Does NOT trigger on drag → avoids fighting with onNodesChange
+  useEffect(() => {
+    setNodes(initialNodes);
+    setEdges(initialEdges);
+  }, [nodesVersion]); // eslint-disable-line react-hooks/exhaustive-deps
+
+  // ── Magnetic snap threshold (px) ──
+  const SNAP = 10;
+
+  // ── Node/edge changes with auto-save + magnetic snap ──
+  const onNodesChange = useCallback(
+    (changes: NodeChange[]) => {
+      setNodes((nds) => {
+        // Apply magnetic snap to position changes
+        const snapped = changes.map((ch) => {
+          if (ch.type === "position" && ch.position && ch.dragging) {
+            let { x, y } = ch.position;
+            for (const other of nds) {
+              if (other.id === ch.id) continue;
+              const r = other.type === "assetNode" ? { w: ASSET_W, h: ASSET_H } : { w: NODE_W, h: NODE_H };
+              const edges_other = {
+                left: other.position.x,
+                right: other.position.x + r.w,
+                top: other.position.y,
+                bottom: other.position.y + r.h,
+              };
+              const r2 = ch.type === "position" ? { w: NODE_W, h: NODE_H } : { w: NODE_W, h: NODE_H };
+              const myR = ch.type === "position" ? NODE_W : NODE_W;
+              const myH = ch.type === "position" ? NODE_H : NODE_H;
+              // Snap left edge
+              if (Math.abs(x - edges_other.left) < SNAP) x = edges_other.left;
+              if (Math.abs(x + myR - edges_other.left) < SNAP) x = edges_other.left - myR;
+              // Snap right edge
+              if (Math.abs(x - edges_other.right) < SNAP) x = edges_other.right;
+              if (Math.abs(x + myR - edges_other.right) < SNAP) x = edges_other.right - myR;
+              // Snap top edge
+              if (Math.abs(y - edges_other.top) < SNAP) y = edges_other.top;
+              if (Math.abs(y + myH - edges_other.top) < SNAP) y = edges_other.top - myH;
+              // Snap bottom edge
+              if (Math.abs(y - edges_other.bottom) < SNAP) y = edges_other.bottom;
+              if (Math.abs(y + myH - edges_other.bottom) < SNAP) y = edges_other.bottom - myH;
+              // Snap center lines
+              const cx = edges_other.left + r.w / 2;
+              const cy = edges_other.top + r.h / 2;
+              if (Math.abs(x + myR / 2 - cx) < SNAP) x = cx - myR / 2;
+              if (Math.abs(y + myH / 2 - cy) < SNAP) y = cy - myH / 2;
+            }
+            return { ...ch, position: { x, y } };
+          }
+          return ch;
+        });
+        const next = applyNodeChanges(snapped, nds);
+        onLayoutChange(next, edges);
+        if (pid) debouncedSave(pid, next, edges, saveTimerRef);
+        return next;
+      });
+    },
+    [pid, edges, onLayoutChange, setNodes],
+  );
+
+  const onEdgesChange = useCallback(
+    (changes: EdgeChange[]) => {
+      setEdges((eds) => {
+        const next = applyEdgeChanges(changes, eds);
+        return next;
+      });
+    },
+    [setEdges],
+  );
+
+  // ── Delete handler (clean up edges too) ──
+  const handleNodesDelete = useCallback(
+    (deleted: Node[]) => {
+      const deletedIds = new Set(deleted.map((n) => n.id));
+      setEdges((eds) => eds.filter((e) => !deletedIds.has(e.source) && !deletedIds.has(e.target)));
+      if (pid) {
+        const remaining = nodes.filter((n) => !deletedIds.has(n.id));
+        debouncedSave(pid, remaining, edges.filter((e) => !deletedIds.has(e.source) && !deletedIds.has(e.target)), saveTimerRef);
+      }
+    },
+    [pid, nodes, edges, saveTimerRef],
+  );
+
+  // ── Copy / Paste ──
+  const handleCopy = useCallback(() => {
+    const selected = nodes.filter((n) => n.selected);
+    if (selected.length > 0) {
+      clipboardRef.current = selected.map((n) => JSON.parse(JSON.stringify(n)));
+      message.success(`已复制 ${selected.length} 个节点`);
+    }
+  }, [nodes]);
+
+  const handlePaste = useCallback(() => {
+    if (clipboardRef.current.length === 0) return;
+    const pasted = clipboardRef.current.map((n, i) => {
+      const newId = `${n.id}-copy-${Date.now()}-${i}`;
+      const offsetX = 40 * (i + 1);
+      const offsetY = 40 * (i + 1);
+      // Rewire edge references
+      const oldToNew = new Map<string, string>();
+      clipboardRef.current.forEach((cn, ci) => {
+        oldToNew.set(cn.id, `${cn.id}-copy-${Date.now()}-${ci}`);
+      });
+      return {
+        ...n,
+        id: newId,
+        selected: false,
+        position: { x: n.position.x + offsetX, y: n.position.y + offsetY },
+        data: {
+          ...(n.data as Record<string, unknown>),
+          segmentId: (n.type === "storyboardNode" || n.type === "videoNode") ? newId : (n.data as any)?.segmentId,
+          assetId: n.type === "assetNode" ? (n.data as any)?.assetId : undefined,
+          _nodeId: n.type === "textAnnotationNode" ? newId : (n.data as any)?._nodeId,
+        },
+      };
+    });
+    setNodes((nds) => {
+      const updated = [...nds.map((n) => ({ ...n, selected: false })), ...pasted];
+      onLayoutChange(updated, edges);
+      if (pid) debouncedSave(pid, updated, edges, saveTimerRef);
+      return updated;
+    });
+    clipboardRef.current = pasted;
+    message.success(`已粘贴 ${pasted.length} 个节点`);
+  }, [edges, pid, onLayoutChange, saveTimerRef, setNodes]);
+
+  // ── Alt+drag duplicate ──
+  const altCloneRef = useRef<Node | null>(null);
+  const handleNodeDragStart = useCallback(
+    (_e: any, node: Node) => {
+      const evt = _e as MouseEvent | TouchEvent;
+      if (evt && "altKey" in evt && evt.altKey) {
+        altCloneRef.current = node;
+      }
+    },
+    [],
+  );
+
+  const handleNodeDragStop = useCallback(
+    (_e: any, node: Node) => {
+      if (!altCloneRef.current) return;
+      const original = altCloneRef.current;
+      altCloneRef.current = null;
+      // Create clone at original position (the dragged node stayed there via Alt key)
+      const clonedId = `${original.id}-altclone-${Date.now()}`;
+      const cloned: Node = {
+        ...JSON.parse(JSON.stringify(original)),
+        id: clonedId,
+        selected: false,
+        position: { x: original.position.x + 50, y: original.position.y + 50 },
+        data: {
+          ...(original.data as Record<string, unknown>),
+          segmentId: (original.type === "storyboardNode" || original.type === "videoNode") ? clonedId : (original.data as any)?.segmentId,
+          assetId: original.type === "assetNode" ? (original.data as any)?.assetId : undefined,
+          _nodeId: original.type === "textAnnotationNode" ? clonedId : (original.data as any)?._nodeId,
+        },
+      };
+      setNodes((nds) => {
+        const updated = [...nds, cloned];
+        onLayoutChange(updated, edges);
+        if (pid) debouncedSave(pid, updated, edges, saveTimerRef);
+        return updated;
+      });
+    },
+    [edges, pid, onLayoutChange, saveTimerRef, setNodes],
+  );
+
+  // ── Inject callbacks into node data (storyboard nodes only) ──
+  const nodesWithCallbacks = useMemo(
+    () =>
+      nodes.map((n) => {
+        if (n.type !== "storyboardNode") return n;
+        return {
+          ...n,
+          data: {
+            ...(n.data as Record<string, unknown>),
+            onRender,
+            isRendering: renderingJobs.has(n.id),
+            onImageClick: handleImageClick,
+          },
+        };
+      }),
+    [nodes, onRender, renderingJobs, handleImageClick],
+  );
+
+  // ── Context menu items ──
+  const ctxMenuItems = useMemo(() => {
+    const items: any[] = [];
+    const nodeData = ctxMenu?.nodeId
+      ? (nodes.find((n) => n.id === ctxMenu.nodeId)?.data as Record<string, any> | undefined)
+      : undefined;
+
+    // ── Edge context menu ──
+    if (ctxMenu?.edgeId) {
+      items.push({
+        key: "delete-edge",
+        label: "删除连线",
+        icon: <DeleteOutlined />,
+        danger: true,
+        onClick: () => {
+          setEdges((eds) => eds.filter((e) => e.id !== ctxMenu.edgeId));
+          closeCtxMenu();
+        },
+      });
+      return items;
+    }
+
+    if (ctxMenu?.nodeId && nodeData) {
+      const isStoryboard = nodes.find((n) => n.id === ctxMenu.nodeId)?.type === "storyboardNode";
+      if (isStoryboard) {
+        items.push({
+          key: "render",
+          label: nodeData.imageUrl ? "🔄 重新生成构图" : "🎬 生成构图",
+          icon: <PictureOutlined />,
+          onClick: () => {
+            onRender(ctxMenu.nodeId!, nodeData.preview || "");
+            closeCtxMenu();
+          },
+        });
+        items.push({ type: "divider" as const });
+      }
+      items.push({
+        key: "copy",
+        label: "复制节点",
+        icon: <CopyOutlined />,
+        onClick: () => {
+          // Select only this node, then copy
+          setNodes((nds) => nds.map((n) => ({ ...n, selected: n.id === ctxMenu.nodeId })));
+          setTimeout(() => {
+            handleCopy();
+            closeCtxMenu();
+          }, 50);
+        },
+      });
+      items.push({
+        key: "duplicate",
+        label: "原地克隆 Ctrl+D",
+        icon: <ScissorOutlined />,
+        onClick: () => {
+          setNodes((nds) => nds.map((n) => ({ ...n, selected: n.id === ctxMenu.nodeId })));
+          setTimeout(() => {
+            handleCopy();
+            handlePaste();
+            closeCtxMenu();
+          }, 50);
+        },
+      });
+      items.push({
+        key: "delete",
+        label: "删除节点 Del",
+        icon: <DeleteOutlined />,
+        danger: true,
+        onClick: () => {
+          const target = nodes.find((n) => n.id === ctxMenu.nodeId);
+          if (target) {
+            handleNodesDelete([target]);
+            setNodes((nds) => nds.filter((n) => n.id !== ctxMenu.nodeId));
+          }
+          closeCtxMenu();
+        },
+      });
+      items.push({ type: "divider" as const });
+      items.push({
+        key: "focus",
+        label: "定位到此节点",
+        icon: <AimOutlined />,
+        onClick: () => {
+          const node = nodes.find((n) => n.id === ctxMenu.nodeId);
+          if (node) {
+            setCenter(node.position.x + NODE_W / 2, node.position.y + NODE_H / 2, {
+              zoom: 1.2,
+              duration: 400,
+            });
+          }
+          closeCtxMenu();
+        },
+      });
+    } else {
+      items.push({
+        key: "paste",
+        label: `粘贴 (${clipboardRef.current.length || 0}) Ctrl+V`,
+        icon: <CopyOutlined />,
+        disabled: clipboardRef.current.length === 0,
+        onClick: () => { handlePaste(); closeCtxMenu(); },
+      });
+      const hasSelection = nodes.some((n) => n.selected);
+      if (hasSelection) {
+        items.push({
+          key: "fit-selection",
+          label: "适应选中节点",
+          icon: <AimOutlined />,
+          onClick: () => {
+            fitView({ padding: 0.2, duration: 400, nodes: nodes.filter((n) => n.selected) });
+            closeCtxMenu();
+          },
+        });
+      }
+      items.push({ type: "divider" as const });
+      items.push({
+        key: "fit",
+        label: "适应全部画布 Ctrl+0",
+        icon: <ExpandOutlined />,
+        onClick: () => {
+          fitView({ padding: 0.15, duration: 400 });
+          closeCtxMenu();
+        },
+      });
+      items.push({
+        key: "save",
+        label: "保存布局",
+        icon: <SaveOutlined />,
+        onClick: () => {
+          if (pid) debouncedSave(pid, nodes, edges, saveTimerRef);
+          message.success("画布局已保存");
+          closeCtxMenu();
+        },
+      });
+      items.push({ type: "divider" as const });
+      items.push({
+        key: "lock",
+        label: isLocked ? "🔓 解锁画布" : "🔒 锁定画布",
+        icon: isLocked ? <UnlockOutlined /> : <LockOutlined />,
+        onClick: () => {
+          setIsLocked(!isLocked);
+          message.info(isLocked ? "画布已解锁" : "画布已锁定（禁止拖拽/编辑）");
+          closeCtxMenu();
+        },
+      });
+    }
+    return items;
+  }, [ctxMenu, nodes, edges, pid, fitView, setCenter, onRender, closeCtxMenu]);
+
+  // ── Pane context menu ──
+  const handlePaneContextMenu = useCallback(
+    (event: MouseEvent | React.MouseEvent) => {
+      event.preventDefault();
+      setCtxMenu({ x: (event as MouseEvent).clientX, y: (event as MouseEvent).clientY });
+    },
+    [],
+  );
+
+  // ── Edge context menu ──
+  const handleEdgeContextMenu = useCallback(
+    (event: MouseEvent | React.MouseEvent, edge: Edge) => {
+      event.preventDefault();
+      setCtxMenu({ x: (event as MouseEvent).clientX, y: (event as MouseEvent).clientY, edgeId: edge.id });
+    },
+    [],
+  );
+
+  // ── Drop external files onto canvas ──
+  const handleDrop = useCallback(
+    async (event: React.DragEvent) => {
+      event.preventDefault();
+      const files = Array.from(event.dataTransfer.files).filter(
+        (f) => f.type.startsWith("image/"),
+      );
+      if (files.length === 0) return;
+
+      const wp = document.querySelector(".react-flow__viewport") as HTMLElement;
+      const rfRect = (wp?.parentElement as HTMLElement)?.getBoundingClientRect();
+      const transform = wp?.style.transform || "";
+      const scaleMatch = transform.match(/scale\(([^)]+)\)/);
+      const scale = scaleMatch ? parseFloat(scaleMatch[1]) : 1;
+      const translateMatch = transform.match(/translate\(([^,]+),\s*([^)]+)\)/);
+      const tx = translateMatch ? parseFloat(translateMatch[1]) : 0;
+      const ty = translateMatch ? parseFloat(translateMatch[2]) : 0;
+      const canvasX = (event.clientX - (rfRect?.left || 0) - tx) / scale;
+      const canvasY = (event.clientY - (rfRect?.top || 0) - ty) / scale;
+
+      message.loading({ content: `正在上传 ${files.length} 个文件...`, key: "drop-upload", duration: 0 });
+
+      const results: Array<{ name: string; url: string }> = [];
+      for (const file of files) {
+        try {
+          const res = await uploadCanvasImage(pid!, file);
+          results.push({ name: file.name, url: res.url });
+        } catch {
+          message.error(`${file.name} 上传失败`);
+        }
+      }
+
+      message.destroy("drop-upload");
+
+      if (results.length === 0) return;
+
+      const newNodes: Node[] = [];
+      results.forEach((r, i) => {
+        const assetId = `drop-${Date.now()}-${i}`;
+        const nodeId = `asset-${assetId}`;
+        newNodes.push({
+          id: nodeId,
+          type: "assetNode",
+          position: {
+            x: canvasX + i * (ASSET_W + 16) - ASSET_W / 2,
+            y: canvasY - ASSET_H / 2,
+          },
+          draggable: true,
+          data: {
+            assetId,
+            name: r.name.replace(/\.[^.]+$/, "").slice(0, 20),
+            kind: "other",
+            imageUrl: r.url,
+          },
+        });
+      });
+
+      setNodes((nds) => {
+        const updated = [...nds, ...newNodes];
+        onLayoutChange(updated, edges);
+        if (pid) debouncedSave(pid, updated, edges, saveTimerRef);
+        return updated;
+      });
+      message.success(`已添加 ${results.length} 个资源节点（已保存到项目目录）`);
+    },
+    [pid, edges, onLayoutChange, saveTimerRef, setNodes],
+  );
+
+  const handleDragOver = useCallback((event: React.DragEvent) => {
+    event.preventDefault();
+    event.dataTransfer.dropEffect = "copy";
+  }, []);
+
+  // ── Keyboard shortcuts ──
+  const onKeyDown = useCallback(
+    (e: React.KeyboardEvent) => {
+      // Undo/Redo
+      if ((e.metaKey || e.ctrlKey) && e.key === "z") {
+        e.preventDefault();
+        if (e.shiftKey) onRedo();
+        else onUndo();
+        return;
+      }
+      if ((e.metaKey || e.ctrlKey) && e.key === "y") {
+        e.preventDefault();
+        onRedo();
+        return;
+      }
+      // Copy
+      if ((e.metaKey || e.ctrlKey) && e.key === "c") {
+        // Don't intercept if text is being selected in an input
+        if ((e.target as HTMLElement)?.tagName === "INPUT" || (e.target as HTMLElement)?.tagName === "TEXTAREA") return;
+        e.preventDefault();
+        handleCopy();
+        return;
+      }
+      // Paste
+      if ((e.metaKey || e.ctrlKey) && e.key === "v") {
+        if ((e.target as HTMLElement)?.tagName === "INPUT" || (e.target as HTMLElement)?.tagName === "TEXTAREA") return;
+        e.preventDefault();
+        handlePaste();
+        return;
+      }
+      // Duplicate (Ctrl+D)
+      if ((e.metaKey || e.ctrlKey) && e.key === "d") {
+        if ((e.target as HTMLElement)?.tagName === "INPUT" || (e.target as HTMLElement)?.tagName === "TEXTAREA") return;
+        e.preventDefault();
+        handleCopy();
+        handlePaste();
+        return;
+      }
+      // Shortcuts panel
+      if (e.key === "?") {
+        if ((e.target as HTMLElement)?.tagName === "INPUT" || (e.target as HTMLElement)?.tagName === "TEXTAREA") return;
+        e.preventDefault();
+        setShortcutsOpen((v) => !v);
+        return;
+      }
+      // Fit view
+      if ((e.metaKey || e.ctrlKey) && e.key === "0") {
+        e.preventDefault();
+        fitView({ padding: 0.15, duration: 400 });
+        return;
+      }
+      // Delete
+      if (e.key === "Delete" || e.key === "Backspace") {
+        if ((e.target as HTMLElement)?.tagName === "INPUT" || (e.target as HTMLElement)?.tagName === "TEXTAREA") return;
+        const selectedNodes = nodes.filter((n) => n.selected);
+        const selectedEdges = edges.filter((ed) => ed.selected);
+        if (selectedNodes.length > 0 || selectedEdges.length > 0) {
+          e.preventDefault();
+          if (selectedNodes.length > 0) handleNodesDelete(selectedNodes);
+          if (selectedEdges.length > 0) {
+            setEdges((eds) => eds.filter((ed) => !selectedEdges.some((s) => s.id === ed.id)));
+          }
+        }
+      }
+    },
+    [onUndo, onRedo, fitView, handleCopy, handlePaste, handleNodesDelete, nodes],
+  );
+
+  return (
+    <div style={{ width: "100%", height: "100%", position: "relative" }} onKeyDown={onKeyDown} tabIndex={0}>
+      <ReactFlow
+        nodes={nodesWithCallbacks}
+        edges={edges}
+        onNodesChange={onNodesChange}
+        onEdgesChange={onEdgesChange}
+        onNodesDelete={handleNodesDelete}
+        nodeTypes={nodeTypes}
+        edgeTypes={edgeTypes}
+        defaultEdgeOptions={defaultEdgeOptions}
+        snapToGrid
+        snapGrid={[20, 20]}
+        fitView
+        fitViewOptions={{ padding: 0.15 }}
+        deleteKeyCode={isLocked ? null : ["Backspace", "Delete"]}
+        multiSelectionKeyCode="Shift"
+        selectionOnDrag={!isLocked}
+        panOnScroll
+        panOnDrag={[1]}  // middle-click pan
+        minZoom={0.08}
+        maxZoom={3}
+        nodesDraggable={!isLocked}
+        nodesConnectable={!isLocked}
+        elementsSelectable={!isLocked}
+        onNodeDragStart={handleNodeDragStart}
+        onNodeDragStop={handleNodeDragStop}
+        onPaneContextMenu={handlePaneContextMenu}
+        onEdgeContextMenu={handleEdgeContextMenu}
+        onDrop={handleDrop}
+        onDragOver={handleDragOver}
+        onlyRenderVisibleElements
+        onDoubleClick={(event: React.MouseEvent) => {
+          // Double-click empty canvas → open insert menu
+          setInsertMenu({ x: (event as unknown as MouseEvent).clientX, y: (event as unknown as MouseEvent).clientY });
+        }}
+        proOptions={{ hideAttribution: true }}
+      >
+        <MiniMap
+          nodeStrokeColor="#303947"
+          nodeColor="#1e2d42"
+          maskColor="rgba(0,0,0,0.65)"
+          style={{
+            background: "#0f1319",
+            border: "1px solid #1e293b",
+            borderRadius: 8,
+          }}
+          pannable
+          zoomable
+        />
+        <Controls
+          showInteractive={false}
+          style={{
+            background: "#141921",
+            border: "1px solid #1e293b",
+            borderRadius: 8,
+          }}
+        />
+        <Background
+          variant={BackgroundVariant.Dots}
+          color="#1e293b"
+          gap={24}
+          size={1}
+        />
+      </ReactFlow>
+
+      {/* ── Left floating node palette ── */}
+      <div
+        className="canvas-node-palette"
+        style={{
+          position: "absolute",
+          top: 12,
+          left: 12,
+          zIndex: 10,
+          display: "flex",
+          flexDirection: "column",
+          gap: 4,
+          background: "rgba(15,19,25,0.92)",
+          backdropFilter: "blur(16px)",
+          WebkitBackdropFilter: "blur(16px)",
+          border: "1px solid rgba(30,41,59,0.7)",
+          borderRadius: 10,
+          padding: "4px",
+          boxShadow: "0 4px 20px rgba(0,0,0,0.5)",
+        }}
+      >
+        <div style={{ fontSize: 9, color: "#475569", textAlign: "center", padding: "2px 0", fontWeight: 600, letterSpacing: "0.05em" }}>
+          新建节点
+        </div>
+
+        {/* ── Storyboard / AI Image ── */}
+        <Tooltip title="AI 生成构图 (分镜节点)" placement="right">
+          <button
+            onClick={() => {
+              const id = `shot-${Date.now()}`;
+              const newNode: Node = {
+                id,
+                type: "storyboardNode",
+                position: {
+                  x: (Math.random() - 0.5) * 200 + 200,
+                  y: (Math.random() - 0.5) * 100 + 200,
+                },
+                draggable: true,
+                data: {
+                  segmentId: id,
+                  scene: "手动添加",
+                  duration: 0,
+                  preview: "",
+                  imageUrl: "",
+                  status: "none",
+                  assetChips: [],
+                },
+              };
+              setNodes((nds) => {
+                const updated = [...nds, newNode];
+                onLayoutChange(updated, edges);
+                if (pid) debouncedSave(pid, updated, edges, saveTimerRef);
+                return updated;
+              });
+            }}
+            style={{
+              width: 36, height: 36, borderRadius: 8, border: "none",
+              background: "rgba(112,167,255,0.08)", color: "#70a7ff",
+              cursor: "pointer", display: "flex", alignItems: "center",
+              justifyContent: "center", fontSize: 16, transition: "all 0.15s",
+            }}
+            onMouseEnter={(e) => (e.currentTarget.style.background = "rgba(112,167,255,0.18)")}
+            onMouseLeave={(e) => (e.currentTarget.style.background = "rgba(112,167,255,0.08)")}
+          >
+            <PictureOutlined />
+          </button>
+        </Tooltip>
+
+        {/* ── Reference Image ── */}
+        <Tooltip title="添加参考图片" placement="right">
+          <button
+            onClick={() => {
+              const id = `img-${Date.now()}`;
+              const newNode: Node = {
+                id,
+                type: "assetNode",
+                position: {
+                  x: (Math.random() - 0.5) * 200 + 200,
+                  y: (Math.random() - 0.5) * 100 + 200,
+                },
+                draggable: true,
+                data: {
+                  assetId: id,
+                  name: "参考图片",
+                  kind: "other",
+                  imageUrl: "",
+                },
+              };
+              setNodes((nds) => {
+                const updated = [...nds, newNode];
+                onLayoutChange(updated, edges);
+                if (pid) debouncedSave(pid, updated, edges, saveTimerRef);
+                return updated;
+              });
+            }}
+            style={{
+              width: 36, height: 36, borderRadius: 8, border: "none",
+              background: "rgba(74,222,128,0.08)", color: "#4ade80",
+              cursor: "pointer", display: "flex", alignItems: "center",
+              justifyContent: "center", fontSize: 16, transition: "all 0.15s",
+            }}
+            onMouseEnter={(e) => (e.currentTarget.style.background = "rgba(74,222,128,0.18)")}
+            onMouseLeave={(e) => (e.currentTarget.style.background = "rgba(74,222,128,0.08)")}
+          >
+            <FileImageOutlined />
+          </button>
+        </Tooltip>
+
+        {/* ── Video ── */}
+        <Tooltip title="添加视频节点" placement="right">
+          <button
+            onClick={() => {
+              const id = `vid-${Date.now()}`;
+              const newNode: Node = {
+                id,
+                type: "videoNode",
+                position: {
+                  x: (Math.random() - 0.5) * 200 + 200,
+                  y: (Math.random() - 0.5) * 100 + 200,
+                },
+                draggable: true,
+                data: {
+                  segmentId: id,
+                  scene: "视频片段",
+                  duration: 0,
+                  prompt: "",
+                  videoUrl: "",
+                  status: "none",
+                },
+              };
+              setNodes((nds) => {
+                const updated = [...nds, newNode];
+                onLayoutChange(updated, edges);
+                if (pid) debouncedSave(pid, updated, edges, saveTimerRef);
+                return updated;
+              });
+            }}
+            style={{
+              width: 36, height: 36, borderRadius: 8, border: "none",
+              background: "rgba(167,139,250,0.08)", color: "#a78bfa",
+              cursor: "pointer", display: "flex", alignItems: "center",
+              justifyContent: "center", fontSize: 16, transition: "all 0.15s",
+            }}
+            onMouseEnter={(e) => (e.currentTarget.style.background = "rgba(167,139,250,0.18)")}
+            onMouseLeave={(e) => (e.currentTarget.style.background = "rgba(167,139,250,0.08)")}
+          >
+            <VideoCameraOutlined />
+          </button>
+        </Tooltip>
+
+        {/* ── Text Annotation ── */}
+        <Tooltip title="添加文字批注" placement="right">
+          <button
+            onClick={() => {
+              const id = `note-${Date.now()}`;
+              const newNode: Node = {
+                id,
+                type: "textAnnotationNode",
+                position: {
+                  x: (Math.random() - 0.5) * 200 + 200,
+                  y: (Math.random() - 0.5) * 100 + 200,
+                },
+                draggable: true,
+                data: {
+                  text: "",
+                  _nodeId: id,
+                },
+              };
+              setNodes((nds) => {
+                const updated = [...nds, newNode];
+                onLayoutChange(updated, edges);
+                if (pid) debouncedSave(pid, updated, edges, saveTimerRef);
+                return updated;
+              });
+            }}
+            style={{
+              width: 36, height: 36, borderRadius: 8, border: "none",
+              background: "rgba(244,165,77,0.08)", color: "#f4a54d",
+              cursor: "pointer", display: "flex", alignItems: "center",
+              justifyContent: "center", fontSize: 16, transition: "all 0.15s",
+            }}
+            onMouseEnter={(e) => (e.currentTarget.style.background = "rgba(244,165,77,0.18)")}
+            onMouseLeave={(e) => (e.currentTarget.style.background = "rgba(244,165,77,0.08)")}
+          >
+            <FormOutlined />
+          </button>
+        </Tooltip>
+
+        <div style={{ width: 28, height: 1, background: "#1e293b", margin: "2px auto" }} />
+        <Tooltip title="适应画布 Ctrl+0" placement="right">
+          <button
+            onClick={() => fitView({ padding: 0.15, duration: 400 })}
+            style={{
+              width: 36, height: 36, borderRadius: 8, border: "none",
+              background: "transparent", color: "#93a0b2",
+              cursor: "pointer", display: "flex", alignItems: "center",
+              justifyContent: "center", fontSize: 14, transition: "all 0.15s",
+            }}
+            onMouseEnter={(e) => (e.currentTarget.style.background = "rgba(255,255,255,0.06)")}
+            onMouseLeave={(e) => (e.currentTarget.style.background = "transparent")}
+          >
+            <ExpandOutlined />
+          </button>
+        </Tooltip>
+      </div>
+
+      {/* ── Floating toolbar (bottom-center) ── */}
+      <div
+        style={{
+          position: "absolute",
+          bottom: 16,
+          left: "50%",
+          transform: "translateX(-50%)",
+          zIndex: 10,
+          display: "flex",
+          alignItems: "center",
+          gap: 4,
+          background: "rgba(15,19,25,0.92)",
+          backdropFilter: "blur(16px)",
+          WebkitBackdropFilter: "blur(16px)",
+          border: "1px solid rgba(30,41,59,0.8)",
+          borderRadius: 10,
+          padding: "4px 6px",
+          boxShadow: "0 4px 20px rgba(0,0,0,0.5)",
+        }}
+      >
+        {/* Undo */}
+        <Tooltip title="撤销 Ctrl+Z">
+          <button
+            onClick={onUndo}
+            disabled={!canUndo}
+            style={{
+              width: 30,
+              height: 30,
+              borderRadius: 6,
+              border: "none",
+              background: canUndo ? "rgba(112,167,255,0.1)" : "transparent",
+              color: canUndo ? "#70a7ff" : "#3a4557",
+              cursor: canUndo ? "pointer" : "default",
+              display: "flex",
+              alignItems: "center",
+              justifyContent: "center",
+              fontSize: 14,
+              transition: "all 0.15s",
+            }}
+          >
+            <UndoOutlined />
+          </button>
+        </Tooltip>
+
+        {/* Redo */}
+        <Tooltip title="重做 Ctrl+Y / Ctrl+Shift+Z">
+          <button
+            onClick={onRedo}
+            disabled={!canRedo}
+            style={{
+              width: 30,
+              height: 30,
+              borderRadius: 6,
+              border: "none",
+              background: canRedo ? "rgba(112,167,255,0.1)" : "transparent",
+              color: canRedo ? "#70a7ff" : "#3a4557",
+              cursor: canRedo ? "pointer" : "default",
+              display: "flex",
+              alignItems: "center",
+              justifyContent: "center",
+              fontSize: 14,
+              transition: "all 0.15s",
+            }}
+          >
+            <RedoOutlined />
+          </button>
+        </Tooltip>
+
+        {/* Separator */}
+        <div style={{ width: 1, height: 18, background: "#1e293b", margin: "0 2px" }} />
+
+        {/* Zoom out */}
+        <Tooltip title="缩小">
+          <button
+            onClick={() => zoomOut({ duration: 150 })}
+            style={{
+              width: 30,
+              height: 30,
+              borderRadius: 6,
+              border: "none",
+              background: "transparent",
+              color: "#93a0b2",
+              cursor: "pointer",
+              display: "flex",
+              alignItems: "center",
+              justifyContent: "center",
+              fontSize: 14,
+              transition: "all 0.15s",
+            }}
+          >
+            <ZoomOutOutlined />
+          </button>
+        </Tooltip>
+
+        {/* Zoom level */}
+        <button
+          onClick={() => fitView({ padding: 0.15, duration: 400 })}
+          title="适应画布"
+          style={{
+            minWidth: 42,
+            height: 30,
+            borderRadius: 6,
+            border: "none",
+            background: "rgba(30,41,59,0.5)",
+            color: "#93a0b2",
+            cursor: "pointer",
+            fontSize: 11,
+            fontFamily: "monospace",
+            fontWeight: 600,
+            padding: "0 6px",
+            transition: "all 0.15s",
+          }}
+        >
+          {zoomLevel}%
+        </button>
+
+        {/* Zoom in */}
+        <Tooltip title="放大">
+          <button
+            onClick={() => zoomIn({ duration: 150 })}
+            style={{
+              width: 30,
+              height: 30,
+              borderRadius: 6,
+              border: "none",
+              background: "transparent",
+              color: "#93a0b2",
+              cursor: "pointer",
+              display: "flex",
+              alignItems: "center",
+              justifyContent: "center",
+              fontSize: 14,
+              transition: "all 0.15s",
+            }}
+          >
+            <ZoomInOutlined />
+          </button>
+        </Tooltip>
+
+        {/* Separator */}
+        <div style={{ width: 1, height: 18, background: "#1e293b", margin: "0 2px" }} />
+
+        {/* Fit view */}
+        <Tooltip title="适应画布 Ctrl+0">
+          <button
+            onClick={() => fitView({ padding: 0.15, duration: 400 })}
+            style={{
+              width: 30,
+              height: 30,
+              borderRadius: 6,
+              border: "none",
+              background: "transparent",
+              color: "#93a0b2",
+              cursor: "pointer",
+              display: "flex",
+              alignItems: "center",
+              justifyContent: "center",
+              fontSize: 14,
+              transition: "all 0.15s",
+            }}
+          >
+            <ExpandOutlined />
+          </button>
+        </Tooltip>
+
+        {/* Separator */}
+        <div style={{ width: 1, height: 18, background: "#1e293b", margin: "0 2px" }} />
+
+        {/* Copy */}
+        <Tooltip title="复制选中 Ctrl+C">
+          <button
+            onClick={handleCopy}
+            style={{
+              width: 30, height: 30, borderRadius: 6, border: "none",
+              background: "transparent", color: "#93a0b2", cursor: "pointer",
+              display: "flex", alignItems: "center", justifyContent: "center",
+              fontSize: 13, transition: "all 0.15s",
+            }}
+          >
+            <CopyOutlined />
+          </button>
+        </Tooltip>
+
+        {/* Paste */}
+        <Tooltip title={`粘贴 (${clipboardRef.current.length || 0}) Ctrl+V`}>
+          <button
+            onClick={handlePaste}
+            disabled={clipboardRef.current.length === 0}
+            style={{
+              width: 30, height: 30, borderRadius: 6, border: "none",
+              background: clipboardRef.current.length > 0 ? "rgba(112,167,255,0.08)" : "transparent",
+              color: clipboardRef.current.length > 0 ? "#70a7ff" : "#3a4557",
+              cursor: clipboardRef.current.length > 0 ? "pointer" : "default",
+              display: "flex", alignItems: "center", justifyContent: "center",
+              fontSize: 13, transition: "all 0.15s",
+            }}
+          >
+            <ScissorOutlined />
+          </button>
+        </Tooltip>
+
+        {/* Delete selected */}
+        <Tooltip title="删除选中 Del">
+          <button
+            onClick={() => {
+              const selected = nodes.filter((n) => n.selected);
+              if (selected.length > 0) handleNodesDelete(selected);
+            }}
+            style={{
+              width: 30, height: 30, borderRadius: 6, border: "none",
+              background: "transparent", color: "#93a0b2", cursor: "pointer",
+              display: "flex", alignItems: "center", justifyContent: "center",
+              fontSize: 13, transition: "all 0.15s",
+            }}
+          >
+            <DeleteOutlined />
+          </button>
+        </Tooltip>
+
+        {/* Separator */}
+        <div style={{ width: 1, height: 18, background: "#1e293b", margin: "0 2px" }} />
+
+        {/* Lock / Unlock */}
+        <Tooltip title={isLocked ? "解锁画布" : "锁定画布"}>
+          <button
+            onClick={() => {
+              setIsLocked(!isLocked);
+              message.info(isLocked ? "画布已解锁" : "画布已锁定");
+            }}
+            style={{
+              width: 30, height: 30, borderRadius: 6, border: "none",
+              background: isLocked ? "rgba(244,135,113,0.12)" : "transparent",
+              color: isLocked ? "#f48771" : "#93a0b2", cursor: "pointer",
+              display: "flex", alignItems: "center", justifyContent: "center",
+              fontSize: 13, transition: "all 0.15s",
+            }}
+          >
+            {isLocked ? <LockOutlined /> : <UnlockOutlined />}
+          </button>
+        </Tooltip>
+
+        {/* Separator */}
+        <div style={{ width: 1, height: 18, background: "#1e293b", margin: "0 2px" }} />
+
+        {/* Batch render */}
+        <Tooltip title="批量生成所有未渲染的构图图">
+          <button
+            onClick={onBatchRender}
+            disabled={batchRendering}
+            style={{
+              height: 28,
+              borderRadius: 6,
+              border: "none",
+              background: batchRendering
+                ? "rgba(74,222,128,0.12)"
+                : "rgba(74,222,128,0.06)",
+              color: batchRendering ? "#4ade80" : "#6ee7a0",
+              cursor: batchRendering ? "default" : "pointer",
+              display: "flex",
+              alignItems: "center",
+              gap: 4,
+              fontSize: 11,
+              fontWeight: 600,
+              padding: "0 8px",
+              transition: "all 0.15s",
+              whiteSpace: "nowrap",
+            }}
+          >
+            ⚡ {batchRendering ? `${batchDone}/${batchTotal}` : "批量生成"}
+          </button>
+        </Tooltip>
+
+        {/* History indicator */}
+        <div
+          style={{
+            fontSize: 10,
+            color: "#3a4557",
+            padding: "0 4px",
+            fontFamily: "monospace",
+          }}
+        >
+          {history.length > 0 ? `${historyIndex + 1}/${history.length}` : ""}
+        </div>
+      </div>
+
+      {/* ── Fullscreen image viewer ── */}
+      {viewerOpen && (
+        <ImageViewer
+          images={viewerImages}
+          initialIndex={viewerIndex}
+          onClose={() => setViewerOpen(false)}
+        />
+      )}
+
+      {/* ── Context menu ── */}
+      {ctxMenu && (
+        <>
+          <div
+            style={{ position: "fixed", inset: 0, zIndex: 999 }}
+            onClick={closeCtxMenu}
+            onContextMenu={(e) => {
+              e.preventDefault();
+              closeCtxMenu();
+            }}
+          />
+          <Dropdown
+            menu={{ items: ctxMenuItems }}
+            open
+            onOpenChange={(open) => {
+              if (!open) closeCtxMenu();
+            }}
+          >
+            <div
+              style={{
+                position: "fixed",
+                left: ctxMenu.x,
+                top: ctxMenu.y,
+                width: 1,
+                height: 1,
+                zIndex: 1000,
+              }}
+            />
+          </Dropdown>
+        </>
+      )}
+
+      {/* ── Insert-node popover (double-click empty canvas) ── */}
+      {insertMenu && (
+        <>
+          <div
+            style={{ position: "fixed", inset: 0, zIndex: 999 }}
+            onClick={closeInsertMenu}
+          />
+          <div
+            style={{
+              position: "fixed",
+              left: insertMenu.x,
+              top: insertMenu.y,
+              zIndex: 1000,
+              background: "rgba(15,19,25,0.96)",
+              backdropFilter: "blur(16px)",
+              WebkitBackdropFilter: "blur(16px)",
+              border: "1px solid rgba(30,41,59,0.8)",
+              borderRadius: 10,
+              padding: "6px 8px",
+              boxShadow: "0 8px 32px rgba(0,0,0,0.5)",
+              display: "flex",
+              flexDirection: "column",
+              gap: 2,
+              minWidth: 200,
+            }}
+          >
+            <div style={{ fontSize: 10, color: "#546072", padding: "2px 8px 4px", fontWeight: 600, letterSpacing: "0.03em" }}>
+              添加节点
+            </div>
+
+            {(() => {
+              // Helper: screen coord → canvas coord
+              const wp = document.querySelector(".react-flow__viewport") as HTMLElement;
+              const rfRect = (wp?.parentElement as HTMLElement)?.getBoundingClientRect();
+              const transform = wp?.style.transform || "";
+              const scaleMatch = transform.match(/scale\(([^)]+)\)/);
+              const scale = scaleMatch ? parseFloat(scaleMatch[1]) : 1;
+              const translateMatch = transform.match(/translate\(([^,]+),\s*([^)]+)\)/);
+              const tx = translateMatch ? parseFloat(translateMatch[1]) : 0;
+              const ty = translateMatch ? parseFloat(translateMatch[2]) : 0;
+              const canvasX = (insertMenu.x - (rfRect?.left || 0) - tx) / scale;
+              const canvasY = (insertMenu.y - (rfRect?.top || 0) - ty) / scale;
+
+              const addNodeToList = (node: Node) => {
+                setNodes((nds) => {
+                  const updated = [...nds, node];
+                  onLayoutChange(updated, edges);
+                  if (pid) debouncedSave(pid, updated, edges, saveTimerRef);
+                  return updated;
+                });
+                closeInsertMenu();
+              };
+
+              const menuItems = [
+                {
+                  key: "storyboard",
+                  icon: <PictureOutlined style={{ color: "#70a7ff", fontSize: 14 }} />,
+                  label: "🎬 AI 生成构图",
+                  desc: "提示词 → AI 图片",
+                  color: "rgba(112,167,255,0.08)",
+                  action: () => {
+                    const id = `shot-${Date.now()}`;
+                    addNodeToList({
+                      id, type: "storyboardNode",
+                      position: { x: canvasX - NODE_W / 2, y: canvasY - NODE_H / 2 },
+                      draggable: true,
+                      data: { segmentId: id, scene: "手动添加", duration: 0, preview: "", imageUrl: "", status: "none", assetChips: [] },
+                    });
+                  },
+                },
+                {
+                  key: "image",
+                  icon: <FileImageOutlined style={{ color: "#4ade80", fontSize: 14 }} />,
+                  label: "🖼️ 参考图片",
+                  desc: "拖入或上传参考素材",
+                  color: "rgba(74,222,128,0.08)",
+                  action: () => {
+                    const id = `img-${Date.now()}`;
+                    addNodeToList({
+                      id, type: "assetNode",
+                      position: { x: canvasX - ASSET_W / 2, y: canvasY - ASSET_H / 2 },
+                      draggable: true,
+                      data: { assetId: id, name: "参考图片", kind: "other", imageUrl: "" },
+                    });
+                  },
+                },
+                {
+                  key: "video",
+                  icon: <VideoCameraOutlined style={{ color: "#a78bfa", fontSize: 14 }} />,
+                  label: "🎥 视频节点",
+                  desc: "视频片段占位",
+                  color: "rgba(167,139,250,0.08)",
+                  action: () => {
+                    const id = `vid-${Date.now()}`;
+                    addNodeToList({
+                      id, type: "videoNode",
+                      position: { x: canvasX - 150, y: canvasY - 150 },
+                      draggable: true,
+                      data: { segmentId: id, scene: "视频片段", duration: 0, prompt: "", videoUrl: "", status: "none" },
+                    });
+                  },
+                },
+                {
+                  key: "text",
+                  icon: <FormOutlined style={{ color: "#f4a54d", fontSize: 14 }} />,
+                  label: "📝 文字批注",
+                  desc: "笔记 / 对白 / 协作标注",
+                  color: "rgba(244,165,77,0.08)",
+                  action: () => {
+                    const id = `note-${Date.now()}`;
+                    addNodeToList({
+                      id, type: "textAnnotationNode",
+                      position: { x: canvasX - 120, y: canvasY - 60 },
+                      draggable: true,
+                      data: { text: "", _nodeId: id },
+                    });
+                  },
+                },
+              ];
+
+              return menuItems.map((item) => (
+                <button
+                  key={item.key}
+                  onClick={item.action}
+                  style={{
+                    display: "flex", alignItems: "center", gap: 10,
+                    padding: "8px 12px", borderRadius: 6, border: "none",
+                    background: "transparent", color: "#cbd3de", cursor: "pointer",
+                    fontSize: 13, textAlign: "left", transition: "background 0.1s",
+                  }}
+                  onMouseEnter={(e) => (e.currentTarget.style.background = item.color)}
+                  onMouseLeave={(e) => (e.currentTarget.style.background = "transparent")}
+                >
+                  {item.icon}
+                  <div style={{ flex: 1 }}>
+                    <div style={{ fontSize: 13, fontWeight: 500 }}>{item.label}</div>
+                    <div style={{ fontSize: 10, color: "#546072" }}>{item.desc}</div>
+                  </div>
+                </button>
+              ));
+            })()}
+          </div>
+        </>
+      )}
+
+      {/* ── Lock overlay ── */}
+      {isLocked && (
+        <div
+          style={{
+            position: "absolute", inset: 0, zIndex: 5,
+            border: "2px solid rgba(244,135,113,0.3)",
+            borderRadius: 8, pointerEvents: "none",
+          }}
+        >
+          <div style={{
+            position: "absolute", top: 8, left: "50%", transform: "translateX(-50%)",
+            background: "rgba(244,135,113,0.15)", color: "#f48771",
+            padding: "3px 12px", borderRadius: 4, fontSize: 11, fontWeight: 600,
+            backdropFilter: "blur(4px)",
+          }}>
+            🔒 画布已锁定
+          </div>
+        </div>
+      )}
+
+      {/* ── Keyboard shortcuts panel ── */}
+      {shortcutsOpen && (
+        <>
+          <div
+            style={{ position: "fixed", inset: 0, zIndex: 10000, background: "rgba(0,0,0,0.6)" }}
+            onClick={() => setShortcutsOpen(false)}
+          />
+          <div
+            style={{
+              position: "fixed", top: "50%", left: "50%", transform: "translate(-50%, -50%)",
+              zIndex: 10001, background: "rgba(15,19,25,0.97)", backdropFilter: "blur(24px)",
+              border: "1px solid rgba(30,41,59,0.8)", borderRadius: 12,
+              padding: "24px 28px", boxShadow: "0 16px 48px rgba(0,0,0,0.6)",
+              minWidth: 380, maxWidth: 440,
+            }}
+          >
+            <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", marginBottom: 16 }}>
+              <span style={{ color: "#ecf0f5", fontSize: 15, fontWeight: 700 }}>⌨️ 快捷键</span>
+              <button
+                onClick={() => setShortcutsOpen(false)}
+                style={{ background: "none", border: "none", color: "#546072", cursor: "pointer", fontSize: 16 }}
+              >
+                ✕
+              </button>
+            </div>
+            <div style={{ display: "grid", gridTemplateColumns: "1fr 1fr", gap: "3px 24px" }}>
+              {[
+                ["Ctrl+C", "复制选中节点"],
+                ["Ctrl+V", "粘贴节点"],
+                ["Ctrl+D", "原地克隆"],
+                ["Ctrl+Z", "撤销"],
+                ["Ctrl+Y / Ctrl+Shift+Z", "重做"],
+                ["Ctrl+0", "适应全部画布"],
+                ["Delete / Backspace", "删除选中"],
+                ["Alt + 拖拽节点", "克隆节点"],
+                ["Shift + 拖拽", "框选多个节点"],
+                ["中键拖拽", "平移画布"],
+                ["滚轮", "缩放画布"],
+                ["双击空白", "添加节点"],
+                ["右键空白", "画布菜单"],
+                ["右键连线", "删除连线"],
+                ["拖入图片", "创建资源节点"],
+                ["?", "显示/隐藏快捷键"],
+              ].map(([key, desc]) => (
+                <span key={key as string} style={{ display: "contents" }}>
+                  <kbd style={{
+                    fontSize: 11, fontWeight: 600, color: "#70a7ff",
+                    background: "rgba(112,167,255,0.08)", border: "1px solid rgba(112,167,255,0.2)",
+                    borderRadius: 4, padding: "2px 6px", fontFamily: "monospace", textAlign: "center",
+                  }}>
+                    {key}
+                  </kbd>
+                  <span style={{ fontSize: 12, color: "#93a0b2" }}>{desc as string}</span>
+                </span>
+              ))}
+            </div>
+          </div>
+        </>
+      )}
+    </div>
+  );
+}
+
+// ── Page component ────────────────────────────────────
+
+const MAX_HISTORY = 30;
+
+export default function StoryboardCanvasPage() {
+  const { pid } = useParams<{ pid: string }>();
+  const [project, setProject] = useState<any>(null);
+  const [frames, setFrames] = useState<FrameData[]>([]);
+  const [loading, setLoading] = useState(true);
+  const [renderingJobs, setRenderingJobs] = useState<Set<string>>(new Set());
+  const [saving, setSaving] = useState(false);
+  const [nodesVersion, setNodesVersion] = useState(0);
+
+  // Batch render state
+  const [batchRendering, setBatchRendering] = useState(false);
+  const [batchTotal, setBatchTotal] = useState(0);
+  const [batchDone, setBatchDone] = useState(0);
+
+  const [canvasNodes, setCanvasNodes] = useState<Node[]>([]);
+  const [canvasEdges, setCanvasEdges] = useState<Edge[]>([]);
+
+  // ── Debounced save timer ref ──
+  const saveTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+
+  // ── Undo/redo history ──
+  const [history, setHistory] = useState<HistoryEntry[]>([]);
+  const [historyIndex, setHistoryIndex] = useState(-1);
+  const historyRef = useRef({ history, historyIndex });
+  historyRef.current = { history, historyIndex };
+
+  const pushHistory = useCallback((nodes: Node[], edges: Edge[]) => {
+    setHistory((prev) => {
+      const idx = historyRef.current.historyIndex;
+      // Truncate any "future" states if we're not at the end
+      const base = idx < prev.length - 1 ? prev.slice(0, idx + 1) : prev;
+      const entry = { nodes: JSON.parse(JSON.stringify(nodes)), edges: JSON.parse(JSON.stringify(edges)) };
+      const next = [...base, entry].slice(-MAX_HISTORY);
+      return next;
+    });
+    setHistoryIndex((prev) => {
+      const idx = prev < historyRef.current.history.length - 1
+        ? historyRef.current.history.slice(0, prev + 1).length
+        : historyRef.current.history.length;
+      return Math.min(idx, MAX_HISTORY - 1);
+    });
+  }, []);
+
+  const handleUndo = useCallback(() => {
+    const { history: h, historyIndex: idx } = historyRef.current;
+    if (idx <= 0) return;
+    const newIdx = idx - 1;
+    const entry = h[newIdx];
+    setCanvasNodes(entry.nodes);
+    setCanvasEdges(entry.edges);
+    setHistoryIndex(newIdx);
+    if (pid) debouncedSave(pid, entry.nodes, entry.edges, saveTimerRef);
+  }, [pid]);
+
+  const handleRedo = useCallback(() => {
+    const { history: h, historyIndex: idx } = historyRef.current;
+    if (idx >= h.length - 1) return;
+    const newIdx = idx + 1;
+    const entry = h[newIdx];
+    setCanvasNodes(entry.nodes);
+    setCanvasEdges(entry.edges);
+    setHistoryIndex(newIdx);
+    if (pid) debouncedSave(pid, entry.nodes, entry.edges, saveTimerRef);
+  }, [pid]);
+
+  const canUndo = historyIndex > 0;
+  const canRedo = historyIndex < history.length - 1;
+
+  // ── Load data ──────────────────────────────────────
+
+  const load = useCallback(async () => {
+    if (!pid) return;
+    setLoading(true);
+    try {
+      const [proj, epDoc, promptDoc, sbData] = await Promise.all([
+        getProject(pid),
+        getDocument(pid, "episode"),
+        getDocument(pid, "prompts").catch(() => ({ data: { prompts: [] }, version: 0 })),
+        getStoryboard(pid),
+      ]);
+      setProject(proj);
+
+      const segments = epDoc.data?.segments || [];
+      const prompts = promptDoc.data?.prompts || [];
+      const pmap: Record<string, string> = {};
+      for (const p of prompts) pmap[p.segment_id] = p.prompt;
+
+      const savedNodeMap: Record<string, any> = {};
+      if (sbData.nodes?.length) {
+        for (const n of sbData.nodes) {
+          savedNodeMap[n.id] = n;
+        }
+      }
+
+      const frameList: FrameData[] = segments.map((seg: any, i: number) => ({
+        segmentId: seg.segment_id,
+        scene: seg.scene || "",
+        duration: seg.duration || 0,
+        preview: pmap[seg.segment_id] || seg.director_description || "",
+        imageUrl: savedNodeMap[seg.segment_id]?.data?.imageUrl || "",
+        status: savedNodeMap[seg.segment_id]?.data?.status || "none",
+        order: i,
+      }));
+
+      setFrames(frameList);
+
+      // Build asset map: segment_id → AssetInfo[]
+      const segAssets = new Map<string, AssetInfo[]>();
+      const episodeAssets = epDoc.data?.assets || [];
+      const episodeSegments = epDoc.data?.segments || [];
+      const assetMap = new Map<string, any>();
+      for (const a of episodeAssets) {
+        assetMap.set(a.id, a);
+      }
+      for (const seg of episodeSegments) {
+        const ids: string[] = seg.asset_ids || [];
+        const infos: AssetInfo[] = [];
+        for (const aid of ids) {
+          const a = assetMap.get(aid);
+          if (a) {
+            infos.push({
+              id: a.id,
+              name: a.name || a.id,
+              kind: a.type,  // 后端资产数据使用 type 字段
+              imageUrl: a.path ? resolveUrl(a.path, pid) : undefined,
+            });
+          }
+        }
+        if (infos.length > 0) segAssets.set(seg.segment_id, infos);
+      }
+
+      // Build nodes & edges
+      const hasSavedPositions =
+        sbData.nodes?.length > 0 &&
+        sbData.nodes.some((n: any) => n.position?.x !== 0 || n.position?.y !== 0);
+
+      let nodesToSet: Node[];
+      let edgesToSet: Edge[];
+
+      if (hasSavedPositions && sbData.nodes?.length) {
+        const existingIds = new Set(sbData.nodes.map((n: any) => n.id));
+        // Restore saved nodes, enriching segment nodes with assetChips + latest prompt
+        nodesToSet = sbData.nodes.map((n: any) => {
+          const nodeType = n.type || "storyboardNode";
+          // Asset node
+          if (nodeType === "assetNode") {
+            const aid = n.data?.assetId || n.id.replace("asset-", "");
+            const latestAsset = assetMap.get(aid);
+            return {
+              id: n.id,
+              type: "assetNode",
+              position: n.position || { x: 0, y: 0 },
+              draggable: true,
+              data: {
+                assetId: aid,
+                name: latestAsset?.name || n.data?.name || "",
+                kind: latestAsset?.type || n.data?.kind,
+                imageUrl: latestAsset?.path ? resolveUrl(latestAsset.path, pid) : (n.data?.imageUrl || ""),
+              },
+            };
+          }
+          // Text annotation node
+          if (nodeType === "textAnnotationNode") {
+            return {
+              id: n.id,
+              type: "textAnnotationNode",
+              position: n.position || { x: 0, y: 0 },
+              draggable: true,
+              data: {
+                text: n.data?.text || "",
+                _nodeId: n.data?._nodeId || n.id,
+              },
+            };
+          }
+          // Video node
+          if (nodeType === "videoNode") {
+            return {
+              id: n.id,
+              type: "videoNode",
+              position: n.position || { x: 0, y: 0 },
+              draggable: true,
+              data: {
+                segmentId: n.data?.segmentId || n.id,
+                scene: n.data?.scene || "",
+                duration: n.data?.duration || 0,
+                prompt: n.data?.prompt || "",
+                videoUrl: n.data?.videoUrl || "",
+                status: n.data?.status || "none",
+              },
+            };
+          }
+          // Storyboard node (default)
+          const sid = n.data?.segmentId || n.id;
+          return {
+            id: n.id,
+            type: nodeType,
+            position: n.position || { x: 0, y: 0 },
+            draggable: true,
+            data: {
+              segmentId: sid,
+              scene: n.data?.scene || "",
+              duration: n.data?.duration || 0,
+              preview: pmap[sid] || n.data?.preview || "",
+              imageUrl: n.data?.imageUrl || "",
+              status: n.data?.status || "none",
+              renderJobId: n.data?.renderJobId,
+              assetChips: (segAssets.get(sid) || []).map((a) => ({
+                id: a.id, name: a.name, kind: a.kind,
+              })),
+            },
+          };
+        });
+        // Add new segment nodes
+        for (const f of frameList) {
+          if (!existingIds.has(f.segmentId)) {
+            nodesToSet.push({
+              id: f.segmentId,
+              type: "storyboardNode",
+              position: { x: nodesToSet.length * 320, y: 0 },
+              draggable: true,
+              data: {
+                segmentId: f.segmentId,
+                scene: f.scene,
+                duration: f.duration,
+                preview: f.preview,
+                imageUrl: f.imageUrl || "",
+                status: f.status || "none",
+                assetChips: (segAssets.get(f.segmentId) || []).map((a) => ({
+                  id: a.id, name: a.name, kind: a.kind,
+                })),
+              },
+            });
+          }
+        }
+        // Add new asset nodes (not in saved data)
+        const allSavedIds = new Set(sbData.nodes.map((n: any) => n.id));
+        for (const [segId, assets] of segAssets) {
+          for (const a of assets) {
+            const assetNodeId = `asset-${a.id}`;
+            if (!allSavedIds.has(assetNodeId)) {
+              // Position near the segment
+              const segNode = nodesToSet.find((n) => n.id === segId);
+              const px = segNode ? segNode.position.x : nodesToSet.length * 320;
+              const py = segNode ? segNode.position.y - ASSET_H - 40 : -200;
+              nodesToSet.push({
+                id: assetNodeId,
+                type: "assetNode",
+                position: { x: px, y: py },
+                draggable: true,
+                data: {
+                  assetId: a.id,
+                  name: a.name,
+                  kind: a.kind,
+                  imageUrl: a.imageUrl || "",
+                },
+              });
+            }
+          }
+        }
+        // Restore saved edges, add missing segment + asset edges
+        edgesToSet = (sbData.edges || []).map((e: any) => ({
+          id: e.id,
+          source: e.source,
+          target: e.target,
+          type: e.type || "gradient",
+          animated: e.animated ?? true,
+          style: e.style || { stroke: "#70a7ff", strokeWidth: 2 },
+          markerEnd: e.markerEnd || {
+            type: MarkerType.ArrowClosed,
+            color: e.type === "assetEdge" ? "#a78bfa" : "#70a7ff",
+          },
+        }));
+        // Add missing segment→segment edges
+        const segNodes = nodesToSet.filter((n) => n.type === "storyboardNode");
+        if (segNodes.length > 1) {
+          const existingSegEdges = new Set(
+            edgesToSet
+              .filter((e) => e.type !== "assetEdge")
+              .map((e) => `${e.source}->${e.target}`),
+          );
+          for (let i = 0; i < segNodes.length - 1; i++) {
+            const key = `${segNodes[i].id}->${segNodes[i + 1].id}`;
+            if (!existingSegEdges.has(key)) {
+              edgesToSet.push({
+                id: `e-${segNodes[i].id}-${segNodes[i + 1].id}`,
+                source: segNodes[i].id,
+                target: segNodes[i + 1].id,
+                type: "gradient",
+                animated: false,
+                style: { stroke: "#1a2232", strokeWidth: 1, strokeDasharray: "4 6" },
+                markerEnd: { type: MarkerType.ArrowClosed, color: "#1a2232", width: 10, height: 10 },
+              });
+            }
+          }
+        }
+        // Add missing asset→segment edges
+        const existingAssetEdges = new Set(
+          edgesToSet
+            .filter((e) => e.type === "assetEdge")
+            .map((e) => `${e.source}->${e.target}`),
+        );
+        for (const [segId, assets] of segAssets) {
+          for (const a of assets) {
+            const key = `asset-${a.id}->${segId}`;
+            if (!existingAssetEdges.has(key)) {
+              edgesToSet.push({
+                id: `ae-${a.id}-${segId}`,
+                source: `asset-${a.id}`,
+                target: segId,
+                type: "assetEdge",
+                style: { strokeDasharray: "6 4" },
+                markerEnd: {
+                  type: MarkerType.ArrowClosed,
+                  color: "#a78bfa",
+                  width: 14,
+                  height: 14,
+                },
+              });
+            }
+          }
+        }
+      } else {
+        const layout = dagreLayout(frameList, segAssets);
+        nodesToSet = layout.nodes;
+        edgesToSet = layout.edges;
+      }
+
+      setCanvasNodes(nodesToSet);
+      setCanvasEdges(edgesToSet);
+      setNodesVersion((v) => v + 1); // sync InnerCanvas on initial load
+
+      // ── Resume any in-progress render jobs ──
+      const activeJobs: Array<{ segId: string; jobId: string }> = [];
+      for (const n of nodesToSet) {
+        if (n.type === "storyboardNode" && (n.data as any)?.renderJobId) {
+          activeJobs.push({ segId: n.id, jobId: (n.data as any).renderJobId });
+        }
+      }
+      if (activeJobs.length > 0) {
+        setRenderingJobs(new Set(activeJobs.map((j) => j.segId)));
+        for (const { segId, jobId } of activeJobs) {
+          const pollTimer = setInterval(async () => {
+            try {
+              const job = await getJob(jobId);
+              if (job.status === "success" || job.status === "failed") {
+                clearInterval(pollTimer);
+                setRenderingJobs((prev) => {
+                  const next = new Set(prev);
+                  next.delete(segId);
+                  return next;
+                });
+                if (job.status === "success") {
+                  const sbData = await getStoryboard(pid);
+                  const nodeData = sbData.nodes?.find((n: any) => n.id === segId);
+                  if (nodeData?.data?.imageUrl) {
+                    setCanvasNodes((nds) =>
+                      nds.map((n: any) =>
+                        n.id === segId
+                          ? { ...n, data: { ...n.data, imageUrl: nodeData.data.imageUrl, status: "ready", isRendering: false, renderJobId: null } }
+                          : n,
+                      ),
+                    );
+                    setNodesVersion((v) => v + 1);
+                  }
+                } else {
+                  setCanvasNodes((nds) =>
+                    nds.map((n: any) =>
+                      n.id === segId ? { ...n, data: { ...n.data, isRendering: false, renderJobId: null } } : n,
+                    ),
+                  );
+                }
+              }
+            } catch {
+              clearInterval(pollTimer);
+              setRenderingJobs((prev) => { const next = new Set(prev); next.delete(segId); return next; });
+            }
+          }, 3000);
+        }
+      }
+      // Seed initial state as the first history entry so the first undo works
+      const initialEntry: HistoryEntry = {
+        nodes: JSON.parse(JSON.stringify(nodesToSet)),
+        edges: JSON.parse(JSON.stringify(edgesToSet)),
+      };
+      setHistory([initialEntry]);
+      setHistoryIndex(0);
+    } catch (e) {
+      console.error("Failed to load storyboard", e);
+    }
+    setLoading(false);
+  }, [pid]);
+
+  useEffect(() => {
+    load();
+  }, [load]);
+
+  // ── Render handler ────────────────────────────────
+
+  const handleRender = useCallback(
+    async (segmentId: string, prompt: string, _model?: string) => {
+      if (!pid || !prompt) return;
+      setRenderingJobs((prev) => new Set(prev).add(segmentId));
+
+      try {
+        setCanvasNodes((nds) =>
+          nds.map((n: any) =>
+            n.id === segmentId
+              ? { ...n, data: { ...n.data, isRendering: true } }
+              : n,
+          ),
+        );
+
+        const res = await renderStoryboard(pid, segmentId, prompt);
+        const jobId: string = res.job_id;
+
+        // Persist jobId to node so polling can resume after page navigation
+        setCanvasNodes((nds) => {
+          const updated = nds.map((n: any) =>
+            n.id === segmentId
+              ? { ...n, data: { ...n.data, renderJobId: jobId } }
+              : n,
+          );
+          debouncedSave(pid, updated, canvasEdges, saveTimerRef);
+          return updated;
+        });
+
+        const poll = async () => {
+          try {
+            const job = await getJob(jobId);
+            if (job.status === "success" || job.status === "failed") {
+              setRenderingJobs((prev) => {
+                const next = new Set(prev);
+                next.delete(segmentId);
+                return next;
+              });
+
+              if (job.status === "success") {
+                message.success(`${segmentId} 构图图已生成`);
+                const sbData = await getStoryboard(pid);
+                const nodeData = sbData.nodes?.find(
+                  (n: any) => n.id === segmentId,
+                );
+                if (nodeData?.data?.imageUrl) {
+                  setCanvasNodes((nds) =>
+                    nds.map((n: any) =>
+                      n.id === segmentId
+                        ? {
+                            ...n,
+                            data: {
+                              ...n.data,
+                              imageUrl: nodeData.data.imageUrl,
+                              status: "ready",
+                              isRendering: false,
+                              renderJobId: null,
+                            },
+                          }
+                        : n,
+                    ),
+                  );
+                  setNodesVersion((v) => v + 1);
+                }
+              } else {
+                message.error(
+                  `${segmentId} 生成失败: ${job.error || "未知错误"}`,
+                );
+                setCanvasNodes((nds) =>
+                  nds.map((n: any) =>
+                    n.id === segmentId
+                      ? { ...n, data: { ...n.data, isRendering: false, renderJobId: null } }
+                      : n,
+                  ),
+                );
+              }
+              return true; // done
+            }
+            return false; // still running
+          } catch {
+            setRenderingJobs((prev) => {
+              const next = new Set(prev);
+              next.delete(segmentId);
+              return next;
+            });
+            setCanvasNodes((nds) =>
+              nds.map((n: any) =>
+                n.id === segmentId
+                  ? { ...n, data: { ...n.data, isRendering: false, renderJobId: null } }
+                  : n,
+              ),
+            );
+            return true;
+          }
+        };
+
+        const pollTimer = setInterval(async () => {
+          const done = await poll();
+          if (done) clearInterval(pollTimer);
+        }, 3000);
+      } catch {
+        message.error("提交生成任务失败");
+        setRenderingJobs((prev) => {
+          const next = new Set(prev);
+          next.delete(segmentId);
+          return next;
+        });
+      }
+    },
+    [pid, canvasEdges, saveTimerRef],
+  );
+
+  // ── Batch render handler ──────────────────────────
+
+  const handleBatchRender = useCallback(async () => {
+    if (!pid || batchRendering) return;
+
+    // Collect segments that have prompts but no image (or we can regenerate all)
+    const targets = frames.filter((f) => f.preview);
+    if (targets.length === 0) {
+      message.warning("没有可生成的分段（缺少提示词）");
+      return;
+    }
+
+    const todo = targets.filter((f) => !f.imageUrl);
+    const renderList = todo.length > 0 ? todo : targets; // if all have images, regenerate all
+
+    setBatchRendering(true);
+    setBatchTotal(renderList.length);
+    setBatchDone(0);
+
+    // 乐观设置 — API 调用前就显示 loading spinner
+    setRenderingJobs(new Set(renderList.map((f) => f.segmentId)));
+
+    try {
+      const res = await batchRenderStoryboard(
+        pid,
+        renderList.map((f) => ({
+          segment_id: f.segmentId,
+          prompt: f.preview,
+        })),
+      );
+
+      const jobList: Array<{ segmentId: string; jobId: string }> = res.jobs || [];
+      setRenderingJobs((prev) => {
+        const next = new Set(prev);
+        for (const j of jobList) next.add(j.segmentId);
+        return next;
+      });
+
+      // Poll each job
+      let completed = 0;
+      await Promise.all(
+        jobList.map(
+          (j) =>
+            new Promise<void>((resolve) => {
+              const pollTimer = setInterval(async () => {
+                try {
+                  const job = await getJob(j.jobId);
+                  if (job.status === "success" || job.status === "failed") {
+                    clearInterval(pollTimer);
+                    completed++;
+                    setBatchDone(completed);
+                    setRenderingJobs((prev) => {
+                      const next = new Set(prev);
+                      next.delete(j.segmentId);
+                      return next;
+                    });
+
+                    if (job.status === "success") {
+                      const sbData = await getStoryboard(pid);
+                      const nodeData = sbData.nodes?.find(
+                        (n: any) => n.id === j.segmentId,
+                      );
+                      if (nodeData?.data?.imageUrl) {
+                        setCanvasNodes((nds) =>
+                          nds.map((n: any) =>
+                            n.id === j.segmentId
+                              ? {
+                                  ...n,
+                                  data: {
+                                    ...n.data,
+                                    imageUrl: nodeData.data.imageUrl,
+                                    status: "ready",
+                                    isRendering: false,
+                                  },
+                                }
+                              : n,
+                          ),
+                        );
+                        setNodesVersion((v) => v + 1);
+                      }
+                    }
+                    resolve();
+                  }
+                } catch {
+                  clearInterval(pollTimer);
+                  completed++;
+                  setBatchDone(completed);
+                  setRenderingJobs((prev) => {
+                    const next = new Set(prev);
+                    next.delete(j.segmentId);
+                    return next;
+                  });
+                  resolve();
+                }
+              }, 3000);
+            }),
+        ),
+      );
+
+      message.success(`批量生成完成: ${completed}/${renderList.length} 张构图图`);
+    } catch {
+      message.error("批量生成请求失败");
+    }
+    setBatchRendering(false);
+  }, [pid, frames, batchRendering]);
+
+  // ── Layout change callback ─────────────────────────
+
+  const handleLayoutChange = useCallback(
+    (nodes: Node[], edges: Edge[]) => {
+      // Push to history on first move or significant change
+      const { historyIndex: idx } = historyRef.current;
+      if (idx === -1) {
+        pushHistory(nodes, edges);
+      }
+      setCanvasNodes(nodes);
+      setCanvasEdges(edges);
+    },
+    [pushHistory],
+  );
+
+  // ── Capture current state before drag ──────────────
+
+  const handleDragStop = useCallback(() => {
+    // Save post-drag state as new history entry
+    pushHistory(canvasNodes, canvasEdges);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [pushHistory]);
+
+  // ── Manual save ────────────────────────────────────
+
+  const handleSaveLayout = async () => {
+    if (!pid) return;
+    setSaving(true);
+    try {
+      const payload = {
+        nodes: canvasNodes.map((n: any) => {
+          const nodeType = n.type || "storyboardNode";
+          if (nodeType === "assetNode") {
+            return {
+              id: n.id, type: nodeType, position: n.position,
+              data: { assetId: n.data?.assetId, name: n.data?.name, kind: n.data?.kind, imageUrl: n.data?.imageUrl },
+            };
+          }
+          if (nodeType === "textAnnotationNode") {
+            return {
+              id: n.id, type: nodeType, position: n.position,
+              data: { text: n.data?.text, _nodeId: n.data?._nodeId || n.id },
+            };
+          }
+          if (nodeType === "videoNode") {
+            return {
+              id: n.id, type: nodeType, position: n.position,
+              data: { segmentId: n.data?.segmentId, scene: n.data?.scene, duration: n.data?.duration, prompt: n.data?.prompt, videoUrl: n.data?.videoUrl, status: n.data?.status },
+            };
+          }
+          return {
+            id: n.id, type: nodeType, position: n.position,
+            data: { segmentId: n.data?.segmentId, scene: n.data?.scene, duration: n.data?.duration, preview: n.data?.preview, imageUrl: n.data?.imageUrl, status: n.data?.status, assetChips: n.data?.assetChips, renderJobId: n.data?.renderJobId },
+          };
+        }),
+        edges: canvasEdges.map((e) => ({
+          id: e.id,
+          source: e.source,
+          target: e.target,
+          type: e.type || "gradient",
+          animated: e.animated,
+          style: e.style,
+          markerEnd: e.markerEnd,
+        })),
+      };
+      await saveStoryboard(pid, payload);
+      message.success("画布局已保存");
+    } catch {
+      message.error("保存失败");
+    }
+    setSaving(false);
+  };
+
+  // ── Render ──────────────────────────────────────────
+
+  if (loading) {
+    return (
+      <Spin size="large" style={{ display: "block", margin: "100px auto" }} />
+    );
+  }
+
+  const totalDuration = frames.reduce((s, f) => s + f.duration, 0);
+
+  return (
+    <div
+      style={{
+        margin: -24,
+        height: "100vh",
+        position: "relative",
+        overflow: "hidden",
+      }}
+      onMouseUp={handleDragStop}
+    >
+      {frames.length === 0 ? (
+        <div
+          style={{
+            height: "100%",
+            display: "flex",
+            alignItems: "center",
+            justifyContent: "center",
+            background: "var(--bg-app)",
+          }}
+        >
+          <Empty description="暂无分段数据，请先完成剧本分析与提示词生成" />
+        </div>
+      ) : (
+        <>
+          {/* ── Full-screen canvas ── */}
+          <div
+            style={{
+              position: "absolute",
+              inset: 0,
+              background: "#0e1116",
+            }}
+          >
+            {/* Starfield background layer */}
+            <div className="canvas-starfield" />
+
+            <ReactFlowProvider>
+              <InnerCanvas
+                pid={pid!}
+                frames={frames}
+                initialNodes={canvasNodes}
+                initialEdges={canvasEdges}
+                renderingJobs={renderingJobs}
+                onRender={handleRender}
+                onLayoutChange={handleLayoutChange}
+                history={history}
+                historyIndex={historyIndex}
+                onUndo={handleUndo}
+                onRedo={handleRedo}
+                canUndo={canUndo}
+                canRedo={canRedo}
+                onBatchRender={handleBatchRender}
+                batchRendering={batchRendering}
+                batchTotal={batchTotal}
+                batchDone={batchDone}
+                saveTimerRef={saveTimerRef}
+                nodesVersion={nodesVersion}
+              />
+            </ReactFlowProvider>
+          </div>
+
+          {/* ── Floating header overlay ── */}
+          <div
+            style={{
+              position: "absolute",
+              top: 12,
+              left: 24,
+              right: 24,
+              zIndex: 10,
+              display: "flex",
+              justifyContent: "space-between",
+              alignItems: "center",
+              padding: "8px 16px",
+              background: "rgba(15,19,25,0.88)",
+              backdropFilter: "blur(16px)",
+              WebkitBackdropFilter: "blur(16px)",
+              borderRadius: 10,
+              border: "1px solid rgba(30,41,59,0.6)",
+              boxShadow: "0 4px 20px rgba(0,0,0,0.4)",
+              pointerEvents: "auto",
+            }}
+          >
+            <div>
+              <Typography.Title level={4} style={{ color: "#ecf0f5", margin: 0, fontSize: 15 }}>
+                {project?.name} · 分镜画面
+              </Typography.Title>
+              <Typography.Text style={{ color: "var(--text-muted)", fontSize: 11 }}>
+                {frames.length} 个镜头 · {totalDuration}s
+              </Typography.Text>
+            </div>
+            <Space size="small">
+              <Tooltip title="撤销 Ctrl+Z">
+                <Button size="small" type="text" icon={<UndoOutlined />} onClick={handleUndo} disabled={!canUndo} />
+              </Tooltip>
+              <Tooltip title="重做 Ctrl+Y">
+                <Button size="small" type="text" icon={<RedoOutlined />} onClick={handleRedo} disabled={!canRedo} />
+              </Tooltip>
+              <Button size="small" icon={<ExpandOutlined />} onClick={() => {
+                const fitBtn = document.querySelector('[title="适应画布 Ctrl+0"]') as HTMLButtonElement;
+                fitBtn?.click();
+              }}>
+                适应
+              </Button>
+              <Button size="small" icon={<SaveOutlined />} onClick={handleSaveLayout} loading={saving}>
+                保存
+              </Button>
+              <Button
+                size="small"
+                onClick={handleBatchRender}
+                loading={batchRendering}
+                style={{
+                  background: batchRendering ? "rgba(74,222,128,0.12)" : "linear-gradient(135deg, #1a4a2e, #1e5a3a)",
+                  border: "1px solid #2d6b4a",
+                  color: batchRendering ? "#4ade80" : "#6ee7a0",
+                  fontWeight: 600,
+                }}
+              >
+                ⚡ 批量
+              </Button>
+            </Space>
+          </div>
+        </>
+      )}
+    </div>
+  );
+}

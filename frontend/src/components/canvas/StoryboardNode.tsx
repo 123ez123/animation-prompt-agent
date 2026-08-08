@@ -1,0 +1,398 @@
+import { memo, useCallback, useState } from "react";
+import { Handle, Position, type NodeProps } from "@xyflow/react";
+import { Button, Spin, Tag } from "antd";
+import { PictureOutlined, CaretDownOutlined, CaretRightOutlined } from "@ant-design/icons";
+
+interface StoryboardNodeData {
+  segmentId: string;
+  scene: string;
+  duration: number;
+  preview: string;
+  imageUrl?: string;
+  status?: string;
+  onRender?: (segmentId: string, prompt: string) => void;
+  isRendering?: boolean;
+  onImageClick?: (imageUrl: string, label: string) => void;
+  /** Connected asset metadata — displayed as small chips */
+  assetChips?: Array<{ id: string; name: string; kind?: string }>;
+}
+
+const NODE_W = 280;
+
+function StoryboardNode({ data, selected }: NodeProps) {
+  const nodeData = data as unknown as StoryboardNodeData;
+  const {
+    segmentId,
+    scene,
+    duration,
+    preview,
+    imageUrl,
+    onRender,
+    isRendering,
+    onImageClick,
+    assetChips,
+  } = nodeData;
+
+  const [promptExpanded, setPromptExpanded] = useState(false);
+
+  const handleRenderClick = useCallback(
+    (e: React.MouseEvent) => {
+      e.stopPropagation();
+      if (onRender) onRender(segmentId, preview);
+    },
+    [onRender, segmentId, preview],
+  );
+
+  const handleImgError = useCallback(
+    (e: React.SyntheticEvent<HTMLImageElement>) => {
+      e.currentTarget.style.display = "none";
+      const fallback = e.currentTarget.parentElement?.querySelector(
+        ".sn-img-fallback",
+      ) as HTMLElement;
+      if (fallback) fallback.style.display = "flex";
+    },
+    [],
+  );
+
+  const isReady = !!imageUrl;
+  const promptLines = preview
+    ? preview.substring(0, promptExpanded ? 3000 : 200)
+    : "";
+  const promptTruncated = preview && preview.length > (promptExpanded ? 3000 : 200);
+
+  return (
+    <div
+      className="storyboard-node-card"
+      style={{
+        width: NODE_W,
+        background: selected
+          ? "linear-gradient(145deg, rgba(30,45,66,0.95) 0%, rgba(20,30,46,0.98) 100%)"
+          : "linear-gradient(145deg, rgba(20,28,40,0.92) 0%, rgba(14,20,30,0.96) 100%)",
+        border: selected ? "1.5px solid #70a7ff" : "1.5px solid rgba(30,41,59,0.7)",
+        borderRadius: 12,
+        fontSize: 13,
+        backdropFilter: "blur(12px)",
+        WebkitBackdropFilter: "blur(12px)",
+        boxShadow: selected
+          ? "0 0 0 1px rgba(112,167,255,0.25), 0 8px 32px rgba(0,0,0,0.5), inset 0 1px 0 rgba(255,255,255,0.03)"
+          : "0 4px 16px rgba(0,0,0,0.4), inset 0 1px 0 rgba(255,255,255,0.02)",
+        transition: "border-color 0.15s, box-shadow 0.15s, background 0.15s",
+        overflow: "hidden",
+        position: "relative",
+      }}
+    >
+      {/* Glass reflection sheen */}
+      <div
+        style={{
+          position: "absolute",
+          inset: 0,
+          borderRadius: 12,
+          background:
+            "radial-gradient(ellipse at 50% 0%, rgba(112,167,255,0.06) 0%, transparent 60%)",
+          pointerEvents: "none",
+          zIndex: 0,
+        }}
+      />
+
+      {/* ── ReactFlow handles ── */}
+      <Handle
+        type="target"
+        position={Position.Left}
+        style={{
+          background: "#70a7ff",
+          border: "2px solid #141921",
+          width: 10,
+          height: 10,
+          zIndex: 1,
+        }}
+      />
+      <Handle
+        type="source"
+        position={Position.Right}
+        style={{
+          background: "#70a7ff",
+          border: "2px solid #141921",
+          width: 10,
+          height: 10,
+          zIndex: 1,
+        }}
+      />
+
+      {/* ── Header ── */}
+      <div
+        style={{
+          position: "relative",
+          zIndex: 1,
+          display: "flex",
+          justifyContent: "space-between",
+          alignItems: "center",
+          padding: "10px 12px 6px",
+          borderBottom: "1px solid rgba(30,41,59,0.6)",
+        }}
+      >
+        <div style={{ display: "flex", alignItems: "center", gap: 6 }}>
+          <span
+            style={{
+              display: "inline-flex",
+              alignItems: "center",
+              justifyContent: "center",
+              width: 22,
+              height: 22,
+              borderRadius: "50%",
+              background: isReady
+                ? "linear-gradient(135deg, #1a4a2e, #2d6b4a)"
+                : "linear-gradient(135deg, #1e2d42, #1a2840)",
+              color: isReady ? "#4ade80" : "#70a7ff",
+              fontSize: 11,
+              fontWeight: 700,
+              boxShadow: isReady
+                ? "0 0 8px rgba(74,222,128,0.3)"
+                : "0 0 8px rgba(112,167,255,0.2)",
+            }}
+          >
+            {isReady ? "✓" : segmentId.replace(/^.*?(S\d+)$/, "$1")}
+          </span>
+          <strong style={{ color: "#70a7ff", fontSize: 12, letterSpacing: "0.02em" }}>
+            {segmentId}
+          </strong>
+        </div>
+        <span
+          style={{
+            color: "#ffc66d",
+            fontSize: 11,
+            background: "rgba(255,198,109,0.12)",
+            padding: "1px 6px",
+            borderRadius: 4,
+            fontWeight: 500,
+          }}
+        >
+          {duration}s
+        </span>
+      </div>
+
+      {/* ── Image / placeholder area ── */}
+      <div
+        style={{
+          position: "relative",
+          zIndex: 1,
+          height: 155,
+          background: "#0b0e13",
+          display: "flex",
+          alignItems: "center",
+          justifyContent: "center",
+          overflow: "hidden",
+          borderTop: "1px solid rgba(255,255,255,0.02)",
+          borderBottom: "1px solid rgba(0,0,0,0.3)",
+        }}
+      >
+        {isRendering ? (
+          <div style={{ textAlign: "center", padding: 16 }}>
+            <Spin size="default" />
+            <div style={{ fontSize: 11, color: "#f4d59b", marginTop: 8 }}>
+              AI 生成中...
+            </div>
+            <div style={{ fontSize: 10, color: "#546072", marginTop: 4 }}>
+              约 30-90 秒
+            </div>
+          </div>
+        ) : imageUrl ? (
+          <>
+            <img
+              src={imageUrl}
+              alt={segmentId}
+              style={{
+                width: "100%",
+                height: "100%",
+                objectFit: "cover",
+                cursor: "pointer",
+              }}
+              onClick={(e) => {
+                e.stopPropagation();
+                if (onImageClick) onImageClick(imageUrl, segmentId);
+              }}
+              onError={handleImgError}
+            />
+            <div
+              className="sn-img-fallback"
+              style={{
+                display: "none",
+                flexDirection: "column",
+                alignItems: "center",
+                gap: 4,
+              }}
+            >
+              <PictureOutlined style={{ fontSize: 28, color: "#f4a54d" }} />
+              <span style={{ fontSize: 10, color: "#f4a54d" }}>图片加载失败</span>
+            </div>
+          </>
+        ) : (
+          <div style={{ textAlign: "center", padding: 16 }}>
+            <PictureOutlined style={{ fontSize: 32, color: "#303947" }} />
+            <div
+              style={{
+                fontSize: 10,
+                color: "#546072",
+                marginTop: 6,
+                lineHeight: 1.4,
+                maxWidth: 230,
+                overflow: "hidden",
+                display: "-webkit-box",
+                WebkitLineClamp: 2,
+                WebkitBoxOrient: "vertical",
+              }}
+            >
+              {preview ? `💬 ${preview.substring(0, 80)}...` : "暂无提示词，请先生成"}
+            </div>
+          </div>
+        )}
+
+        {/* Segment ID watermark */}
+        <span
+          style={{
+            position: "absolute",
+            top: 6,
+            right: 8,
+            fontSize: 10,
+            color: "rgba(255,255,255,0.15)",
+            fontWeight: 600,
+          }}
+        >
+          {segmentId}
+        </span>
+      </div>
+
+      {/* ── Prompt preview ── */}
+      {preview && (
+        <div
+          style={{
+            position: "relative",
+            zIndex: 1,
+            borderBottom: "1px solid rgba(30,41,59,0.5)",
+          }}
+        >
+          <div
+            onClick={(e) => {
+              e.stopPropagation();
+              setPromptExpanded(!promptExpanded);
+            }}
+            style={{
+              display: "flex",
+              alignItems: "center",
+              gap: 4,
+              padding: "4px 10px",
+              cursor: "pointer",
+              userSelect: "none",
+              color: "#546072",
+              fontSize: 10,
+              fontWeight: 600,
+              letterSpacing: "0.03em",
+            }}
+          >
+            {promptExpanded ? <CaretDownOutlined /> : <CaretRightOutlined />}
+            💬 提示词
+          </div>
+          <div
+            style={{
+              padding: promptExpanded ? "2px 10px 8px" : "2px 10px 6px",
+              fontSize: 11,
+              color: "#93a0b2",
+              lineHeight: 1.5,
+              whiteSpace: promptExpanded ? "pre-wrap" : "nowrap",
+              overflow: "hidden",
+              textOverflow: promptExpanded ? undefined : "ellipsis",
+              maxHeight: promptExpanded ? 240 : 36,
+              overflowY: promptExpanded ? "auto" : "hidden",
+              wordBreak: "break-word",
+            }}
+          >
+            {promptLines}
+            {promptTruncated && !promptExpanded && (
+              <span style={{ color: "#546072" }}>…</span>
+            )}
+          </div>
+        </div>
+      )}
+
+      {/* ── Scene label ── */}
+      <div
+        style={{
+          position: "relative",
+          zIndex: 1,
+          padding: "6px 12px",
+          fontSize: 11,
+          color: "#93a0b2",
+          whiteSpace: "nowrap",
+          overflow: "hidden",
+          textOverflow: "ellipsis",
+          borderBottom: "1px solid rgba(30,41,59,0.5)",
+        }}
+        title={scene}
+      >
+        {scene || "未命名场景"}
+      </div>
+
+      {/* ── Connected asset chips ── */}
+      {assetChips && assetChips.length > 0 && (
+        <div
+          style={{
+            position: "relative",
+            zIndex: 1,
+            padding: "4px 10px",
+            display: "flex",
+            flexWrap: "wrap",
+            gap: 4,
+            borderBottom: "1px solid rgba(30,41,59,0.5)",
+          }}
+        >
+          <span style={{ fontSize: 9, color: "#475569", marginRight: 2, lineHeight: "20px" }}>
+            📎
+          </span>
+          {assetChips.map((chip) => (
+            <Tag
+              key={chip.id}
+              style={{
+                fontSize: 9,
+                lineHeight: "18px",
+                padding: "0 6px",
+                margin: 0,
+                borderRadius: 3,
+                background: "rgba(167,139,250,0.08)",
+                border: "1px solid rgba(167,139,250,0.2)",
+                color: "#c4b5fd",
+              }}
+            >
+              {chip.name.length > 8 ? chip.name.slice(0, 8) + "…" : chip.name}
+            </Tag>
+          ))}
+        </div>
+      )}
+
+      {/* ── Action bar ── */}
+      {onRender && (
+        <div style={{ position: "relative", zIndex: 1, padding: "6px 10px" }}>
+          <Button
+            block
+            size="small"
+            icon={<PictureOutlined />}
+            onClick={handleRenderClick}
+            loading={isRendering}
+            disabled={!preview}
+            style={{
+              fontSize: 12,
+              borderRadius: 6,
+              background: isReady
+                ? "rgba(30,41,59,0.6)"
+                : "linear-gradient(135deg, #1a3a5c, #1e4d7a)",
+              border: isReady ? "1px solid #303947" : "1px solid #2d5a8a",
+              color: isReady ? "#93a0b2" : "#70a7ff",
+            }}
+          >
+            {imageUrl ? "🔄 重新生成" : "🎬 生成构图"}
+          </Button>
+        </div>
+      )}
+    </div>
+  );
+}
+
+export default memo(StoryboardNode);

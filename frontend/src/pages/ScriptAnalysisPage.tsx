@@ -1,0 +1,228 @@
+import { useCallback, useEffect, useState } from "react";
+import { useParams } from "react-router-dom";
+import {
+  Typography,
+  Card,
+  Button,
+  Table,
+  Tag,
+  Progress,
+  App,
+  Space,
+  Spin,
+  Collapse,
+} from "antd";
+import { RobotOutlined, LoadingOutlined, FileTextOutlined } from "@ant-design/icons";
+import {
+  getProject,
+  getDocument,
+  analyzeScript,
+} from "../api/client";
+import { useJobStore } from "../store/jobStore";
+import PageHeader from "../components/layout/PageHeader";
+
+export default function ScriptAnalysisPage() {
+  const { pid } = useParams<{ pid: string }>();
+  const { message } = App.useApp();
+
+  const [project, setProject] = useState<any>(null);
+  const [episodeData, setEpisodeData] = useState<any>(null);
+  const [loading, setLoading] = useState(true);
+
+  // 全局 job store
+  const activeJob = useJobStore((s) => s.active);
+  const startTracking = useJobStore((s) => s.startTracking);
+  const refreshStatus = useJobStore((s) => s.refreshStatus);
+
+  const jobRunning = activeJob.status === "running" && activeJob.kind === "analyze";
+  const jobMessage = activeJob.result?.message || "";
+
+  const load = useCallback(async () => {
+    if (!pid) return;
+    setLoading(true);
+    try {
+      const [proj, doc] = await Promise.all([
+        getProject(pid),
+        getDocument(pid, "episode"),
+      ]);
+      setProject(proj);
+      setEpisodeData(doc.data || {});
+    } catch {
+      // project may not exist
+    }
+    setLoading(false);
+  }, [pid]);
+
+  useEffect(() => {
+    load();
+  }, [load]);
+
+  // 页面挂载时恢复轮询
+  useEffect(() => {
+    if (activeJob.jobId && activeJob.status === "running" && activeJob.kind === "analyze") {
+      refreshStatus();
+    }
+  }, []);
+
+  // 监听 job 完成
+  useEffect(() => {
+    if (activeJob.status === "success" && activeJob.kind === "analyze") {
+      message.success("AI 分析完成！");
+      load();
+    } else if (activeJob.status === "failed" && activeJob.kind === "analyze") {
+      message.error(`分析失败: ${activeJob.error || "未知错误"}`);
+    }
+  }, [activeJob.status]);
+
+  const handleAnalyze = async () => {
+    if (!pid) return;
+    try {
+      const res = await analyzeScript(pid);
+      startTracking(res.job_id, "analyze");
+    } catch (e: any) {
+      message.error(e?.response?.data?.detail || "启动分析失败");
+    }
+  };
+
+  if (loading) return <Spin size="large" style={{ display: "block", margin: "100px auto" }} />;
+  if (!project) return <Typography.Text>项目不存在</Typography.Text>;
+
+  const segments: any[] = episodeData?.segments || [];
+  const assets: any[] = episodeData?.assets || [];
+  const totalDuration = segments.reduce((s: number, g: any) => s + (g.duration || 0), 0);
+
+  const columns = [
+    {
+      title: "段落",
+      dataIndex: "segment_id",
+      width: 140,
+      render: (id: string, _: any, i: number) => (
+        <div>
+          <Tag color="blue">{id}</Tag>
+          <div style={{ fontSize: 11, color: "var(--text-muted)" }}>第 {i + 1} 段</div>
+        </div>
+      ),
+    },
+    {
+      title: "时长",
+      dataIndex: "duration",
+      width: 70,
+      render: (d: number) => <Tag color="gold">{d}s</Tag>,
+    },
+    {
+      title: "场景",
+      dataIndex: "scene",
+      width: 150,
+      ellipsis: true,
+    },
+    {
+      title: "戏剧目标",
+      dataIndex: "beat_goal",
+      ellipsis: true,
+      render: (text: string) => (
+        <Typography.Text style={{ maxWidth: 200 }} ellipsis>
+          {text}
+        </Typography.Text>
+      ),
+    },
+    {
+      title: "情绪",
+      width: 100,
+      render: (_: any, r: any) => {
+        const emo = r.director_fields?.emotion_intent || "";
+        return <Typography.Text ellipsis style={{ maxWidth: 90, fontSize: 13 }}>{emo}</Typography.Text>;
+      },
+    },
+    {
+      title: "镜头要求",
+      width: 120,
+      render: (_: any, r: any) => {
+        const cam = r.director_fields?.camera_must_show || "";
+        return <Typography.Text ellipsis style={{ maxWidth: 110, fontSize: 13 }}>{cam}</Typography.Text>;
+      },
+    },
+  ];
+
+  return (
+    <div className="page-enter" style={{ maxWidth: 1200, margin: "0 auto" }}>
+      <PageHeader
+        icon={<FileTextOutlined />}
+        title={project.name + " · 剧本分析"}
+        subtitle={`共 ${segments.length} 个段落 · ${assets.length} 项资产 · ${totalDuration} 秒预估总时长`}
+        breadcrumb={[{ label: "项目列表", path: "/" }, { label: project.name }]}
+        extra={
+          <Button icon={<RobotOutlined />} onClick={handleAnalyze} loading={jobRunning} disabled={jobRunning}>
+            {jobRunning ? "AI 分析中..." : "重新 AI 分析"}
+          </Button>
+        }
+      />
+
+      {/* AI running banner */}
+      {jobRunning && (
+        <div className="status-banner running">
+          <LoadingOutlined />
+          <div style={{ flex: 1 }}>
+            <strong>AI 正在分析剧本</strong>
+            {jobMessage && <span> — {jobMessage}</span>}
+            <Progress percent={99} status="active" showInfo={false} strokeColor="var(--color-warning)" style={{ marginTop: 6 }} />
+          </div>
+        </div>
+      )}
+
+      {/* ── 完整剧本（默认折叠）── */}
+      {project.script_text && (
+        <Card
+          style={{ marginBottom: 16, border: "1px solid var(--border-default)", background: "var(--bg-card)" }}
+          styles={{ body: { padding: 0 } }}
+        >
+          <Collapse
+            ghost
+            items={[{
+              key: "script",
+              label: <span style={{ fontSize: 14, fontWeight: 500 }}>完整剧本</span>,
+              children: (
+                <div
+                  style={{
+                    whiteSpace: "pre-wrap",
+                    wordBreak: "break-word",
+                    fontSize: 14,
+                    lineHeight: 1.9,
+                    color: "var(--text-primary)",
+                    padding: "8px 16px 16px",
+                    maxHeight: 500,
+                    overflow: "auto",
+                  }}
+                >
+                  {project.script_text}
+                </div>
+              ),
+            }]}
+          />
+        </Card>
+      )}
+
+      {/* ── 分段总览 ── */}
+      <Card
+        title="分段总览"
+        style={{ marginBottom: 16, border: "1px solid var(--border-default)", background: "var(--bg-card)" }}
+      >
+        <Table
+          dataSource={segments}
+          columns={columns}
+          rowKey="segment_id"
+          size="small"
+          pagination={false}
+          scroll={{ x: 800 }}
+        />
+      </Card>
+
+      {segments.length === 0 && !jobRunning && (
+        <Card style={{ textAlign: "center", padding: 40, border: "1px solid var(--border-default)", background: "var(--bg-card)" }}>
+          <Typography.Text style={{ color: "var(--text-secondary)" }}>
+            尚未分析剧本。请点击「AI 分析」按钮开始。
+          </Typography.Text>
+        </Card>
+      )}
+    </div>
+  );
+}

@@ -1,0 +1,167 @@
+import { useEffect, useState } from "react";
+import { Modal, Form, Input, Button, App, Spin, Divider, Typography, Tag } from "antd";
+import { SettingOutlined, EditOutlined, RobotOutlined, EyeOutlined, PictureOutlined, CheckCircleFilled, CloseCircleFilled } from "@ant-design/icons";
+import { getSettings, updateSettings, getServiceStatus, AppSettings } from "../../api/client";
+import { useNavigate } from "react-router-dom";
+
+const { Text } = Typography;
+
+interface Props {
+  open: boolean;
+  onClose: () => void;
+}
+
+export default function SettingsModal({ open, onClose }: Props) {
+  const [form] = Form.useForm<AppSettings>();
+  const [loading, setLoading] = useState(false);
+  const [fetching, setFetching] = useState(false);
+  const [status, setStatus] = useState<{ llm_ready: boolean; vision_ready: boolean; image_ready: boolean } | null>(null);
+  const { message } = App.useApp();
+  const navigate = useNavigate();
+
+  useEffect(() => {
+    if (open) {
+      setFetching(true);
+      Promise.all([
+        getSettings().then((s) => form.setFieldsValue(s)),
+        getServiceStatus().then(setStatus).catch(() => {}),
+      ])
+        .catch(() => message.error("读取设置失败"))
+        .finally(() => setFetching(false));
+    }
+  }, [open, form, message]);
+
+  const handleSave = async () => {
+    try {
+      const values = await form.validateFields();
+      setLoading(true);
+      await updateSettings(values);
+      message.success("设置已保存 ✅");
+      onClose();
+    } catch (err: any) {
+      if (err?.errorFields) return;
+      message.error("保存失败：" + (err?.message || "未知错误"));
+    } finally {
+      setLoading(false);
+    }
+  };
+
+  const statusBadge = (ready: boolean, label?: string) => (
+    <Tag
+      color={ready ? "green" : "default"}
+      icon={ready ? <CheckCircleFilled /> : <CloseCircleFilled />}
+      style={{ fontSize: 11, marginLeft: 6 }}
+    >
+      {ready ? (label || "已配置") : "未配置"}
+    </Tag>
+  );
+
+  const apiKeyField = (name: string, label: string, placeholder: string) => (
+    <Form.Item
+      label={label}
+      name={name}
+      rules={[{ required: false }]}
+    >
+      <Input.Password placeholder={placeholder} visibilityToggle />
+    </Form.Item>
+  );
+
+  return (
+    <Modal
+      title={<><SettingOutlined style={{ marginRight: 8 }} />设置</>}
+      open={open}
+      onCancel={onClose}
+      onOk={handleSave}
+      okText="保存"
+      cancelText="取消"
+      confirmLoading={loading}
+      destroyOnClose
+      width={560}
+    >
+      {fetching ? (
+        <div style={{ textAlign: "center", padding: 40 }}><Spin /></div>
+      ) : (
+        <Form form={form} layout="vertical" style={{ marginTop: 8 }}>
+          {/* ── DeepSeek LLM ── */}
+          <div style={{ background: "#141920", borderRadius: 8, padding: "12px 16px", marginBottom: 16, border: "1px solid #1e293b" }}>
+            <Text strong style={{ color: "#70a7ff", fontSize: 14 }}>
+              <RobotOutlined /> DeepSeek LLM（文本生成 / 分析）
+              {status && statusBadge(status.llm_ready, "核心服务")}
+            </Text>
+            {!status?.llm_ready && (
+              <div style={{ color: "#f4a54d", fontSize: 11, marginTop: 2 }}>⚠ 必须配置后才能使用 AI 分析和提示词生成</div>
+            )}
+            {apiKeyField("llm_api_key", "API Key", "sk-...")}
+            <Form.Item label="API 地址" name="llm_api_base">
+              <Input placeholder="https://api.deepseek.com/v1" />
+            </Form.Item>
+            <Form.Item label="模型名" name="llm_model" rules={[{ required: true, message: "必填" }]}>
+              <Input placeholder="deepseek-chat" />
+            </Form.Item>
+          </div>
+
+          {/* ── Minimax Vision ── */}
+          <div style={{ background: "#141920", borderRadius: 8, padding: "12px 16px", marginBottom: 16, border: "1px solid #1e293b" }}>
+            <Text strong style={{ color: "#70a7ff", fontSize: 14 }}>
+              <EyeOutlined /> Minimax Vision（看图理解 / 参考图分析）
+              {status && statusBadge(status.vision_ready, "可选")}
+            </Text>
+            {!status?.vision_ready && (
+              <div style={{ color: "#93a0b2", fontSize: 11, marginTop: 2 }}>💡 未配置时自动使用 DeepSeek 文字描述代替图片分析</div>
+            )}
+            {apiKeyField("vision_api_key", "API Key", "输入 Minimax API Key...")}
+            <Form.Item label="API 地址" name="vision_api_base">
+              <Input placeholder="https://api.minimax.chat/v1" />
+            </Form.Item>
+            <Form.Item label="模型名" name="vision_model" rules={[{ required: true, message: "必填" }]}>
+              <Input placeholder="minimax-m2" />
+            </Form.Item>
+          </div>
+
+          {/* ── Runninghub 图片生成 ── */}
+          <div style={{ background: "#141920", borderRadius: 8, padding: "12px 16px", marginBottom: 12, border: "1px solid #1e293b" }}>
+            <Text strong style={{ color: "#70a7ff", fontSize: 14 }}>
+              <PictureOutlined /> Runninghub（图片 / 视频生成）
+              {status && statusBadge(status.image_ready, "可选")}
+            </Text>
+            {apiKeyField("image_api_key", "API Key", "输入 Runninghub Enterprise-Shared Key...")}
+            <Form.Item label="API 地址" name="image_api_base">
+              <Input placeholder="https://www.runninghub.ai" />
+            </Form.Item>
+            <Form.Item label="文生图端点" name="image_endpoint">
+              <Input placeholder="rhart-image-n-g31-flash/text-to-image（最便宜）" />
+            </Form.Item>
+            <Form.Item label="资产概念图风格" name="asset_gen_style">
+              <Input placeholder="3D 渲染风格" />
+            </Form.Item>
+            <Form.Item label="资产提示词系统指令" name="asset_gen_system_prompt">
+              <Input.TextArea
+                rows={6}
+                placeholder="系统提示词模板…"
+                style={{ fontSize: 11, fontFamily: "monospace", lineHeight: 1.6 }}
+              />
+            </Form.Item>
+            <Form.Item label="图生图端点（默认）" name="image_to_image_endpoint">
+              <Input placeholder="rhart-image-n-g31-flash/image-to-image（最便宜）" />
+            </Form.Item>
+            <Form.Item label="图生图备选" name="image_to_image_alt_endpoint">
+              <Input placeholder="rhart-image-n-pro/text-to-image（PRO 品质）" />
+            </Form.Item>
+            <div style={{ fontSize: 11, color: "#546072", marginTop: -8, marginBottom: 8 }}>
+              💡 可选端点：全能图片V2 (最便宜) | 全能图片PRO | 悠船v7 (MJ风格) | GPT Image 2 | Seedream v5
+            </div>
+          </div>
+
+          {/* ── Skill 文档入口 ── */}
+          <Divider style={{ margin: "8px 0" }} />
+          <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between" }}>
+            <span style={{ color: "#8bb4f8", fontWeight: 500 }}>📝 提示词 Skill 文档</span>
+            <Button type="link" onClick={() => { onClose(); navigate("/skill-editor"); }} style={{ fontSize: 13, padding: 0 }}>
+              <EditOutlined /> 打开编辑
+            </Button>
+          </div>
+        </Form>
+      )}
+    </Modal>
+  );
+}

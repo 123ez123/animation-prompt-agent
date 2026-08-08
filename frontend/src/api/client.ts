@@ -1,0 +1,120 @@
+import axios from "axios";
+
+const api = axios.create({ baseURL: "/api" });
+
+// ── 项目 ──
+export interface ProjectItem {
+  id: string;
+  name: string;
+  visual_style: string;
+  target_model: string;
+  script_text: string;
+  created_at: string;
+}
+export const listProjects = () => api.get("/projects").then((r) => r.data as ProjectItem[]);
+export const createProject = (body: {
+  name: string;
+  visual_style?: string;
+  target_model?: string;
+  script: string;
+}) => api.post("/projects", body).then((r) => r.data);
+export const getProject = (pid: string) =>
+  api.get(`/projects/${pid}`).then((r) => r.data);
+export const deleteProject = (pid: string) =>
+  api.delete(`/projects/${pid}`).then((r) => r.data);
+
+// ── 文档 ──
+export const getDocument = (pid: string, kind = "episode") =>
+  api.get(`/projects/${pid}/documents`, { params: { kind } }).then((r) => r.data);
+export const saveDocument = (
+  pid: string,
+  kind: string,
+  data: unknown,
+  version: number
+) => api.put(`/projects/${pid}/documents`, { kind, data, version }).then((r) => r.data);
+
+// ── 资产 ──
+export const listAssets = (pid: string) =>
+  api.get(`/projects/${pid}/assets`).then((r) => r.data);
+export const uploadAssetImage = (pid: string, aid: string, file: File) => {
+  const fd = new FormData();
+  fd.append("file", file);
+  return api
+    .post(`/projects/${pid}/assets/${aid}/image`, fd, {
+      headers: { "X-Filename": encodeURIComponent(file.name) },
+    })
+    .then((r) => r.data);
+};
+export const markAssetNone = (pid: string, aid: string) =>
+  api.post(`/projects/${pid}/assets/${aid}/none`).then((r) => r.data);
+export const generateAssetImage = (pid: string, aid: string, prompt?: string) =>
+  api.post(`/projects/${pid}/assets/${aid}/generate`, prompt ? { prompt } : {}).then((r) => r.data);
+
+// ── AI ──
+export const analyzeScript = (pid: string) =>
+  api.post(`/projects/${pid}/ai/analyze`).then((r) => r.data);
+export const generatePrompts = (pid: string) =>
+  api.post(`/projects/${pid}/ai/generate-prompts`).then((r) => r.data);
+export const regeneratePrompt = (pid: string, segmentId: string) =>
+  api.post(`/projects/${pid}/ai/regenerate-prompt`, { segment_id: segmentId }).then((r) => r.data);
+export const getJob = (jobId: string) =>
+  api.get(`/jobs/${jobId}`).then((r) => r.data);
+
+// ── 画布 ──
+export const getStoryboard = (pid: string) =>
+  api.get(`/projects/${pid}/storyboard`).then((r) => r.data);
+export const saveStoryboard = (pid: string, data: unknown) =>
+  api.put(`/projects/${pid}/storyboard`, data).then((r) => r.data);
+export const renderStoryboard = (pid: string, segmentId: string, prompt: string, model?: string) =>
+  api.post(`/projects/${pid}/storyboard/render`, { segment_id: segmentId, prompt, model }).then((r) => r.data);
+export const batchRenderStoryboard = (
+  pid: string,
+  segments: Array<{ segment_id: string; prompt: string; model?: string }>,
+) =>
+  api.post(`/projects/${pid}/storyboard/batch-render`, { segments }).then((r) => r.data);
+
+// ── 画布图片上传 ──
+export const uploadCanvasImage = (pid: string, file: File) => {
+  const fd = new FormData();
+  fd.append("file", file);
+  return api.post(`/projects/${pid}/upload-image`, fd).then((r) => r.data);
+};
+
+// ── 设置 ──
+export interface AppSettings {
+  llm_api_key: string;
+  llm_api_base: string;
+  llm_model: string;
+  vision_api_key: string;
+  vision_api_base: string;
+  vision_model: string;
+  image_api_key: string;
+  image_api_base: string;
+  image_endpoint: string;
+  image_to_image_endpoint: string;
+  image_to_image_alt_endpoint: string;
+  asset_gen_style: string;
+  asset_gen_system_prompt: string;
+}
+export const getSettings = () =>
+  api.get("/settings").then((r) => r.data as Promise<AppSettings>);
+export const updateSettings = (body: AppSettings) =>
+  api.put("/settings", body).then((r) => r.data);
+export const getSkill = () =>
+  api.get("/settings/skill").then((r) => r.data);
+export const updateSkill = (content: string) =>
+  api.put("/settings/skill", { content }).then((r) => r.data);
+export const getServiceStatus = () =>
+  api.get("/settings/status").then((r) => r.data as Promise<{
+    llm_ready: boolean;
+    vision_ready: boolean;
+    image_ready: boolean;
+  }>);
+
+// ── Agent 对话 ──
+export const agentChat = (pid: string, message: string) =>
+  api.post(`/projects/${pid}/chat`, { message }).then((r) => r.data);
+export const getChatHistory = (pid: string) =>
+  api.get(`/projects/${pid}/chat/history`).then((r) => r.data);
+
+export default api;

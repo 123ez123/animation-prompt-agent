@@ -11,3 +11,8 @@ projects/
 assets/
 *.zip
 *.html
+data/
+frontend/dist/
+frontend/node_modules/
+*.upload
+*.db

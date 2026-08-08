@@ -1,0 +1,73 @@
+"""Pydantic 请求/响应模型。"""
+from __future__ import annotations
+
+from datetime import datetime
+from typing import Any
+
+from pydantic import BaseModel, Field
+
+
+# ── 项目 ──
+
+class ProjectCreate(BaseModel):
+    name: str
+    visual_style: str = ""
+    target_model: str = "Seedance 2.0"
+    script: str = ""
+
+
+class ProjectResponse(BaseModel):
+    id: str
+    name: str
+    visual_style: str
+    target_model: str
+    script_text: str
+    created_at: str
+
+
+# ── 文档 ──
+
+class DocumentResponse(BaseModel):
+    id: int
+    project_id: str
+    kind: str
+    data: dict[str, Any]
+    version: int
+    updated_at: str
+
+
+class DocumentSave(BaseModel):
+    kind: str
+    data: dict[str, Any]
+    version: int
+
+
+# ── Job ──
+
+class JobResponse(BaseModel):
+    id: str
+    kind: str
+    status: str
+    result: dict[str, Any] | None = None
+    error: str | None = None
+    created_at: str
+
+
+# ── Chat ──
+
+class ChatRequest(BaseModel):
+    message: str
+
+
+class ChatAction(BaseModel):
+    type: str
+    segment_id: str | None = None
+    asset_id: str | None = None
+    field: str | None = None
+    op: str | None = None
+    value: Any = None
+
+
+class ChatResponse(BaseModel):
+    reply: str
+    applied: list[dict[str, Any]] = []

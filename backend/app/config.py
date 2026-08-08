@@ -1,0 +1,96 @@
+"""应用配置，从 .env 和环境变量读取。设置页面可动态覆盖。"""
+from __future__ import annotations
+
+import json
+import os
+from pathlib import Path
+
+from dotenv import load_dotenv
+
+ROOT = Path(__file__).resolve().parents[2]
+load_dotenv(ROOT / "backend" / ".env")
+
+
+def _load_json_settings(data_dir: Path) -> dict:
+    """从 data/settings.json 加载运行时保存的设置（优先级高于 .env）。"""
+    sf = data_dir / "settings.json"
+    if sf.exists():
+        try:
+            return json.loads(sf.read_text("utf-8"))
+        except (json.JSONDecodeError, OSError):
+            pass
+    return {}
+
+
+# 旧版 .env 变量名映射 (RUNNINGHUB_* → 新版名称)
+_LEGACY_MAP: dict[str, str] = {
+    "RUNNINGHUB_API_KEY": "LLM_API_KEY",
+    "RUNNINGHUB_LLM_MODEL": "LLM_MODEL",
+    "RUNNINGHUB_IMAGE_ENDPOINT": "IMAGE_ENDPOINT",
+    "RUNNINGHUB_IMAGE_TO_IMAGE_ENDPOINT": "IMAGE_TO_IMAGE_ENDPOINT",
+    "RUNNINGHUB_IMAGE_TO_IMAGE_ALT_ENDPOINT": "IMAGE_TO_IMAGE_ALT_ENDPOINT",
+}
+
+
+def _env(key: str, default: str = "") -> str:
+    """读取环境变量，兼容旧 RUNNINGHUB_ 前缀变量名。"""
+    val = os.getenv(key, "")
+    if val:
+        return val
+    # 反向查找：当前 key 是否在旧版映射中
+    for legacy_name, new_name in _LEGACY_MAP.items():
+        if new_name == key:
+            val = os.getenv(legacy_name, "")
+            if val:
+                return val
+            break
+    return default
+
+
+class Settings:
+    # ── DeepSeek LLM ──
+    llm_api_key: str = _env("LLM_API_KEY", "")
+    llm_api_base: str = _env("LLM_API_BASE", "https://api.deepseek.com/v1")
+    llm_model: str = _env("LLM_MODEL", "deepseek-chat")
+
+    # ── Minimax Vision ──
+    vision_api_key: str = _env("VISION_API_KEY", "")
+    vision_api_base: str = _env("VISION_API_BASE", "https://api.minimax.chat/v1")
+    vision_model: str = _env("VISION_MODEL", "minimax-m2")
+
+    # ── Runninghub 图片生成 ──
+    image_api_key: str = _env("IMAGE_API_KEY", "")
+    image_api_base: str = _env("IMAGE_API_BASE", "https://www.runninghub.ai")
+    image_endpoint: str = _env("IMAGE_ENDPOINT", "rhart-image-n-g31-flash/text-to-image")                      # 文生图（默认最便宜）
+    image_to_image_endpoint: str = _env("IMAGE_TO_IMAGE_ENDPOINT", "rhart-image-n-g31-flash/image-to-image")    # 图生图（默认最便宜）
+    image_to_image_alt_endpoint: str = _env("IMAGE_TO_IMAGE_ALT_ENDPOINT", "rhart-image-n-pro/text-to-image")  # 图生图备选（PRO 品质）
+
+    # ── 存储后端 ──
+    storage_backend: str = _env("STORAGE_BACKEND", "local")   # "local" | "cos"
+    # 腾讯云 COS 配置（仅 storage_backend=cos 时生效）
+    cos_secret_id: str = _env("COS_SECRET_ID", "")
+    cos_secret_key: str = _env("COS_SECRET_KEY", "")
+    cos_bucket: str = _env("COS_BUCKET", "")
+    cos_region: str = _env("COS_REGION", "ap-guangzhou")
+
+    # ── 服务 ──
+    host: str = os.getenv("HOST", "0.0.0.0")
+    port: int = int(os.getenv("PORT", "8866"))
+    data_dir: Path = ROOT / "data"
+    db_url: str = f"sqlite:///{ROOT / 'data' / 'app.db'}"
+
+
+settings = Settings()
+
+# 启动时合并 data/settings.json 中的运行时设置（覆盖 .env 默认值）
+_json_override = _load_json_settings(settings.data_dir)
+_field_names = [
+    "llm_api_key", "llm_api_base", "llm_model",
+    "vision_api_key", "vision_api_base", "vision_model",
+    "image_api_key", "image_api_base",
+    "image_endpoint", "image_to_image_endpoint", "image_to_image_alt_endpoint",
+    "storage_backend", "cos_secret_id", "cos_secret_key", "cos_bucket", "cos_region",
+]
+for _k in _field_names:
+    if _json_override.get(_k):
+        setattr(settings, _k, _json_override[_k])

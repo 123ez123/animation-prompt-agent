@@ -1,0 +1,454 @@
+/* ═══════════════════════════════════════════════════════
+   Design Tokens — 全局 CSS 变量
+   ═══════════════════════════════════════════════════════ */
+
+:root {
+  /* ── 主色调 ── */
+  --color-primary: #6c9fff;
+  --color-primary-soft: rgba(108, 159, 255, 0.12);
+  --color-primary-glow: rgba(108, 159, 255, 0.25);
+
+  /* ── 语义色 ── */
+  --color-success: #4ecf8b;
+  --color-success-soft: rgba(78, 207, 139, 0.12);
+  --color-success-border: #1e4d35;
+  --color-warning: #f4b847;
+  --color-warning-soft: rgba(244, 184, 71, 0.12);
+  --color-warning-border: #5a3e1a;
+  --color-danger: #f3706a;
+  --color-danger-soft: rgba(243, 112, 106, 0.12);
+  --color-info: #5ec5d4;
+  --color-info-soft: rgba(94, 197, 212, 0.12);
+
+  /* ── 资产类型色 ── */
+  --color-character: #f59e0b;
+  --color-character-soft: rgba(245, 158, 11, 0.12);
+  --color-location: #06b6d4;
+  --color-location-soft: rgba(6, 182, 212, 0.12);
+  --color-prop: #a78bfa;
+  --color-prop-soft: rgba(167, 139, 250, 0.12);
+  --color-vehicle: #f472b6;
+  --color-vehicle-soft: rgba(244, 114, 182, 0.12);
+
+  /* ── 背景层次 (深→浅) ── */
+  --bg-app: #0b0e14;
+  --bg-sidebar: #0f131b;
+  --bg-surface: #151a23;
+  --bg-card: #1a202b;
+  --bg-card-hover: #1e2633;
+  --bg-input: #11161e;
+  --bg-toolbar: rgba(15, 19, 25, 0.94);
+
+  /* ── 文字 ── */
+  --text-primary: #e8edf4;
+  --text-secondary: #94a3b8;
+  --text-muted: #5c6e84;
+
+  /* ── 边框 ── */
+  --border-default: #232d3b;
+  --border-strong: #2d3a4d;
+  --border-accent: rgba(108, 159, 255, 0.25);
+
+  /* ── 圆角 ── */
+  --radius-sm: 6px;
+  --radius-md: 10px;
+  --radius-lg: 14px;
+
+  /* ── 阴影 ── */
+  --shadow-card: 0 1px 3px rgba(0, 0, 0, 0.3), 0 0 0 1px rgba(255, 255, 255, 0.03);
+  --shadow-card-hover: 0 4px 16px rgba(0, 0, 0, 0.4), 0 0 0 1px rgba(108, 159, 255, 0.08);
+  --shadow-button: 0 2px 8px rgba(108, 159, 255, 0.2);
+  --shadow-fab: 0 4px 20px rgba(108, 159, 255, 0.35);
+
+  /* ── 过渡 ── */
+  --transition-fast: 0.15s ease;
+  --transition-normal: 0.2s ease;
+  --transition-slow: 0.3s ease;
+}
+
+/* ═══════════════════════════════════════════════════════
+   Global Reset
+   ═══════════════════════════════════════════════════════ */
+
+* {
+  margin: 0;
+  padding: 0;
+  box-sizing: border-box;
+}
+
+html, body, #root {
+  height: 100%;
+  font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", "Microsoft YaHei", sans-serif;
+  background: var(--bg-app);
+  color: var(--text-primary);
+}
+
+/* ═══════════════════════════════════════════════════════
+   Scrollbar
+   ═══════════════════════════════════════════════════════ */
+
+::-webkit-scrollbar {
+  width: 6px;
+  height: 6px;
+}
+::-webkit-scrollbar-track {
+  background: transparent;
+}
+::-webkit-scrollbar-thumb {
+  background: var(--border-strong);
+  border-radius: 3px;
+}
+::-webkit-scrollbar-thumb:hover {
+  background: var(--text-muted);
+}
+
+/* ═══════════════════════════════════════════════════════
+   Page Transition
+   ═══════════════════════════════════════════════════════ */
+
+.page-enter {
+  animation: pageIn var(--transition-normal) ease both;
+}
+
+@keyframes pageIn {
+  from {
+    opacity: 0;
+    transform: translateY(8px);
+  }
+  to {
+    opacity: 1;
+    transform: translateY(0);
+  }
+}
+
+/* ═══════════════════════════════════════════════════════
+   Shared Component Styles
+   ═══════════════════════════════════════════════════════ */
+
+/* Card hover lift */
+.card-lift {
+  transition: transform var(--transition-fast), box-shadow var(--transition-fast);
+}
+.card-lift:hover {
+  transform: translateY(-2px);
+  box-shadow: var(--shadow-card-hover) !important;
+}
+
+/* Status dot */
+.status-dot {
+  display: inline-block;
+  width: 7px;
+  height: 7px;
+  border-radius: 50%;
+  flex-shrink: 0;
+}
+.status-dot.active  { background: var(--color-success); box-shadow: 0 0 6px rgba(78, 207, 139, 0.5); }
+.status-dot.idle    { background: var(--text-muted); }
+.status-dot.warning { background: var(--color-warning); box-shadow: 0 0 6px rgba(244, 184, 71, 0.5); }
+
+/* Section card accent border */
+.card-accent {
+  position: relative;
+  overflow: hidden;
+}
+.card-accent::before {
+  content: "";
+  position: absolute;
+  left: 0;
+  top: 0;
+  bottom: 0;
+  width: 3px;
+  border-radius: 3px 0 0 3px;
+}
+.card-accent.primary::before  { background: var(--color-primary); }
+.card-accent.success::before  { background: var(--color-success); }
+.card-accent.warning::before  { background: var(--color-warning); }
+.card-accent.danger::before   { background: var(--color-danger); }
+.card-accent.character::before { background: var(--color-character); }
+.card-accent.location::before  { background: var(--color-location); }
+.card-accent.prop::before      { background: var(--color-prop); }
+.card-accent.vehicle::before   { background: var(--color-vehicle); }
+
+/* Button hover scale */
+.ant-btn:not(.ant-btn-link):not(.ant-btn-text):hover {
+  transform: scale(1.03);
+}
+
+/* Saved flash */
+@keyframes savedFlash {
+  0%   { box-shadow: 0 0 0 0 rgba(78, 207, 139, 0.5); }
+  50%  { box-shadow: 0 0 0 6px rgba(78, 207, 139, 0); }
+  100% { box-shadow: 0 0 0 0 rgba(78, 207, 139, 0); }
+}
+.saved-flash {
+  animation: savedFlash 1.2s ease;
+}
+
+/* ═══════════════════════════════════════════════════════
+   Agent FAB — 悬浮按钮
+   ═══════════════════════════════════════════════════════ */
+
+.agent-fab {
+  position: fixed;
+  bottom: 24px;
+  right: 24px;
+  z-index: 1000;
+  width: 56px;
+  height: 56px;
+  border-radius: 50%;
+  background: linear-gradient(135deg, var(--color-primary), #8b7cf0);
+  color: #fff;
+  border: none;
+  font-size: 24px;
+  cursor: pointer;
+  box-shadow: var(--shadow-fab);
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  transition: transform var(--transition-fast), box-shadow var(--transition-fast);
+}
+
+.agent-fab:hover {
+  transform: scale(1.08);
+  box-shadow: 0 6px 28px rgba(108, 159, 255, 0.55);
+}
+
+/* ═══════════════════════════════════════════════════════
+   PageHeader — 统一页面头部
+   ═══════════════════════════════════════════════════════ */
+
+.page-header {
+  display: flex;
+  justify-content: space-between;
+  align-items: flex-start;
+  margin-bottom: 20px;
+  flex-wrap: wrap;
+  gap: 12px;
+}
+
+.page-header-left {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+
+.page-header-title {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+}
+
+.page-header-title .anticon {
+  font-size: 22px;
+  color: var(--color-primary);
+}
+
+.page-header-title h3 {
+  margin: 0 !important;
+  color: var(--text-primary) !important;
+  font-weight: 700;
+}
+
+.page-header-subtitle {
+  color: var(--text-secondary);
+  font-size: 13px;
+  margin-left: 32px;
+}
+
+/* ═══════════════════════════════════════════════════════
+   Status Banner — AI 进度 / 成功 / 失败
+   ═══════════════════════════════════════════════════════ */
+
+.status-banner {
+  margin-bottom: 16px;
+  padding: 14px 18px;
+  border-radius: var(--radius-md);
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  font-size: 14px;
+  animation: pageIn var(--transition-normal) ease both;
+}
+
+.status-banner.running {
+  background: linear-gradient(135deg, #2a2216, #1f1a10);
+  border: 1px solid var(--color-warning-border);
+  color: var(--color-warning);
+}
+
+.status-banner.success {
+  background: linear-gradient(135deg, #16261e, #101d16);
+  border: 1px solid var(--color-success-border);
+  color: var(--color-success);
+}
+
+.status-banner.failed {
+  background: linear-gradient(135deg, #2a1616, #1f1010);
+  border: 1px solid #6b2a2a;
+  color: var(--color-danger);
+}
+
+.status-banner .anticon {
+  font-size: 20px;
+  flex-shrink: 0;
+}
+
+/* ═══════════════════════════════════════════════════════
+   Director Content — 导演阐述富文本渲染
+   ═══════════════════════════════════════════════════════ */
+
+.director-content b,
+.director-content strong {
+  color: var(--color-warning);
+}
+.director-content i,
+.director-content em {
+  color: var(--color-success);
+}
+.director-content u {
+  text-decoration-color: var(--color-primary);
+}
+.director-content p {
+  margin: 4px 0;
+}
+.director-content br + br {
+  display: block;
+  content: "";
+  margin-top: 4px;
+}
+.director-content h1, .director-content h2, .director-content h3,
+.director-content h4, .director-content h5, .director-content h6 {
+  color: var(--color-primary);
+  font-size: 1.05em;
+  margin: 6px 0 2px;
+}
+
+/* ═══════════════════════════════════════════════════════
+   Canvas — Starfield background animation
+   ═══════════════════════════════════════════════════════ */
+
+.canvas-starfield {
+  position: absolute;
+  inset: 0;
+  pointer-events: none;
+  z-index: 0;
+}
+
+.canvas-starfield::before,
+.canvas-starfield::after {
+  content: "";
+  position: absolute;
+  inset: 0;
+  background-image:
+    radial-gradient(1px 1px at 10% 20%, rgba(255,255,255,0.15), transparent),
+    radial-gradient(1px 1px at 30% 60%, rgba(255,255,255,0.12), transparent),
+    radial-gradient(1.5px 1.5px at 50% 10%, rgba(255,255,255,0.18), transparent),
+    radial-gradient(1px 1px at 70% 80%, rgba(255,255,255,0.10), transparent),
+    radial-gradient(1.5px 1.5px at 90% 40%, rgba(255,255,255,0.14), transparent),
+    radial-gradient(1px 1px at 20% 90%, rgba(255,255,255,0.11), transparent),
+    radial-gradient(1px 1px at 60% 35%, rgba(255,255,255,0.13), transparent),
+    radial-gradient(1.5px 1.5px at 85% 70%, rgba(255,255,255,0.16), transparent);
+  background-size: 200px 200px;
+}
+
+.canvas-starfield::before {
+  animation: canvas-starfield-twinkle-a 5.4s steps(9, end) infinite;
+}
+
+.canvas-starfield::after {
+  animation: canvas-starfield-twinkle-b 7.2s steps(11, end) infinite;
+  background-image:
+    radial-gradient(1px 1px at 15% 45%, rgba(255,255,255,0.10), transparent),
+    radial-gradient(1.5px 1.5px at 40% 15%, rgba(255,255,255,0.14), transparent),
+    radial-gradient(1px 1px at 65% 75%, rgba(255,255,255,0.09), transparent),
+    radial-gradient(1px 1px at 80% 25%, rgba(255,255,255,0.12), transparent),
+    radial-gradient(1.5px 1.5px at 5% 65%, rgba(255,255,255,0.15), transparent),
+    radial-gradient(1px 1px at 55% 55%, rgba(255,255,255,0.11), transparent);
+}
+
+@keyframes canvas-starfield-twinkle-a {
+  0%, 100% { opacity: 0.30; }
+  50%      { opacity: 0.70; }
+}
+
+@keyframes canvas-starfield-twinkle-b {
+  0%, 100% { opacity: 0.50; }
+  50%      { opacity: 0.18; }
+}
+
+/* ═══════════════════════════════════════════════════════
+   ReactFlow — dark theme overrides
+   ═══════════════════════════════════════════════════════ */
+
+.react-flow {
+  background: var(--bg-app) !important;
+}
+
+.react-flow__background {
+  background: var(--bg-app) !important;
+}
+
+.react-flow__node {
+  cursor: grab !important;
+}
+
+.react-flow__node:active {
+  cursor: grabbing !important;
+}
+
+.react-flow__nodesselection-rect {
+  background: var(--color-primary-soft) !important;
+  border: 1px solid rgba(108, 159, 255, 0.3) !important;
+}
+
+.react-flow__edge-path {
+  stroke: var(--color-primary) !important;
+}
+
+.react-flow__minimap {
+  border-radius: var(--radius-md) !important;
+  overflow: hidden !important;
+}
+
+.react-flow__controls {
+  box-shadow: 0 4px 12px rgba(0,0,0,0.4) !important;
+}
+
+.react-flow__controls-button {
+  background: #141921 !important;
+  border-color: var(--border-default) !important;
+  fill: var(--text-secondary) !important;
+}
+
+.react-flow__controls-button:hover {
+  background: #1e293b !important;
+}
+
+/* ═══════════════════════════════════════════════════════
+   Responsive — 响应式适配
+   ═══════════════════════════════════════════════════════ */
+
+@media (max-width: 768px) {
+  .page-header {
+    flex-direction: column;
+    align-items: stretch;
+  }
+
+  .page-header-subtitle {
+    margin-left: 0;
+  }
+
+  .agent-fab {
+    bottom: 16px;
+    right: 16px;
+    width: 48px;
+    height: 48px;
+    font-size: 20px;
+  }
+}
+
+@media (max-width: 640px) {
+  .responsive-grid {
+    grid-template-columns: 1fr !important;
+  }
+}

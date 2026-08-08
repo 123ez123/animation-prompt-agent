@@ -1,0 +1,338 @@
+import { useCallback, useEffect, useRef, useState } from "react";
+import { useParams } from "react-router-dom";
+import {
+  Typography,
+  Card,
+  Button,
+  Input,
+  Tag,
+  Progress,
+  App,
+  Spin,
+  Space,
+  Empty,
+  Badge,
+  Tooltip,
+} from "antd";
+import { RobotOutlined, CopyOutlined, CheckCircleOutlined, LoadingOutlined, FormOutlined, ReloadOutlined } from "@ant-design/icons";
+import {
+  getProject,
+  getDocument,
+  saveDocument,
+  generatePrompts,
+  regeneratePrompt,
+} from "../api/client";
+import { useJobStore } from "../store/jobStore";
+import PageHeader from "../components/layout/PageHeader";
+
+const { TextArea } = Input;
+
+interface PromptItem {
+  segment_id: string;
+  order: number;
+  prompt: string;
+  scene: string;
+  duration: number;
+}
+
+export default function PromptGenerationPage() {
+  const { pid } = useParams<{ pid: string }>();
+  const { message } = App.useApp();
+  const [project, setProject] = useState<any>(null);
+  const [prompts, setPrompts] = useState<PromptItem[]>([]);
+  const [docVersion, setDocVersion] = useState(0);
+  const [loading, setLoading] = useState(true);
+  const [saving, setSaving] = useState(false);
+  const [isDirty, setIsDirty] = useState(false);
+  const [copiedId, setCopiedId] = useState<string | null>(null);
+  const [regenerating, setRegenerating] = useState<Record<string, boolean>>({});
+
+  // ── Unsaved changes warning ──
+  useEffect(() => {
+    const handler = (e: BeforeUnloadEvent) => {
+      if (isDirty) {
+        e.preventDefault();
+        e.returnValue = "";
+      }
+    };
+    window.addEventListener("beforeunload", handler);
+    return () => window.removeEventListener("beforeunload", handler);
+  }, [isDirty]);
+
+  // 全局 job store
+  const activeJob = useJobStore((s) => s.active);
+  const startTracking = useJobStore((s) => s.startTracking);
+  const refreshStatus = useJobStore((s) => s.refreshStatus);
+
+  const jobRunning = activeJob.status === "running";
+  const progress = activeJob.result?.progress || 0;
+  const total = activeJob.result?.total || 0;
+  const currentSeg = activeJob.result?.current_segment || "";
+
+  const load = useCallback(async () => {
+    if (!pid) return;
+    setLoading(true);
+    try {
+      const [proj, doc] = await Promise.all([
+        getProject(pid),
+        getDocument(pid, "prompts"),
+      ]);
+      setProject(proj);
+      const data = doc.data || { prompts: [] };
+      setPrompts(data.prompts || []);
+      setDocVersion(doc.version || 0);
+      setIsDirty(false);
+    } catch {}
+    setLoading(false);
+  }, [pid]);
+
+  useEffect(() => { load(); }, [load]);
+
+  // 页面挂载时恢复轮询
+  useEffect(() => {
+    if (activeJob.jobId && activeJob.status === "running") {
+      refreshStatus();
+    }
+  }, []);
+
+  // 监听 job 完成
+  useEffect(() => {
+    if (activeJob.status === "success" && activeJob.kind === "generate_prompts") {
+      const skipped = activeJob.result?.skipped || [];
+      if (skipped.length > 0) {
+        message.warning(
+          `已生成 ${activeJob.result?.count || activeJob.result?.progress || 0} 条，${skipped.length} 段跳过: ${skipped.map((s: any) => s.segment_id).join(", ")}`,
+          8,
+        );
+      } else {
+        message.success(`已生成 ${activeJob.result?.count || activeJob.result?.progress || 0} 条提示词`);
+      }
+      load();
+    } else if (activeJob.status === "failed" && activeJob.kind === "generate_prompts") {
+      message.error(`生成失败: ${activeJob.error || "未知错误"}`);
+    }
+  }, [activeJob.status]);
+
+  const handleGenerate = async () => {
+    if (!pid) return;
+    try {
+      const res = await generatePrompts(pid);
+      startTracking(res.job_id, "generate_prompts");
+    } catch (e: any) {
+      message.error(e?.response?.data?.detail || "启动生成失败");
+    }
+  };
+
+  const handlePromptChange = (segId: string, text: string) => {
+    setPrompts((prev) =>
+      prev.map((p) => (p.segment_id === segId ? { ...p, prompt: text } : p))
+    );
+    setIsDirty(true);
+  };
+
+  const handleCopy = (segId: string, text: string) => {
+    navigator.clipboard.writeText(text);
+    setCopiedId(segId);
+    setTimeout(() => setCopiedId(null), 1800);
+  };
+
+  const handleRegenerate = async (segId: string) => {
+    if (!pid) return;
+    setRegenerating((prev) => ({ ...prev, [segId]: true }));
+    try {
+      const res = await regeneratePrompt(pid, segId);
+      setPrompts((prev) =>
+        prev.map((p) => (p.segment_id === segId ? { ...p, prompt: res.prompt } : p))
+      );
+      setIsDirty(true);
+      message.success(`${segId} 已重新生成`);
+    } catch (e: any) {
+      message.error(e?.response?.data?.detail || "重新生成失败");
+    } finally {
+      setRegenerating((prev) => ({ ...prev, [segId]: false }));
+    }
+  };
+
+  const handleSave = async () => {
+    if (!pid) return;
+    setSaving(true);
+    try {
+      const res = await saveDocument(pid, "prompts", { prompts }, docVersion);
+      setDocVersion(res.version);
+      setIsDirty(false);
+      message.success("已保存");
+    } catch (e: any) {
+      if (e?.response?.status === 409) message.warning("请刷新后重试");
+      else message.error("保存失败");
+    }
+    setSaving(false);
+  };
+
+  if (loading) return <Spin size="large" style={{ display: "block", margin: "100px auto" }} />;
+
+  return (
+    <div className="page-enter" style={{ maxWidth: 1000, margin: "0 auto" }}>
+      <PageHeader
+        icon={<FormOutlined />}
+        title={project?.name + " · 提示词生成"}
+        subtitle="AI 结合完整剧本、导演阐述和资产信息，为每段生成视频提示词"
+        breadcrumb={[{ label: "项目列表", path: "/" }, { label: project?.name }]}
+        extra={
+          <Space>
+            <Button icon={<RobotOutlined />} onClick={handleGenerate} loading={jobRunning} disabled={jobRunning}>
+              {jobRunning ? "AI 生成中..." : "生成提示词"}
+            </Button>
+            <Button
+              type="primary"
+              icon={<CheckCircleOutlined />}
+              onClick={handleSave}
+              loading={saving}
+              disabled={prompts.length === 0}
+              danger={isDirty}
+            >
+              {isDirty ? "保存提示词 *" : "保存提示词"}
+            </Button>
+          </Space>
+        }
+      />
+
+      {/* AI running banner */}
+      {jobRunning && (
+        <div className="status-banner running">
+          <LoadingOutlined />
+          <div style={{ flex: 1 }}>
+            <strong>AI 正在生成提示词... {progress}/{total}</strong>
+            {currentSeg && <span> 当前: {currentSeg}</span>}
+            <Progress
+              percent={total > 0 ? Math.round((progress / total) * 100) : 0}
+              status="active"
+              strokeColor="var(--color-warning)"
+              style={{ marginTop: 4 }}
+            />
+          </div>
+        </div>
+      )}
+
+      {/* Success banner */}
+      {!jobRunning && activeJob.status === "success" && activeJob.kind === "generate_prompts" && prompts.length > 0 && (
+        <div className="status-banner success">
+          <CheckCircleOutlined />
+          <span>提示词已全部生成完成（{prompts.length} 段）</span>
+        </div>
+      )}
+
+      {/* Failed banner */}
+      {!jobRunning && activeJob.status === "failed" && activeJob.kind === "generate_prompts" && (
+        <div className="status-banner failed">
+          <span>❌ 生成失败: {activeJob.error || "未知错误"}</span>
+          {prompts.length > 0 && (
+            <span style={{ color: "var(--text-secondary)", fontSize: 12 }}>
+              已有 {prompts.length} 段部分结果，可继续编辑或重新生成
+            </span>
+          )}
+        </div>
+      )}
+
+      {prompts.length === 0 && !jobRunning ? (
+        <Card style={{
+          textAlign: "center", padding: 40,
+          border: "1px solid var(--border-default)", background: "var(--bg-card)",
+        }}>
+          <Empty description="尚未生成提示词。请先完成剧本分析，再点击「生成提示词」。">
+            <Button type="primary" icon={<RobotOutlined />} onClick={handleGenerate} loading={jobRunning}>
+              生成提示词
+            </Button>
+          </Empty>
+        </Card>
+      ) : (
+        /* ── Timeline-style prompt list ── */
+        <div style={{ position: "relative" }}>
+          {prompts.map((item, idx) => {
+            const isCurrent = jobRunning && currentSeg === item.segment_id;
+            const wasJustDone = !jobRunning && activeJob.result?.progress && idx < activeJob.result.progress;
+            const isCopied = copiedId === item.segment_id;
+
+            return (
+              <div key={item.segment_id} style={{ display: "flex", gap: 16, marginBottom: 0 }}>
+                {/* Timeline spine */}
+                <div style={{ display: "flex", flexDirection: "column", alignItems: "center", width: 32, flexShrink: 0 }}>
+                  <div style={{
+                    width: 10, height: 10, borderRadius: "50%",
+                    background: isCurrent ? "var(--color-warning)" : wasJustDone ? "var(--color-success)" : "var(--color-primary)",
+                    boxShadow: isCurrent
+                      ? "0 0 8px rgba(244,184,71,0.5)"
+                      : wasJustDone
+                        ? "0 0 8px rgba(78,207,139,0.5)"
+                        : "0 0 4px rgba(108,159,255,0.3)",
+                    flexShrink: 0,
+                    marginTop: 18,
+                    zIndex: 1,
+                  }} />
+                  {idx < prompts.length - 1 && (
+                    <div style={{
+                      flex: 1, width: 2,
+                      background: "var(--border-default)",
+                      minHeight: 12,
+                    }} />
+                  )}
+                </div>
+
+                {/* Card */}
+                <Card
+                  size="small"
+                  className="card-lift"
+                  title={
+                    <Space size={8}>
+                      <Badge status={isCurrent ? "processing" : (wasJustDone ? "success" : "default")} />
+                      <Tag color="blue">{item.segment_id}</Tag>
+                      <Tag color="gold">{item.duration}s</Tag>
+                      <Typography.Text style={{ color: "var(--text-secondary)", fontSize: 13 }}>
+                        {item.scene}
+                      </Typography.Text>
+                      {isCurrent && <Tag color="orange">生成中...</Tag>}
+                    </Space>
+                  }
+                  extra={
+                    <Space size={4}>
+                      <Tooltip title="重新生成本段提示词">
+                        <Button
+                          size="small"
+                          icon={<ReloadOutlined />}
+                          loading={regenerating[item.segment_id]}
+                          onClick={() => handleRegenerate(item.segment_id)}
+                        />
+                      </Tooltip>
+                      <Tooltip title={isCopied ? "已复制" : "复制提示词"}>
+                        <Button
+                          size="small"
+                          icon={isCopied ? <CheckCircleOutlined style={{ color: "var(--color-success)" }} /> : <CopyOutlined />}
+                          onClick={() => handleCopy(item.segment_id, item.prompt)}
+                          disabled={!item.prompt}
+                          style={isCopied ? { borderColor: "var(--color-success)", color: "var(--color-success)" } : {}}
+                        />
+                      </Tooltip>
+                    </Space>
+                  }
+                  style={{
+                    flex: 1,
+                    marginBottom: 12,
+                    borderColor: isCurrent ? "var(--color-warning-border)" : "var(--border-default)",
+                    background: "var(--bg-card)",
+                  }}
+                >
+                  <TextArea
+                    value={item.prompt}
+                    onChange={(e) => handlePromptChange(item.segment_id, e.target.value)}
+                    autoSize={{ minRows: 3, maxRows: 8 }}
+                    style={{ fontFamily: "inherit", fontSize: 14, background: "var(--bg-input)" }}
+                    placeholder={isCurrent ? "正在生成..." : ""}
+                  />
+                </Card>
+              </div>
+            );
+          })}
+        </div>
+      )}
+    </div>
+  );
+}

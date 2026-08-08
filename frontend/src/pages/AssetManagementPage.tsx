@@ -1,0 +1,538 @@
+import { useCallback, useEffect, useState } from "react";
+import { useParams } from "react-router-dom";
+import {
+  Typography,
+  Card,
+  Tabs,
+  Input,
+  Button,
+  Tag,
+  Upload,
+  App,
+  Spin,
+  Space,
+  Empty,
+  Tooltip,
+  Modal,
+  Divider,
+} from "antd";
+import { InboxOutlined, PictureOutlined, CheckCircleOutlined, CloseCircleOutlined, RobotOutlined, ZoomInOutlined } from "@ant-design/icons";
+import {
+  getProject,
+  getDocument,
+  saveDocument,
+  listAssets,
+  uploadAssetImage,
+  markAssetNone,
+  generateAssetImage,
+} from "../api/client";
+import { resolveUrl } from "../api/utils";
+import PageHeader from "../components/layout/PageHeader";
+
+const { Dragger } = Upload;
+
+interface AssetItem {
+  id: string;
+  type: string;
+  name: string;
+  name_edited?: boolean;
+  status?: string;
+  path?: string;
+  notes?: string;
+  original_filename?: string;
+}
+
+const TYPE_CONFIG: Record<string, { label: string; color: string; bg: string }> = {
+  character: { label: "角色", color: "var(--color-character)", bg: "var(--color-character-soft)" },
+  location:  { label: "场景", color: "var(--color-location)", bg: "var(--color-location-soft)" },
+  prop:      { label: "道具", color: "var(--color-prop)", bg: "var(--color-prop-soft)" },
+  vehicle:   { label: "载具", color: "var(--color-vehicle)", bg: "var(--color-vehicle-soft)" },
+};
+
+export default function AssetManagementPage() {
+  const { pid } = useParams<{ pid: string }>();
+  const { message } = App.useApp();
+  const [project, setProject] = useState<any>(null);
+  const [episodeData, setEpisodeData] = useState<any>(null);
+  const [docVersion, setDocVersion] = useState(0);
+  const [assets, setAssets] = useState<AssetItem[]>([]);
+  const [loading, setLoading] = useState(true);
+  const [saving, setSaving] = useState(false);
+
+  const load = useCallback(async () => {
+    if (!pid) return;
+    setLoading(true);
+    try {
+      const [proj, doc, asts] = await Promise.all([
+        getProject(pid),
+        getDocument(pid, "episode"),
+        listAssets(pid),
+      ]);
+      setProject(proj);
+      setEpisodeData(doc.data || {});
+      setDocVersion(doc.version || 0);
+      setAssets(asts);
+    } catch {}
+    setLoading(false);
+  }, [pid]);
+
+  useEffect(() => { load(); }, [load]);
+
+  const handleNameChange = (aid: string, name: string) => {
+    setAssets((prev) =>
+      prev.map((a) => (a.id === aid ? { ...a, name, name_edited: true } : a))
+    );
+  };
+
+  const handleUpload = async (aid: string, file: File) => {
+    try {
+      const res = await uploadAssetImage(pid!, aid, file);
+      setAssets((prev) =>
+        prev.map((a) => (a.id === aid ? { ...a, ...res.asset } : a))
+      );
+      message.success(`${aid} 图片已上传`);
+    } catch (e: any) {
+      message.error(`上传失败: ${e?.response?.data?.detail || e.message}`);
+    }
+  };
+
+  const handleMarkNone = async (aid: string) => {
+    try {
+      const res = await markAssetNone(pid!, aid);
+      setAssets((prev) =>
+        prev.map((a) => (a.id === aid ? { ...a, ...res.asset } : a))
+      );
+      message.success(`${aid} 已标记为无资产`);
+    } catch {
+      message.error("操作失败");
+    }
+  };
+
+  const [genLoading, setGenLoading] = useState<Record<string, boolean>>({});
+  const [viewAsset, setViewAsset] = useState<AssetItem | null>(null);
+  const [editPrompt, setEditPrompt] = useState("");
+
+  const openEditor = (asset: AssetItem) => {
+    setViewAsset(asset);
+    setEditPrompt((asset as any).gen_prompt || "");
+  };
+
+  const handleGenerateAsset = async (aid: string, prompt?: string) => {
+    setGenLoading((prev) => ({ ...prev, [aid]: true }));
+    try {
+      const res = await generateAssetImage(pid!, aid, prompt);
+
+      // 用函数式 setState — 基于最新状态更新，避免并发竞态
+      setAssets((prev) => prev.map((a) => (a.id === aid ? { ...a, ...res.asset } : a)));
+
+      // refresh viewAsset if modal is open for this asset
+      setViewAsset((prev) => {
+        if (prev?.id === aid) {
+          const merged = { ...prev, ...res.asset };
+          setEditPrompt((res.asset as any).gen_prompt || "");
+          return merged;
+        }
+        return prev;
+      });
+
+      message.success(`${aid} AI 概念图已生成`);
+    } catch (e: any) {
+      const detail = e?.response?.data?.detail || e?.message || "生成失败";
+      message.error(typeof detail === "string" ? detail : "生成失败，请重试");
+    } finally {
+      setGenLoading((prev) => ({ ...prev, [aid]: false }));
+    }
+  };
+
+  const handleSave = async () => {
+    if (!pid || !episodeData) return;
+    setSaving(true);
+    const data = { ...episodeData };
+    data.assets = assets.map((a) => ({
+      id: a.id,
+      type: a.type,
+      name: a.name,
+      name_edited: a.name_edited || false,
+      status: a.status || "",
+      path: a.path || "",
+      notes: a.notes || "",
+      original_filename: a.original_filename || "",
+    }));
+    setEpisodeData(data);
+
+    try {
+      const res = await saveDocument(pid, "episode", data, docVersion);
+      setDocVersion(res.version);
+      message.success("已保存");
+    } catch (e: any) {
+      if (e?.response?.status === 409) message.warning("数据已被他人修改，请刷新");
+      else message.error("保存失败");
+    }
+    setSaving(false);
+  };
+
+  if (loading) return <Spin size="large" style={{ display: "block", margin: "100px auto" }} />;
+
+  const segments = episodeData?.segments || [];
+  const overview = episodeData?.episode?.director_overview || "";
+  const readyCount = assets.filter((a) => a.status === "ready").length;
+  const noneCount = assets.filter((a) => a.status === "none").length;
+
+  // ── Asset grid tab ──
+  const assetGrid = (
+    <div className="responsive-grid" style={{
+      display: "grid",
+      gridTemplateColumns: "repeat(auto-fill, minmax(250px, 1fr))",
+      gap: 14,
+    }}>
+      {assets.map((asset) => {
+        const cfg = TYPE_CONFIG[asset.type] || { label: asset.type, color: "var(--text-muted)", bg: "transparent" };
+        return (
+        <Card
+          key={asset.id}
+          size="small"
+          className={`card-lift card-accent ${asset.type}`}
+          title={
+            <Space size={6}>
+              <span className="status-dot" style={{
+                background: cfg.color,
+                boxShadow: `0 0 6px ${cfg.color}44`,
+                width: 8, height: 8,
+              }} />
+              <Typography.Text strong style={{ fontSize: 13 }}>{asset.id}</Typography.Text>
+              <Tag style={{ fontSize: 10, color: cfg.color, background: cfg.bg, border: "none", margin: 0 }}>
+                {cfg.label}
+              </Tag>
+            </Space>
+          }
+          style={{
+            border: "1px solid var(--border-default)",
+            background: "var(--bg-card)",
+            display: "flex",
+            flexDirection: "column",
+          }}
+          styles={{ body: { flex: 1, display: "flex", flexDirection: "column", padding: "12px 14px" } }}
+        >
+          <Input
+            value={asset.name}
+            onChange={(e) => handleNameChange(asset.id, e.target.value)}
+            placeholder="资产名称"
+            size="small"
+            style={{ marginBottom: 8 }}
+          />
+          <Typography.Paragraph
+            style={{ color: "var(--text-muted)", marginBottom: 8, fontSize: 11 }}
+            ellipsis={{ rows: 2 }}
+          >
+            {asset.notes || "暂无备注"}
+          </Typography.Paragraph>
+
+          {/* Image / upload area */}
+          <div style={{
+            flex: 1,
+            display: "flex",
+            alignItems: "center",
+            justifyContent: "center",
+            marginBottom: 8,
+            minHeight: 130,
+            borderRadius: "var(--radius-sm)",
+            overflow: "hidden",
+          }}>
+            {(asset.status === "ready" && asset.path) ? (
+              <div style={{ textAlign: "center", width: "100%", position: "relative" }}>
+                <img
+                  src={resolveUrl(asset.path, pid!)}
+                  alt={asset.name}
+                  style={{
+                    width: "100%",
+                    maxHeight: 150,
+                    borderRadius: "var(--radius-sm)",
+                    objectFit: "cover",
+                    transition: "transform var(--transition-fast)",
+                    cursor: "pointer",
+                  }}
+                  onMouseEnter={(e) => { e.currentTarget.style.transform = "scale(1.03)"; }}
+                  onMouseLeave={(e) => { e.currentTarget.style.transform = "scale(1)"; }}
+                  onError={(e) => {
+                    e.currentTarget.style.display = "none";
+                    const ph = e.currentTarget.parentElement?.querySelector(".img-fallback") as HTMLElement;
+                    if (ph) ph.style.display = "block";
+                  }}
+                />
+                <div
+                  onClick={(e) => { e.stopPropagation(); openEditor(asset); }}
+                  style={{
+                    position: "absolute", top: 6, right: 6,
+                    width: 28, height: 28, borderRadius: 6,
+                    background: "rgba(0,0,0,0.55)", backdropFilter: "blur(4px)",
+                    display: "flex", alignItems: "center", justifyContent: "center",
+                    cursor: "pointer", zIndex: 2, opacity: 0.75,
+                    transition: "opacity 0.15s",
+                  }}
+                  onMouseEnter={(e) => { e.currentTarget.style.opacity = "1"; }}
+                  onMouseLeave={(e) => { e.currentTarget.style.opacity = "0.75"; }}
+                >
+                  <ZoomInOutlined style={{ color: "#fff", fontSize: 14 }} />
+                </div>
+                <div className="img-fallback" style={{ display: "none", padding: "8px 4px" }}>
+                  <Tag color="warning" style={{ fontSize: 10 }}>图片加载失败</Tag>
+                </div>
+                <Tag color="green" style={{ marginTop: 4 }}>已上传</Tag>
+              </div>
+            ) : asset.status === "none" ? (
+              <div style={{
+                textAlign: "center",
+                padding: "20px 16px",
+                background: "var(--bg-input)",
+                borderRadius: "var(--radius-sm)",
+                width: "100%",
+                border: "1px dashed var(--border-default)",
+              }}>
+                <CloseCircleOutlined style={{ fontSize: 24, color: "var(--text-muted)" }} />
+                <div style={{ color: "var(--text-muted)", fontSize: 12, marginTop: 6 }}>已确认无资产</div>
+              </div>
+            ) : (
+              <div style={{ width: "100%", textAlign: "center" }}>
+                <Dragger
+                  accept="image/png,image/jpeg,image/webp"
+                  showUploadList={false}
+                  customRequest={({ file }) => handleUpload(asset.id, file as File)}
+                  style={{ width: "100%", background: "transparent" }}
+                >
+                  <p className="ant-upload-drag-icon" style={{ marginBottom: 4 }}>
+                    <InboxOutlined style={{ color: "var(--color-primary)", fontSize: 28 }} />
+                  </p>
+                  <p style={{ color: "var(--text-secondary)", fontSize: 11, margin: 0 }}>
+                    拖入图片或点击上传
+                  </p>
+                </Dragger>
+              </div>
+            )}
+          </div>
+
+          {/* Action buttons */}
+          <Space style={{ justifyContent: "flex-end", width: "100%", marginTop: "auto" }}>
+            <Tooltip title="AI 根据资产名称和描述自动生成概念设计图">
+              <Button
+                size="small"
+                type="dashed"
+                icon={<RobotOutlined />}
+                loading={genLoading[asset.id]}
+                onClick={() => handleGenerateAsset(asset.id)}
+              >
+                {genLoading[asset.id] ? "生成中…" : "AI 生成"}
+              </Button>
+            </Tooltip>
+            {asset.status === "ready" && (
+              <Button size="small" onClick={() => handleMarkNone(asset.id)}>标记无资产</Button>
+            )}
+            {asset.status !== "ready" && (
+              <Button size="small" danger onClick={() => handleMarkNone(asset.id)}>
+                {asset.status === "none" ? "撤销标记" : "无资产"}
+              </Button>
+            )}
+          </Space>
+        </Card>
+      );})}
+    </div>
+  );
+
+  // ── Director tab ──
+  const directorTab = (
+    <div>
+      <Card
+        title="整集导演总阐述"
+        style={{ marginBottom: 14, border: "1px solid var(--border-default)", background: "var(--bg-card)" }}
+      >
+        <div
+          className="director-content"
+          style={{
+            padding: 12,
+            background: "var(--bg-input)",
+            borderRadius: "var(--radius-sm)",
+            minHeight: 100,
+            fontSize: 14,
+            lineHeight: 1.8,
+            color: "var(--text-primary)",
+            whiteSpace: "pre-wrap",
+            wordBreak: "break-word",
+            border: "1px solid var(--border-default)",
+          }}
+          dangerouslySetInnerHTML={{ __html: overview || "<span style='color:var(--text-muted)'>暂无导演总阐述</span>" }}
+        />
+      </Card>
+      {segments.map((seg: any) => (
+        <Card
+          key={seg.segment_id}
+          size="small"
+          title={
+            <Space size={8}>
+              <Tag color="blue">{seg.segment_id}</Tag>
+              <span style={{ color: "var(--text-secondary)", fontSize: 13 }}>
+                {seg.scene} · {seg.duration}s
+              </span>
+            </Space>
+          }
+          style={{ marginBottom: 8, border: "1px solid var(--border-default)", background: "var(--bg-card)" }}
+        >
+          <div style={{ display: "grid", gridTemplateColumns: "1fr 1fr", gap: 16 }}>
+            <div>
+              <Typography.Text strong>剧本原文</Typography.Text>
+              <div style={{
+                whiteSpace: "pre-wrap", padding: 8,
+                background: "var(--bg-input)", borderRadius: "var(--radius-sm)",
+                marginTop: 4, fontSize: 13, color: "var(--text-primary)",
+                maxHeight: 150, overflow: "auto",
+                border: "1px solid var(--border-default)",
+              }}>
+                {seg.original_script_text}
+              </div>
+            </div>
+            <div>
+              <Typography.Text strong>导演阐述</Typography.Text>
+              <div
+                className="director-content"
+                style={{
+                  padding: 10, background: "var(--bg-input)",
+                  borderRadius: "var(--radius-sm)", marginTop: 4,
+                  fontSize: 13, lineHeight: 1.8, color: "var(--text-primary)",
+                  minHeight: 100, whiteSpace: "pre-wrap", wordBreak: "break-word",
+                  border: "1px solid var(--border-default)",
+                }}
+                dangerouslySetInnerHTML={{
+                  __html: (seg.director_description || "").replace(/\n/g, "<br>") || "<span style='color:var(--text-muted)'>暂无导演阐述</span>"
+                }}
+              />
+            </div>
+          </div>
+        </Card>
+      ))}
+    </div>
+  );
+
+  return (
+    <div className="page-enter" style={{ maxWidth: 1200, margin: "0 auto" }}>
+      <PageHeader
+        icon={<PictureOutlined />}
+        title={project?.name + " · 资产管理"}
+        subtitle={`${assets.length} 项资产，${readyCount} 已上传，${noneCount} 已确认无资产`}
+        breadcrumb={[{ label: "项目列表", path: "/" }, { label: project?.name }]}
+        extra={
+          <Button type="primary" icon={<CheckCircleOutlined />} onClick={handleSave} loading={saving}>
+            保存修改
+          </Button>
+        }
+      />
+
+      <Tabs
+        items={[
+          {
+            key: "assets",
+            label: `资产清单 (${assets.length})`,
+            children: assets.length === 0
+              ? <Empty description="暂无资产，请先完成剧本分析" style={{ marginTop: 40 }} />
+              : assetGrid,
+          },
+          {
+            key: "director",
+            label: "导演阐述",
+            children: directorTab,
+          },
+        ]}
+      />
+
+      {/* ── 资产编辑器 Modal ── */}
+      <Modal
+        title={viewAsset ? `${viewAsset.id} ${viewAsset.name}` : ""}
+        open={!!viewAsset}
+        onCancel={() => setViewAsset(null)}
+        width={900}
+        footer={null}
+        destroyOnClose
+        styles={{ body: { padding: "16px 24px" } }}
+      >
+        {viewAsset && (
+          <div style={{ display: "flex", gap: 20 }}>
+            {/* 左侧：大图 */}
+            <div style={{ flex: "0 0 60%", position: "relative" }}>
+              {viewAsset.path ? (
+                <img
+                  src={resolveUrl(viewAsset.path, pid!)}
+                  alt={viewAsset.name}
+                  style={{
+                    width: "100%", borderRadius: 8,
+                    background: "#0a0d12", objectFit: "contain",
+                    maxHeight: 450,
+                  }}
+                />
+              ) : (
+                <div style={{
+                  width: "100%", height: 300, borderRadius: 8,
+                  background: "var(--bg-input)", display: "flex",
+                  alignItems: "center", justifyContent: "center",
+                  border: "1px dashed var(--border-default)",
+                }}>
+                  <PictureOutlined style={{ fontSize: 48, color: "var(--text-muted)" }} />
+                </div>
+              )}
+            </div>
+
+            {/* 右侧：提示词编辑 + 操作 */}
+            <div style={{ flex: 1, display: "flex", flexDirection: "column", gap: 12 }}>
+              <Typography.Text strong style={{ color: "var(--text-primary)" }}>
+                提示词
+              </Typography.Text>
+              <Input.TextArea
+                value={editPrompt}
+                onChange={(e) => setEditPrompt(e.target.value)}
+                rows={8}
+                placeholder="输入提示词，留空则 AI 自动生成..."
+                style={{ fontSize: 12, lineHeight: 1.7 }}
+              />
+              <Space>
+                <Button
+                  type="primary"
+                  icon={<RobotOutlined />}
+                  loading={genLoading[viewAsset.id]}
+                  onClick={() => handleGenerateAsset(viewAsset.id, editPrompt || undefined)}
+                >
+                  {editPrompt ? "用此提示词生成" : "AI 自动生成"}
+                </Button>
+              </Space>
+
+              {/* 历史记录 */}
+              {((viewAsset as any).gen_history || []).length > 0 && (
+                <>
+                  <Divider style={{ margin: "8px 0" }} />
+                  <Typography.Text type="secondary" style={{ fontSize: 11 }}>
+                    历史记录
+                  </Typography.Text>
+                  <div style={{ maxHeight: 200, overflowY: "auto" }}>
+                    {((viewAsset as any).gen_history || []).slice(0, 10).map((h: any, i: number) => (
+                      <div
+                        key={i}
+                        onClick={() => setEditPrompt(h.prompt || "")}
+                        style={{
+                          padding: "6px 8px", marginBottom: 6,
+                          background: "var(--bg-input)", borderRadius: 6,
+                          border: "1px solid var(--border-default)",
+                          cursor: "pointer", fontSize: 11,
+                          color: "var(--text-secondary)",
+                          lineHeight: 1.5,
+                          maxHeight: 60, overflow: "hidden",
+                        }}
+                        title="点击加载此提示词"
+                      >
+                        {h.prompt ? h.prompt.slice(0, 120) + (h.prompt.length > 120 ? "…" : "") : "(空)"}
+                      </div>
+                    ))}
+                  </div>
+                </>
+              )}
+            </div>
+          </div>
+        )}
+      </Modal>
+    </div>
+  );
+}

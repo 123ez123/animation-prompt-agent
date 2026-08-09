@@ -23,6 +23,7 @@ import {
   regeneratePrompt,
 } from "../api/client";
 import { useJobStore } from "../store/jobStore";
+import { usePromptRegenStore } from "../store/promptRegenStore";
 import PageHeader from "../components/layout/PageHeader";
 
 const { TextArea } = Input;
@@ -45,7 +46,7 @@ export default function PromptGenerationPage() {
   const [saving, setSaving] = useState(false);
   const [isDirty, setIsDirty] = useState(false);
   const [copiedId, setCopiedId] = useState<string | null>(null);
-  const [regenerating, setRegenerating] = useState<Record<string, boolean>>({});
+  const { regenerating, setRegenerating } = usePromptRegenStore();
 
   // ── Unsaved changes warning ──
   useEffect(() => {
@@ -138,7 +139,7 @@ export default function PromptGenerationPage() {
 
   const handleRegenerate = async (segId: string) => {
     if (!pid) return;
-    setRegenerating((prev) => ({ ...prev, [segId]: true }));
+    setRegenerating(segId, true);
     try {
       const res = await regeneratePrompt(pid, segId);
       setPrompts((prev) =>
@@ -149,7 +150,7 @@ export default function PromptGenerationPage() {
     } catch (e: any) {
       message.error(e?.response?.data?.detail || "重新生成失败");
     } finally {
-      setRegenerating((prev) => ({ ...prev, [segId]: false }));
+      setRegenerating(segId, false);
     }
   };
 

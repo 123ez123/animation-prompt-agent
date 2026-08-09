@@ -1,8 +1,10 @@
-"""AI 客户端封装 — DeepSeek LLM + Minimax Vision + Runninghub 图片生成。"""
+"""AI 客户端封装 — Kimi LLM (primary) + DeepSeek LLM (fallback) + Runninghub 图片生成。"""
+
 from __future__ import annotations
 
 import asyncio
 import json
+import logging
 import time
 from pathlib import Path
 from typing import Any
@@ -12,54 +14,124 @@ from openai import AsyncOpenAI
 
 from ..config import settings
 
+logger = logging.getLogger(__name__)
+
 
 class LLMClient:
-    """DeepSeek LLM — OpenAI 兼容 API。"""
+    """Kimi LLM (primary) + DeepSeek LLM (fallback) — OpenAI 兼容 API。
+
+    调用 chat() 时优先使用 Kimi，若失败则自动降级到 DeepSeek。
+    """
 
     @property
     def is_configured(self) -> bool:
         return bool(settings.llm_api_key)
 
-    def _get_client(self) -> AsyncOpenAI | None:
-        if not self.is_configured:
+    def _get_primary_client(self) -> AsyncOpenAI | None:
+        if not settings.llm_api_key:
             return None
         return AsyncOpenAI(
             base_url=settings.llm_api_base,
             api_key=settings.llm_api_key,
         )
 
+    def _get_fallback_client(self) -> AsyncOpenAI | None:
+        if not settings.llm_fallback_api_key:
+            return None
+        return AsyncOpenAI(
+            base_url=settings.llm_fallback_api_base,
+            api_key=settings.llm_fallback_api_key,
+        )
+
+    @staticmethod
+    def _is_kimi_model(model: str) -> bool:
+        """Kimi 模型（kimi-for-coding / k3 / k3-256k）要求 temperature=1。"""
+        return bool(model and (model.startswith("kimi-") or model.startswith("k3")))
+
+    async def _do_chat(
+        self,
+        client: AsyncOpenAI,
+        model: str,
+        messages: list[dict[str, Any]],
+        temperature: float,
+        max_tokens: int,
+        response_format: dict[str, Any] | None,
+    ) -> str:
+        # Kimi 模型只接受 temperature=1
+        effective_temp = 1.0 if self._is_kimi_model(model) else temperature
+        kwargs: dict[str, Any] = {
+            "model": model,
+            "messages": messages,
+            "temperature": effective_temp,
+            "max_tokens": max_tokens,
+        }
+        if response_format:
+            kwargs["response_format"] = response_format
+        response = await client.chat.completions.create(**kwargs)
+        msg = response.choices[0].message
+        content = msg.content or ""
+        # 推理模型可能把输出放在 reasoning_content 中
+        if not content and hasattr(msg, "reasoning_content") and msg.reasoning_content:
+            content = msg.reasoning_content or ""
+        return content
+
+    @staticmethod
+    def _has_images(messages: list[dict[str, Any]]) -> bool:
+        """检测消息中是否包含图片（多模态内容）。"""
+        for m in messages:
+            content = m.get("content", "")
+            if isinstance(content, list):
+                for block in content:
+                    if isinstance(block, dict) and block.get("type") == "image_url":
+                        return True
+        return False
+
     async def chat(
         self,
-        messages: list[dict[str, str]],
+        messages: list[dict[str, Any]],
         model: str | None = None,
         temperature: float = 0,
         max_tokens: int = 8192,
         response_format: dict[str, Any] | None = None,
     ) -> str:
-        kwargs: dict[str, Any] = {
-            "model": model or settings.llm_model,
-            "messages": messages,
-            "temperature": temperature,
-            "max_tokens": max_tokens,
-        }
-        if response_format:
-            kwargs["response_format"] = response_format
-        client = self._get_client()
-        if client is None:
-            raise RuntimeError("LLM (DeepSeek) API Key 未配置，请在设置中填入 API Key")
-        response = await client.chat.completions.create(**kwargs)
-        msg = response.choices[0].message
-        content = msg.content or ""
-        # 推理模型（如 deepseek-reasoner / v4-flash）可能把输出放在 reasoning_content 中
-        if not content and hasattr(msg, "reasoning_content") and msg.reasoning_content:
-            content = msg.reasoning_content or ""
-        return content
+        primary = self._get_primary_client()
+        if primary is None:
+            raise RuntimeError("LLM (Kimi) API Key 未配置，请在设置中填入 API Key")
+
+        has_images = self._has_images(messages)
+        primary_model = model or settings.llm_model
+        try:
+            return await self._do_chat(
+                primary, primary_model, messages, temperature, max_tokens, response_format,
+            )
+        except Exception as e:
+            # 多模态消息（含图片）不降级到 DeepSeek（DeepSeek 不支持多模态）
+            if has_images:
+                raise RuntimeError(f"Kimi 多模态调用失败: {e}") from e
+            logger.warning("Kimi API 调用失败，尝试 DeepSeek 兜底: %s", e)
+            fallback = self._get_fallback_client()
+            if fallback is None:
+                raise RuntimeError(
+                    f"Kimi API 调用失败且未配置 DeepSeek 兜底模型。"
+                    f"Kimi 错误: {e}"
+                ) from e
+            try:
+                fallback_model = model or settings.llm_fallback_model
+                logger.info("使用 DeepSeek 兜底模型: %s", fallback_model)
+                return await self._do_chat(
+                    fallback, fallback_model, messages, temperature, max_tokens, response_format,
+                )
+            except Exception as e2:
+                raise RuntimeError(
+                    f"Kimi 和 DeepSeek 均调用失败。"
+                    f"Kimi: {e}  DeepSeek: {e2}"
+                ) from e2
 
 
 class VisionClient:
-    """Minimax Vision — 看图理解，OpenAI 兼容 API。
+    """Kimi Vision — 看图理解，OpenAI 兼容 API（Kimi 原生支持多模态）。
 
-    如果未配置 Minimax API Key，analyze_image 会返回提示文本，
+    如果未配置 Vision API Key，analyze_image 会返回空字符串，
     让调用方改用 LLM 文字描述代替图片分析。
     """
 
@@ -82,7 +154,7 @@ class VisionClient:
         model: str | None = None,
     ) -> str:
         """分析单张图片。image_url 可以是 http URL 或 base64 data URI。
-        如果 Minimax 未配置，返回空字符串（调用方应回退到 LLM 文字描述）。"""
+        如果 Kimi Vision 未配置，返回空字符串（调用方应回退到 LLM 文字描述）。"""
         if not self.is_configured:
             return ""
         client = self._get_client()
@@ -107,7 +179,7 @@ class VisionClient:
         prompt: str = "请详细描述这些图片的内容。",
         model: str | None = None,
     ) -> str:
-        """分析多张图片。如果 Minimax 未配置，返回空字符串。"""
+        """分析多张图片。如果 Kimi Vision 未配置，返回空字符串。"""
         if not self.is_configured:
             return ""
         client = self._get_client()

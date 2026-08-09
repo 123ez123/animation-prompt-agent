@@ -48,15 +48,20 @@ def _env(key: str, default: str = "") -> str:
 
 
 class Settings:
-    # ── DeepSeek LLM ──
+    # ── Kimi LLM (primary) ──
     llm_api_key: str = _env("LLM_API_KEY", "")
-    llm_api_base: str = _env("LLM_API_BASE", "https://api.deepseek.com/v1")
-    llm_model: str = _env("LLM_MODEL", "deepseek-chat")
+    llm_api_base: str = _env("LLM_API_BASE", "https://api.kimi.com/coding/v1")
+    llm_model: str = _env("LLM_MODEL", "kimi-for-coding")
 
-    # ── Minimax Vision ──
+    # ── DeepSeek LLM (fallback) ──
+    llm_fallback_api_key: str = _env("LLM_FALLBACK_API_KEY", "")
+    llm_fallback_api_base: str = _env("LLM_FALLBACK_API_BASE", "https://api.deepseek.com/v1")
+    llm_fallback_model: str = _env("LLM_FALLBACK_MODEL", "deepseek-chat")
+
+    # ── Kimi Vision (multimodal, same API as LLM) ──
     vision_api_key: str = _env("VISION_API_KEY", "")
-    vision_api_base: str = _env("VISION_API_BASE", "https://api.minimax.chat/v1")
-    vision_model: str = _env("VISION_MODEL", "minimax-m2")
+    vision_api_base: str = _env("VISION_API_BASE", "https://api.kimi.com/coding/v1")
+    vision_model: str = _env("VISION_MODEL", "kimi-for-coding")
 
     # ── Runninghub 图片生成 ──
     image_api_key: str = _env("IMAGE_API_KEY", "")
@@ -86,6 +91,7 @@ settings = Settings()
 _json_override = _load_json_settings(settings.data_dir)
 _field_names = [
     "llm_api_key", "llm_api_base", "llm_model",
+    "llm_fallback_api_key", "llm_fallback_api_base", "llm_fallback_model",
     "vision_api_key", "vision_api_base", "vision_model",
     "image_api_key", "image_api_base",
     "image_endpoint", "image_to_image_endpoint", "image_to_image_alt_endpoint",

@@ -65,11 +65,39 @@ export const getStoryboard = (pid: string) =>
   api.get(`/projects/${pid}/storyboard`).then((r) => r.data);
 export const saveStoryboard = (pid: string, data: unknown) =>
   api.put(`/projects/${pid}/storyboard`, data).then((r) => r.data);
-export const renderStoryboard = (pid: string, segmentId: string, prompt: string, model?: string) =>
-  api.post(`/projects/${pid}/storyboard/render`, { segment_id: segmentId, prompt, model }).then((r) => r.data);
+
+/** 参考图描述（前端 → 后端） */
+export interface RenderReference {
+  url: string;
+  role?: string;
+  name?: string;
+}
+
+export const renderStoryboard = (
+  pid: string,
+  segmentId: string,
+  prompt: string,
+  model?: string,
+  referenceImages?: RenderReference[],
+  mode?: string,
+) =>
+  api.post(`/projects/${pid}/storyboard/render`, {
+    segment_id: segmentId,
+    prompt,
+    model,
+    reference_images: referenceImages,
+    mode,
+  }).then((r) => r.data);
+
 export const batchRenderStoryboard = (
   pid: string,
-  segments: Array<{ segment_id: string; prompt: string; model?: string }>,
+  segments: Array<{
+    segment_id: string;
+    prompt: string;
+    model?: string;
+    reference_images?: RenderReference[];
+    mode?: string;
+  }>,
 ) =>
   api.post(`/projects/${pid}/storyboard/batch-render`, { segments }).then((r) => r.data);
 
@@ -85,6 +113,9 @@ export interface AppSettings {
   llm_api_key: string;
   llm_api_base: string;
   llm_model: string;
+  llm_fallback_api_key: string;
+  llm_fallback_api_base: string;
+  llm_fallback_model: string;
   vision_api_key: string;
   vision_api_base: string;
   vision_model: string;

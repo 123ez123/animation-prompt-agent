@@ -1,20 +1,26 @@
-import { memo, useCallback, useState } from "react";
+import { memo, useCallback, useRef, useState } from "react";
 import { Handle, Position, type NodeProps } from "@xyflow/react";
 import { Button, Spin, Tag } from "antd";
-import { PictureOutlined, CaretDownOutlined, CaretRightOutlined } from "@ant-design/icons";
+import { PictureOutlined, CaretDownOutlined, CaretRightOutlined, EditOutlined } from "@ant-design/icons";
+import type { InputImage } from "../../utils/canvasUtils";
 
 interface StoryboardNodeData {
   segmentId: string;
   scene: string;
   duration: number;
   preview: string;
+  prompt?: string;
   imageUrl?: string;
   status?: string;
+  imagePool?: string[];
   onRender?: (segmentId: string, prompt: string) => void;
   isRendering?: boolean;
   onImageClick?: (imageUrl: string, label: string) => void;
+  onPromptChange?: (nodeId: string, prompt: string) => void;
   /** Connected asset metadata — displayed as small chips */
   assetChips?: Array<{ id: string; name: string; kind?: string }>;
+  /** Upstream connected images (from collectInputImages) */
+  connectedImages?: InputImage[];
 }
 
 const NODE_W = 280;
@@ -26,21 +32,34 @@ function StoryboardNode({ data, selected }: NodeProps) {
     scene,
     duration,
     preview,
+    prompt: savedPrompt,
     imageUrl,
     onRender,
     isRendering,
     onImageClick,
+    onPromptChange,
+    connectedImages,
     assetChips,
   } = nodeData;
 
+  const promptText = savedPrompt || preview || "";
   const [promptExpanded, setPromptExpanded] = useState(false);
+  const [editingPrompt, setEditingPrompt] = useState(false);
+  const [draftPrompt, setDraftPrompt] = useState(promptText);
+  const textareaRef = useRef<HTMLTextAreaElement>(null);
 
   const handleRenderClick = useCallback(
     (e: React.MouseEvent) => {
       e.stopPropagation();
-      if (onRender) onRender(segmentId, preview);
+      // Auto-commit draft if still in editing mode
+      if (editingPrompt && onPromptChange && draftPrompt.trim()) {
+        onPromptChange(segmentId, draftPrompt);
+        setEditingPrompt(false);
+      }
+      const textToUse = editingPrompt ? draftPrompt : promptText;
+      if (onRender) onRender(segmentId, textToUse || promptText);
     },
-    [onRender, segmentId, preview],
+    [onRender, segmentId, promptText, editingPrompt, draftPrompt, onPromptChange],
   );
 
   const handleImgError = useCallback(
@@ -54,11 +73,36 @@ function StoryboardNode({ data, selected }: NodeProps) {
     [],
   );
 
+  const commitEdit = useCallback(() => {
+    setEditingPrompt(false);
+    if (onPromptChange && draftPrompt !== promptText) {
+      onPromptChange(segmentId, draftPrompt);
+    }
+  }, [onPromptChange, segmentId, draftPrompt, promptText]);
+
+  const insertAtCursor = useCallback(
+    (text: string) => {
+      const ta = textareaRef.current;
+      if (!ta) return;
+      const start = ta.selectionStart ?? ta.value.length;
+      const end = ta.selectionEnd ?? ta.value.length;
+      const before = ta.value.slice(0, start);
+      const after = ta.value.slice(end);
+      const newText = before + text + after;
+      setDraftPrompt(newText);
+      // Restore cursor after React re-render
+      requestAnimationFrame(() => {
+        ta.focus();
+        const pos = start + text.length;
+        ta.setSelectionRange(pos, pos);
+      });
+    },
+    [],
+  );
+
   const isReady = !!imageUrl;
-  const promptLines = preview
-    ? preview.substring(0, promptExpanded ? 3000 : 200)
-    : "";
-  const promptTruncated = preview && preview.length > (promptExpanded ? 3000 : 200);
+  const displayLines = promptText.substring(0, promptExpanded ? 3000 : 120);
+  const promptTruncated = promptText.length > (promptExpanded ? 3000 : 120);
 
   return (
     <div
@@ -261,36 +305,144 @@ function StoryboardNode({ data, selected }: NodeProps) {
         </span>
       </div>
 
-      {/* ── Prompt preview ── */}
-      {preview && (
+      {/* ── Prompt preview / editor ── */}
+      <div
+        style={{
+          position: "relative",
+          zIndex: 1,
+          borderBottom: "1px solid rgba(30,41,59,0.5)",
+        }}
+      >
+        {/* Header row */}
         <div
+          onClick={(e) => {
+            e.stopPropagation();
+            if (!editingPrompt) setPromptExpanded(!promptExpanded);
+          }}
           style={{
-            position: "relative",
-            zIndex: 1,
-            borderBottom: "1px solid rgba(30,41,59,0.5)",
+            display: "flex",
+            alignItems: "center",
+            gap: 4,
+            padding: "4px 10px",
+            cursor: editingPrompt ? "default" : "pointer",
+            userSelect: "none",
+            color: "#546072",
+            fontSize: 10,
+            fontWeight: 600,
+            letterSpacing: "0.03em",
           }}
         >
-          <div
-            onClick={(e) => {
-              e.stopPropagation();
-              setPromptExpanded(!promptExpanded);
-            }}
-            style={{
-              display: "flex",
-              alignItems: "center",
-              gap: 4,
-              padding: "4px 10px",
-              cursor: "pointer",
-              userSelect: "none",
-              color: "#546072",
-              fontSize: 10,
-              fontWeight: 600,
-              letterSpacing: "0.03em",
-            }}
-          >
-            {promptExpanded ? <CaretDownOutlined /> : <CaretRightOutlined />}
-            💬 提示词
+          {promptExpanded ? <CaretDownOutlined /> : <CaretRightOutlined />}
+          💬 提示词
+          <span style={{ flex: 1 }} />
+          {promptExpanded && (
+            <button
+              onClick={(e) => {
+                e.stopPropagation();
+                if (editingPrompt) {
+                  commitEdit();
+                } else {
+                  setDraftPrompt(promptText);
+                  setEditingPrompt(true);
+                }
+              }}
+              style={{
+                background: editingPrompt ? "rgba(74,222,128,0.12)" : "transparent",
+                border: editingPrompt ? "1px solid rgba(74,222,128,0.3)" : "1px solid rgba(112,167,255,0.2)",
+                borderRadius: 4,
+                color: editingPrompt ? "#4ade80" : "#93a0b2",
+                cursor: "pointer",
+                fontSize: 9,
+                padding: "1px 6px",
+                transition: "all 0.15s",
+              }}
+            >
+              <EditOutlined style={{ marginRight: 2 }} />
+              {editingPrompt ? "完成" : "编辑"}
+            </button>
+          )}
+          <span style={{ color: "#3a4557", fontSize: 9 }}>
+            {editingPrompt ? draftPrompt.length : promptText.length}字
+          </span>
+        </div>
+
+        {editingPrompt && promptExpanded ? (
+          <div style={{ padding: "2px 10px 6px" }}>
+            <textarea
+              ref={textareaRef}
+              autoFocus
+              value={draftPrompt}
+              onChange={(e) => setDraftPrompt(e.target.value)}
+              onClick={(e) => e.stopPropagation()}
+              onMouseDown={(e) => e.stopPropagation()}
+              onBlur={() => {
+                // Auto-commit on blur if text changed
+                if (onPromptChange && draftPrompt !== promptText && draftPrompt.trim()) {
+                  onPromptChange(segmentId, draftPrompt);
+                }
+                setEditingPrompt(false);
+              }}
+              onKeyDown={(e) => {
+                if (e.key === "Escape") {
+                  setDraftPrompt(promptText);
+                  setEditingPrompt(false);
+                } else if (e.key === "Enter" && !e.shiftKey && (e.metaKey || e.ctrlKey)) {
+                  // Ctrl/Cmd+Enter to commit
+                  e.preventDefault();
+                  commitEdit();
+                }
+              }}
+              placeholder="输入提示词，可使用 @图1 @图2 引用上游图片..."
+              style={{
+                width: "100%",
+                minHeight: 80,
+                maxHeight: 200,
+                resize: "vertical",
+                background: "rgba(0,0,0,0.35)",
+                border: "1px solid rgba(112,167,255,0.25)",
+                borderRadius: 6,
+                color: "#cbd3de",
+                fontSize: 11,
+                lineHeight: 1.55,
+                padding: "6px 8px",
+                outline: "none",
+                fontFamily: "inherit",
+                overflowY: "auto",
+              }}
+            />
+            {/* @图N hint chips */}
+            {connectedImages && connectedImages.length > 0 && (
+              <div style={{
+                marginTop: 4, display: "flex", flexWrap: "wrap", gap: 3,
+                fontSize: 9, color: "#546072",
+              }}>
+                <span style={{ color: "#3a4557", lineHeight: "18px" }}>可用: </span>
+                {connectedImages.map((img, i) => (
+                  <button
+                    key={img.nodeId}
+                    onClick={(e) => {
+                      e.stopPropagation();
+                      insertAtCursor(`@图${i + 1} `);
+                    }}
+                    title={`${img.role || "参考"} — ${img.name || img.nodeId}`}
+                    style={{
+                      background: "rgba(112,167,255,0.08)",
+                      border: "1px solid rgba(112,167,255,0.2)",
+                      borderRadius: 3,
+                      color: "#70a7ff",
+                      cursor: "pointer",
+                      padding: "1px 5px",
+                      fontSize: 9,
+                      whiteSpace: "nowrap",
+                    }}
+                  >
+                    @图{i + 1} {img.name?.slice(0, 8) || img.nodeId.slice(0, 6)}
+                  </button>
+                ))}
+              </div>
+            )}
           </div>
+        ) : promptText ? (
           <div
             style={{
               padding: promptExpanded ? "2px 10px 8px" : "2px 10px 6px",
@@ -305,13 +457,14 @@ function StoryboardNode({ data, selected }: NodeProps) {
               wordBreak: "break-word",
             }}
           >
-            {promptLines}
+            {displayLines}
             {promptTruncated && !promptExpanded && (
               <span style={{ color: "#546072" }}>…</span>
             )}
           </div>
-        </div>
-      )}
+        ) : null}
+      </div>
+      {/* End of prompt section */}
 
       {/* ── Scene label ── */}
       <div
@@ -376,7 +529,7 @@ function StoryboardNode({ data, selected }: NodeProps) {
             icon={<PictureOutlined />}
             onClick={handleRenderClick}
             loading={isRendering}
-            disabled={!preview}
+            disabled={!preview && !(editingPrompt && draftPrompt.trim())}
             style={{
               fontSize: 12,
               borderRadius: 6,

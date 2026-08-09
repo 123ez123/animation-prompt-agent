@@ -27,6 +27,7 @@ import {
   FormOutlined,
   VideoCameraOutlined,
   FileImageOutlined,
+  DragOutlined,
 } from "@ant-design/icons";
 import {
   ReactFlow,
@@ -39,11 +40,13 @@ import {
   useReactFlow,
   applyNodeChanges,
   applyEdgeChanges,
+  getBezierPath,
   MarkerType,
   type Node,
   type Edge,
   type NodeChange,
   type EdgeChange,
+  type ConnectionLineComponentProps,
   BackgroundVariant,
 } from "@xyflow/react";
 import "@xyflow/react/dist/style.css";
@@ -60,10 +63,30 @@ import {
   uploadCanvasImage,
 } from "../api/client";
 import { resolveUrl } from "../api/utils";
+import {
+  collectInputImages,
+  preparePromptForRender,
+  resolveRefs,
+  tokenizeRefs,
+  createNode as createCanvasNode,
+  inferEdgeType,
+  getMarkerEnd,
+  CONNECTABLE_KINDS,
+  getConnectMenuMeta,
+  NODE_W,
+  ASSET_W,
+  ASSET_H,
+  RESULT_W,
+  RESULT_H,
+  RESULT_GAP,
+  type InputImage,
+  type NodeKind,
+} from "../utils/canvasUtils";
 import StoryboardNode from "../components/canvas/StoryboardNode";
 import AssetNode from "../components/canvas/AssetNode";
 import TextAnnotationNode from "../components/canvas/TextAnnotationNode";
 import VideoNode from "../components/canvas/VideoNode";
+import ExportImageNode from "../components/canvas/ExportImageNode";
 import GradientEdge from "../components/canvas/GradientEdge";
 import AssetEdge from "../components/canvas/AssetEdge";
 import ImageViewer from "../components/canvas/ImageViewer";
@@ -87,10 +110,7 @@ interface HistoryEntry {
 
 // ── dagre layout ───────────────────────────────────────
 
-const NODE_W = 280;
 const NODE_H = 460;
-const ASSET_W = 170;
-const ASSET_H = 150;
 const ASSET_GAP = 24;
 
 /** Per-segment asset info for layout + connection. */
@@ -210,9 +230,11 @@ function debouncedSave(
   edges: Edge[],
   timerRef: React.MutableRefObject<ReturnType<typeof setTimeout> | null>,
 ) {
+  window.dispatchEvent(new CustomEvent("canvas-save-status", { detail: "dirty" }));
   if (timerRef.current) clearTimeout(timerRef.current);
   timerRef.current = setTimeout(async () => {
     try {
+      window.dispatchEvent(new CustomEvent("canvas-save-status", { detail: "saving" }));
       const payload = {
         nodes: nodes.map((n: any) => {
           const nodeType = n.type || "storyboardNode";
@@ -235,10 +257,29 @@ function debouncedSave(
               data: { segmentId: n.data?.segmentId, scene: n.data?.scene, duration: n.data?.duration, prompt: n.data?.prompt, videoUrl: n.data?.videoUrl, status: n.data?.status },
             };
           }
+          if (nodeType === "exportImageNode") {
+            return {
+              id: n.id, type: nodeType, position: n.position,
+              data: {
+                sourceNodeId: n.data?.sourceNodeId, sourcePrompt: n.data?.sourcePrompt,
+                model: n.data?.model, imageUrl: n.data?.imageUrl, status: n.data?.status,
+              },
+            };
+          }
           // storyboardNode (default)
+          const { text: serializedPreview, pool: updatedPool } = tokenizeRefs(
+            n.data?.preview || "",
+            n.data?.imagePool || [],
+          );
           return {
             id: n.id, type: nodeType, position: n.position,
-            data: { segmentId: n.data?.segmentId, scene: n.data?.scene, duration: n.data?.duration, preview: n.data?.preview, imageUrl: n.data?.imageUrl, status: n.data?.status, assetChips: n.data?.assetChips, renderJobId: n.data?.renderJobId },
+            data: {
+              segmentId: n.data?.segmentId, scene: n.data?.scene,
+              duration: n.data?.duration, preview: serializedPreview,
+              prompt: serializedPreview, imageUrl: n.data?.imageUrl,
+              status: n.data?.status, assetChips: n.data?.assetChips,
+              renderJobId: n.data?.renderJobId, imagePool: updatedPool,
+            },
           };
         }),
         edges: edges.map((e) => ({
@@ -252,15 +293,191 @@ function debouncedSave(
         })),
       };
       await saveStoryboard(pid, payload);
+      window.dispatchEvent(new CustomEvent("canvas-save-status", { detail: "saved" }));
     } catch {
-      // silent
+      window.dispatchEvent(new CustomEvent("canvas-save-status", { detail: "failed" }));
     }
   }, 2000);
 }
 
+// ── Insert-node popover ──
+
+function InsertMenuPopover({
+  x, y, flowX, flowY, pid, nodes, edges, setNodes, setEdges, onLayoutChange, saveTimerRef, onClose,
+}: {
+  x: number; y: number; flowX: number; flowY: number; pid: string; nodes: Node[]; edges: Edge[];
+  setNodes: React.Dispatch<React.SetStateAction<Node[]>>;
+  setEdges: React.Dispatch<React.SetStateAction<Edge[]>>;
+  onLayoutChange: (nodes: Node[], edges: Edge[]) => void;
+  saveTimerRef: React.MutableRefObject<ReturnType<typeof setTimeout> | null>;
+  onClose: () => void;
+}) {
+  const canvasPos = { x: flowX, y: flowY };
+
+  const addOne = (node: Node) => {
+    setNodes((nds) => {
+      const updated = [...nds, node];
+      onLayoutChange(updated, edges);
+      if (pid) debouncedSave(pid, updated, edges, saveTimerRef);
+      return updated;
+    });
+    onClose();
+  };
+
+  const items = [
+    {
+      key: "storyboard",
+      icon: <PictureOutlined style={{ color: "#70a7ff", fontSize: 14 }} />,
+      label: "🎬 AI 生成构图",
+      desc: "提示词 → AI 图片",
+      color: "rgba(112,167,255,0.08)",
+      action: () => addOne(createCanvasNode("storyboard", canvasPos ?? { x: 200, y: 200 })),
+    },
+    {
+      key: "image",
+      icon: <FileImageOutlined style={{ color: "#4ade80", fontSize: 14 }} />,
+      label: "🖼️ 参考图片",
+      desc: "拖入或上传参考素材",
+      color: "rgba(74,222,128,0.08)",
+      action: () => addOne(createCanvasNode("asset", canvasPos ?? { x: 200, y: 200 })),
+    },
+    {
+      key: "video",
+      icon: <VideoCameraOutlined style={{ color: "#a78bfa", fontSize: 14 }} />,
+      label: "🎥 视频节点",
+      desc: "视频片段占位",
+      color: "rgba(167,139,250,0.08)",
+      action: () => addOne(createCanvasNode("video", canvasPos ?? { x: 200, y: 200 })),
+    },
+    {
+      key: "text",
+      icon: <FormOutlined style={{ color: "#f4a54d", fontSize: 14 }} />,
+      label: "📝 文字批注",
+      desc: "笔记 / 对白 / 协作标注",
+      color: "rgba(244,165,77,0.08)",
+      action: () => addOne(createCanvasNode("text", canvasPos ?? { x: 200, y: 200 })),
+    },
+  ];
+
+  return (
+    <>
+      <div style={{ position: "fixed", inset: 0, zIndex: 999 }} onClick={onClose} />
+      <div style={{
+        position: "fixed", left: x, top: y, zIndex: 1000,
+        background: "rgba(15,19,25,0.96)", backdropFilter: "blur(16px)",
+        WebkitBackdropFilter: "blur(16px)", border: "1px solid rgba(30,41,59,0.8)",
+        borderRadius: 10, padding: "6px 8px", boxShadow: "0 8px 32px rgba(0,0,0,0.5)",
+        display: "flex", flexDirection: "column", gap: 2, minWidth: 200,
+      }}>
+        <div style={{ fontSize: 10, color: "#546072", padding: "2px 8px 4px", fontWeight: 600, letterSpacing: "0.03em" }}>
+          添加节点
+        </div>
+        {items.map((item) => (
+          <button key={item.key} onClick={item.action}
+            style={{
+              display: "flex", alignItems: "center", gap: 10,
+              padding: "8px 12px", borderRadius: 6, border: "none",
+              background: "transparent", color: "#cbd3de", cursor: "pointer",
+              fontSize: 13, textAlign: "left", transition: "background 0.1s",
+            }}
+            onMouseEnter={(e) => (e.currentTarget.style.background = item.color)}
+            onMouseLeave={(e) => (e.currentTarget.style.background = "transparent")}
+          >
+            {item.icon}
+            <div style={{ flex: 1 }}>
+              <div style={{ fontSize: 13, fontWeight: 500 }}>{item.label}</div>
+              <div style={{ fontSize: 10, color: "#546072" }}>{item.desc}</div>
+            </div>
+          </button>
+        ))}
+      </div>
+    </>
+  );
+}
+
+// ── Connect-menu popover (drag handle to empty) ──
+
+function ConnectMenuPopover({
+  screenX, screenY, flowX, flowY, sourceNodeId, pid, nodes, edges, setNodes, setEdges, onLayoutChange, saveTimerRef, onClose,
+}: {
+  screenX: number; screenY: number; flowX: number; flowY: number; sourceNodeId: string; pid: string; nodes: Node[]; edges: Edge[];
+  setNodes: React.Dispatch<React.SetStateAction<Node[]>>;
+  setEdges: React.Dispatch<React.SetStateAction<Edge[]>>;
+  onLayoutChange: (nodes: Node[], edges: Edge[]) => void;
+  saveTimerRef: React.MutableRefObject<ReturnType<typeof setTimeout> | null>;
+  onClose: () => void;
+}) {
+  const sourceNode = nodes.find((n) => n.id === sourceNodeId);
+  const kinds: NodeKind[] = sourceNode
+    ? (CONNECTABLE_KINDS[sourceNode.type as string] || ["storyboard", "asset", "video", "text"])
+    : ["storyboard", "asset", "video", "text"];
+
+  const addOne = (kind: NodeKind) => {
+    if (!sourceNode) return;
+    const newNode = createCanvasNode(kind, { x: flowX, y: flowY }, sourceNode);
+    const edgeType = inferEdgeType(sourceNode, newNode);
+    const marker = getMarkerEnd(edgeType);
+    const newEdge: Edge = {
+      id: `${sourceNode.id}->${newNode.id}`,
+      source: sourceNode.id,
+      target: newNode.id,
+      type: edgeType,
+      animated: false,
+      markerEnd: marker,
+    };
+
+    setNodes((nds) => {
+      const updated = [...nds, newNode];
+      setEdges((eds) => {
+        const updatedEdges = [...eds, newEdge];
+        onLayoutChange(updated, updatedEdges);
+        if (pid) debouncedSave(pid, updated, updatedEdges, saveTimerRef);
+        return updatedEdges;
+      });
+      return updated;
+    });
+    onClose();
+  };
+
+  return (
+    <>
+      <div style={{ position: "fixed", inset: 0, zIndex: 999 }} onClick={onClose} />
+      <div style={{
+        position: "fixed", left: screenX, top: screenY, zIndex: 1000,
+        background: "rgba(15,19,25,0.96)", backdropFilter: "blur(16px)",
+        WebkitBackdropFilter: "blur(16px)", border: "1px solid rgba(30,41,59,0.8)",
+        borderRadius: 10, padding: "6px 8px", boxShadow: "0 8px 32px rgba(0,0,0,0.5)",
+        display: "flex", flexDirection: "column", gap: 2, minWidth: 200,
+      }}>
+        <div style={{ fontSize: 10, color: "#546072", padding: "2px 8px 4px", fontWeight: 600, letterSpacing: "0.03em" }}>
+          从 {sourceNodeId.slice(0,12)} 连线创建
+        </div>
+        {kinds.map((kind) => {
+          const meta = getConnectMenuMeta(kind);
+          return (
+            <button key={kind} onClick={() => addOne(kind)}
+              style={{
+                display: "flex", alignItems: "center", gap: 10,
+                padding: "8px 12px", borderRadius: 6, border: "none",
+                background: "transparent", color: "#cbd3de", cursor: "pointer",
+                fontSize: 13, textAlign: "left", transition: "background 0.1s",
+              }}
+              onMouseEnter={(e) => (e.currentTarget.style.background = "rgba(112,167,255,0.08)")}
+              onMouseLeave={(e) => (e.currentTarget.style.background = "transparent")}
+            >
+              {meta.label}
+              <div style={{ flex: 1, textAlign: "right", fontSize: 10, color: "#546072" }}>{meta.desc}</div>
+            </button>
+          );
+        })}
+      </div>
+    </>
+  );
+}
+
 // ── Inner canvas component (needs ReactFlowProvider context) ──
 
-const nodeTypes = { storyboardNode: StoryboardNode, assetNode: AssetNode, textAnnotationNode: TextAnnotationNode, videoNode: VideoNode };
+const nodeTypes = { storyboardNode: StoryboardNode, assetNode: AssetNode, textAnnotationNode: TextAnnotationNode, videoNode: VideoNode, exportImageNode: ExportImageNode };
 const edgeTypes = { gradient: GradientEdge, assetEdge: AssetEdge };
 
 const defaultEdgeOptions = {
@@ -270,6 +487,40 @@ const defaultEdgeOptions = {
   markerEnd: { type: MarkerType.ArrowClosed, color: "#1a2232", width: 10, height: 10 } as const,
 };
 
+function CanvasConnectionLine({
+  fromX,
+  fromY,
+  toX,
+  toY,
+  fromPosition,
+  toPosition,
+}: ConnectionLineComponentProps) {
+  const [edgePath] = getBezierPath({
+    sourceX: fromX,
+    sourceY: fromY,
+    sourcePosition: fromPosition,
+    targetX: toX,
+    targetY: toY,
+    targetPosition: toPosition,
+  });
+
+  return (
+    <g>
+      {/* 这里必须使用 React Flow 的连接线组件，才能跟随画布缩放和平移。 */}
+      <path
+        d={edgePath}
+        fill="none"
+        stroke="#70a7ff"
+        strokeWidth={2.2}
+        strokeOpacity={0.45}
+        strokeDasharray="6 5"
+        strokeLinecap="round"
+      />
+      <circle cx={toX} cy={toY} r={4} fill="#70a7ff" opacity={0.65} />
+    </g>
+  );
+}
+
 interface InnerCanvasProps {
   pid: string;
   frames: FrameData[];
@@ -277,8 +528,9 @@ interface InnerCanvasProps {
   initialEdges: Edge[];
   renderingJobs: Set<string>;
   onRender: (segmentId: string, prompt: string, model?: string) => void;
-  onLayoutChange: (nodes: Node[], edges: Edge[]) => void;
+  onLayoutChange: (nodes: Node[], edges: Edge[], shouldSnapshot?: boolean) => void;
   // Undo/redo
+  snapshotHistory: (nodes?: Node[], edges?: Edge[]) => void;
   history: HistoryEntry[];
   historyIndex: number;
   onUndo: () => void;
@@ -303,6 +555,7 @@ function InnerCanvas({
   renderingJobs,
   onRender,
   onLayoutChange,
+  snapshotHistory,
   history,
   historyIndex,
   onUndo,
@@ -318,18 +571,39 @@ function InnerCanvas({
 }: InnerCanvasProps) {
   const [nodes, setNodes, onNodesChangeRaw] = useNodesState(initialNodes);
   const [edges, setEdges, onEdgesChangeRaw] = useEdgesState(initialEdges);
-  const { fitView, setCenter, zoomIn, zoomOut, getZoom } = useReactFlow();
+  const { fitView, setCenter, zoomIn, zoomOut, getZoom, screenToFlowPosition } = useReactFlow();
   const [zoomLevel, setZoomLevel] = useState(100);
+  const [saveStatus, setSaveStatus] = useState<"saved" | "dirty" | "saving" | "failed">("saved");
 
   // ── Clipboard for copy/paste ──
   const clipboardRef = useRef<Node[]>([]);
 
   // ── Canvas lock ──
   const [isLocked, setIsLocked] = useState(false);
+  const [panMode, setPanMode] = useState(false);
+
+  useEffect(() => {
+    const handler = (event: Event) => {
+      const detail = (event as CustomEvent).detail;
+      if (detail === "saved" || detail === "dirty" || detail === "saving" || detail === "failed") {
+        setSaveStatus(detail);
+      }
+    };
+    window.addEventListener("canvas-save-status", handler);
+    return () => window.removeEventListener("canvas-save-status", handler);
+  }, []);
 
   // ── Insert-node popover ──
-  const [insertMenu, setInsertMenu] = useState<{ x: number; y: number } | null>(null);
+  const [insertMenu, setInsertMenu] = useState<{ x: number; y: number; flowX: number; flowY: number } | null>(null);
   const closeInsertMenu = useCallback(() => setInsertMenu(null), []);
+
+  // ── Connect-menu popover (drag handle to empty canvas) ──
+  const [connectMenu, setConnectMenu] = useState<{
+    screenX: number; screenY: number;   // popup position (screen coords)
+    flowX: number; flowY: number;       // new node position (canvas coords)
+    sourceNodeId: string;
+  } | null>(null);
+  const closeConnectMenu = useCallback(() => setConnectMenu(null), []);
 
   // ── Shortcuts panel ──
   const [shortcutsOpen, setShortcutsOpen] = useState(false);
@@ -428,7 +702,7 @@ function InnerCanvas({
           return ch;
         });
         const next = applyNodeChanges(snapped, nds);
-        onLayoutChange(next, edges);
+        onLayoutChange(next, edges, false); // don't snapshot during drag
         if (pid) debouncedSave(pid, next, edges, saveTimerRef);
         return next;
       });
@@ -444,6 +718,78 @@ function InnerCanvas({
       });
     },
     [setEdges],
+  );
+
+  // ── Connection handler (create edges between nodes) ──
+  // Multi-connect: if multiple source nodes are selected, connect ALL of them to the target.
+  const onConnect = useCallback(
+    (connection: any) => {
+      const targetNode = nodes.find((n) => n.id === connection.target);
+      if (!targetNode) return;
+
+      // Collect source nodes: the dragged one + any other selected nodes with source handles
+      const draggedSource = connection.source;
+      const selectedSources = nodes.filter(
+        (n) => n.selected && n.id !== draggedSource,
+      );
+      // Get unique source IDs (dragged source first)
+      const allSourceIds = [draggedSource, ...selectedSources.map((n) => n.id)]
+        .filter((id, i, arr) => arr.indexOf(id) === i); // dedup
+
+      // Build edges for each source→target, skipping duplicates
+      const existingEdges = new Set(edges.map((e) => `${e.source}->${e.target}`));
+      const newEdges: Edge[] = [];
+
+      for (const sourceId of allSourceIds) {
+        const key = `${sourceId}->${connection.target}`;
+        if (existingEdges.has(key)) continue;
+        const srcNode = nodes.find((n) => n.id === sourceId);
+        if (!srcNode) continue;
+        const edgeType = inferEdgeType(srcNode, targetNode);
+        const marker = getMarkerEnd(edgeType);
+        newEdges.push({
+          id: key,
+          source: sourceId,
+          target: connection.target,
+          type: edgeType,
+          animated: false,
+          markerEnd: marker,
+        });
+      }
+
+      if (newEdges.length === 0) return;
+
+      setEdges((eds) => {
+        const updated = [...eds, ...newEdges];
+        onLayoutChange(nodes, updated);
+        if (pid) debouncedSave(pid, nodes, updated, saveTimerRef);
+        return updated;
+      });
+    },
+    [pid, nodes, edges, onLayoutChange, saveTimerRef, setEdges],
+  );
+
+  // ── Connection end handler (drag handle to empty canvas → create node popup) ──
+  const onConnectEnd = useCallback(
+    (event: any, connectionState: any) => {
+      // Only show menu when dropped on empty canvas (not connected to a handle)
+      if (connectionState.isValid === true) return;
+      if (!connectionState.fromNode) return;
+
+      const sourceId = connectionState.fromNode.id;
+      const clientX = event instanceof MouseEvent ? event.clientX : event?.touches?.[0]?.clientX ?? 0;
+      const clientY = event instanceof MouseEvent ? event.clientY : event?.touches?.[0]?.clientY ?? 0;
+
+      const flowPos = screenToFlowPosition({ x: clientX, y: clientY });
+      setConnectMenu({
+        screenX: clientX,
+        screenY: clientY,
+        flowX: flowPos.x,
+        flowY: flowPos.y,
+        sourceNodeId: sourceId,
+      });
+    },
+    [screenToFlowPosition],
   );
 
   // ── Delete handler (clean up edges too) ──
@@ -516,6 +862,9 @@ function InnerCanvas({
 
   const handleNodeDragStop = useCallback(
     (_e: any, node: Node) => {
+      // ── History snapshot on drag end ──
+      snapshotHistory();
+
       if (!altCloneRef.current) return;
       const original = altCloneRef.current;
       altCloneRef.current = null;
@@ -540,25 +889,50 @@ function InnerCanvas({
         return updated;
       });
     },
-    [edges, pid, onLayoutChange, saveTimerRef, setNodes],
+    [edges, pid, onLayoutChange, saveTimerRef, setNodes, snapshotHistory],
   );
 
-  // ── Inject callbacks into node data (storyboard nodes only) ──
+  // ── Inject callbacks + computed data into node data ──
   const nodesWithCallbacks = useMemo(
     () =>
       nodes.map((n) => {
-        if (n.type !== "storyboardNode") return n;
-        return {
-          ...n,
-          data: {
-            ...(n.data as Record<string, unknown>),
-            onRender,
-            isRendering: renderingJobs.has(n.id),
-            onImageClick: handleImageClick,
-          },
-        };
+        if (n.type === "storyboardNode") {
+          const connectedImages = collectInputImages(n.id, nodes, edges);
+          return {
+            ...n,
+            data: {
+              ...(n.data as Record<string, unknown>),
+              onRender,
+              isRendering: renderingJobs.has(n.id),
+              onImageClick: handleImageClick,
+              connectedImages,
+              onPromptChange: (nodeId: string, prompt: string) => {
+                setNodes((nds) => {
+                  const updated = nds.map((nd) =>
+                    nd.id === nodeId
+                      ? { ...nd, data: { ...(nd.data as any), preview: prompt, prompt: prompt } }
+                      : nd,
+                  );
+                  onLayoutChange(updated, edges);
+                  if (pid) debouncedSave(pid, updated, edges, saveTimerRef);
+                  return updated;
+                });
+              },
+            },
+          };
+        }
+        if (n.type === "exportImageNode") {
+          return {
+            ...n,
+            data: {
+              ...(n.data as Record<string, unknown>),
+              onImageClick: handleImageClick,
+            },
+          };
+        }
+        return n;
       }),
-    [nodes, onRender, renderingJobs, handleImageClick],
+    [nodes, edges, onRender, renderingJobs, handleImageClick, pid, saveTimerRef, setNodes, onLayoutChange],
   );
 
   // ── Context menu items ──
@@ -576,7 +950,12 @@ function InnerCanvas({
         icon: <DeleteOutlined />,
         danger: true,
         onClick: () => {
-          setEdges((eds) => eds.filter((e) => e.id !== ctxMenu.edgeId));
+          setEdges((eds) => {
+            const next = eds.filter((e) => e.id !== ctxMenu.edgeId);
+            onLayoutChange(nodes, next);
+            if (pid) debouncedSave(pid, nodes, next, saveTimerRef);
+            return next;
+          });
           closeCtxMenu();
         },
       });
@@ -629,11 +1008,16 @@ function InnerCanvas({
         icon: <DeleteOutlined />,
         danger: true,
         onClick: () => {
-          const target = nodes.find((n) => n.id === ctxMenu.nodeId);
-          if (target) {
-            handleNodesDelete([target]);
-            setNodes((nds) => nds.filter((n) => n.id !== ctxMenu.nodeId));
-          }
+          setNodes((nds) => {
+            const next = nds.filter((n) => n.id !== ctxMenu.nodeId);
+            setEdges((eds) => {
+              const nextEdges = eds.filter((e) => e.source !== ctxMenu.nodeId && e.target !== ctxMenu.nodeId);
+              onLayoutChange(next, nextEdges);
+              if (pid) debouncedSave(pid, next, nextEdges, saveTimerRef);
+              return nextEdges;
+            });
+            return next;
+          });
           closeCtxMenu();
         },
       });
@@ -706,7 +1090,7 @@ function InnerCanvas({
       });
     }
     return items;
-  }, [ctxMenu, nodes, edges, pid, fitView, setCenter, onRender, closeCtxMenu]);
+  }, [ctxMenu, nodes, edges, pid, fitView, setCenter, onRender, onLayoutChange, saveTimerRef, closeCtxMenu]);
 
   // ── Pane context menu ──
   const handlePaneContextMenu = useCallback(
@@ -735,16 +1119,9 @@ function InnerCanvas({
       );
       if (files.length === 0) return;
 
-      const wp = document.querySelector(".react-flow__viewport") as HTMLElement;
-      const rfRect = (wp?.parentElement as HTMLElement)?.getBoundingClientRect();
-      const transform = wp?.style.transform || "";
-      const scaleMatch = transform.match(/scale\(([^)]+)\)/);
-      const scale = scaleMatch ? parseFloat(scaleMatch[1]) : 1;
-      const translateMatch = transform.match(/translate\(([^,]+),\s*([^)]+)\)/);
-      const tx = translateMatch ? parseFloat(translateMatch[1]) : 0;
-      const ty = translateMatch ? parseFloat(translateMatch[2]) : 0;
-      const canvasX = (event.clientX - (rfRect?.left || 0) - tx) / scale;
-      const canvasY = (event.clientY - (rfRect?.top || 0) - ty) / scale;
+      const dropPos = screenToFlowPosition({ x: event.clientX, y: event.clientY });
+      const canvasX = dropPos.x;
+      const canvasY = dropPos.y;
 
       message.loading({ content: `正在上传 ${files.length} 个文件...`, key: "drop-upload", duration: 0 });
 
@@ -844,6 +1221,28 @@ function InnerCanvas({
         setShortcutsOpen((v) => !v);
         return;
       }
+      // Canvas navigation: inspired by common infinite-canvas tools.
+      if (e.key.toLowerCase() === "h") {
+        if ((e.target as HTMLElement)?.tagName === "INPUT" || (e.target as HTMLElement)?.tagName === "TEXTAREA") return;
+        e.preventDefault();
+        setPanMode((v) => !v);
+        return;
+      }
+      if (e.key === "1") {
+        if ((e.target as HTMLElement)?.tagName === "INPUT" || (e.target as HTMLElement)?.tagName === "TEXTAREA") return;
+        e.preventDefault();
+        fitView({ padding: 0.15, duration: 400 });
+        return;
+      }
+      if (e.key === "2") {
+        if ((e.target as HTMLElement)?.tagName === "INPUT" || (e.target as HTMLElement)?.tagName === "TEXTAREA") return;
+        const selectedNodes = nodes.filter((n) => n.selected);
+        if (selectedNodes.length > 0) {
+          e.preventDefault();
+          fitView({ padding: 0.25, duration: 400, nodes: selectedNodes });
+        }
+        return;
+      }
       // Fit view
       if ((e.metaKey || e.ctrlKey) && e.key === "0") {
         e.preventDefault();
@@ -857,14 +1256,30 @@ function InnerCanvas({
         const selectedEdges = edges.filter((ed) => ed.selected);
         if (selectedNodes.length > 0 || selectedEdges.length > 0) {
           e.preventDefault();
-          if (selectedNodes.length > 0) handleNodesDelete(selectedNodes);
-          if (selectedEdges.length > 0) {
-            setEdges((eds) => eds.filter((ed) => !selectedEdges.some((s) => s.id === ed.id)));
+          if (selectedNodes.length > 0) {
+            const deletedIds = new Set(selectedNodes.map((n) => n.id));
+            setNodes((nds) => {
+              const next = nds.filter((n) => !deletedIds.has(n.id));
+              setEdges((eds) => {
+                const nextEdges = eds.filter((ed) => !deletedIds.has(ed.source) && !deletedIds.has(ed.target));
+                onLayoutChange(next, nextEdges);
+                if (pid) debouncedSave(pid, next, nextEdges, saveTimerRef);
+                return nextEdges;
+              });
+              return next;
+            });
+          } else if (selectedEdges.length > 0) {
+            setEdges((eds) => {
+              const next = eds.filter((ed) => !selectedEdges.some((s) => s.id === ed.id));
+              onLayoutChange(nodes, next);
+              if (pid) debouncedSave(pid, nodes, next, saveTimerRef);
+              return next;
+            });
           }
         }
       }
     },
-    [onUndo, onRedo, fitView, handleCopy, handlePaste, handleNodesDelete, nodes],
+    [onUndo, onRedo, fitView, handleCopy, handlePaste, onLayoutChange, pid, saveTimerRef, nodes, edges],
   );
 
   return (
@@ -875,6 +1290,9 @@ function InnerCanvas({
         onNodesChange={onNodesChange}
         onEdgesChange={onEdgesChange}
         onNodesDelete={handleNodesDelete}
+        onConnect={onConnect}
+        onConnectEnd={onConnectEnd}
+        connectionLineComponent={CanvasConnectionLine}
         nodeTypes={nodeTypes}
         edgeTypes={edgeTypes}
         defaultEdgeOptions={defaultEdgeOptions}
@@ -884,14 +1302,14 @@ function InnerCanvas({
         fitViewOptions={{ padding: 0.15 }}
         deleteKeyCode={isLocked ? null : ["Backspace", "Delete"]}
         multiSelectionKeyCode="Shift"
-        selectionOnDrag={!isLocked}
+        selectionOnDrag={!isLocked && !panMode}
         panOnScroll
-        panOnDrag={[1]}  // middle-click pan
+        panOnDrag={panMode ? true : [1]}  // 手形模式可左键拖动画布；编辑模式保留中键平移。
         minZoom={0.08}
         maxZoom={3}
-        nodesDraggable={!isLocked}
-        nodesConnectable={!isLocked}
-        elementsSelectable={!isLocked}
+        nodesDraggable={!isLocked && !panMode}
+        nodesConnectable={!isLocked && !panMode}
+        elementsSelectable={!isLocked && !panMode}
         onNodeDragStart={handleNodeDragStart}
         onNodeDragStop={handleNodeDragStop}
         onPaneContextMenu={handlePaneContextMenu}
@@ -900,10 +1318,21 @@ function InnerCanvas({
         onDragOver={handleDragOver}
         onlyRenderVisibleElements
         onDoubleClick={(event: React.MouseEvent) => {
+          if (panMode) return;
+          const flowPos = screenToFlowPosition({
+            x: (event as unknown as MouseEvent).clientX,
+            y: (event as unknown as MouseEvent).clientY,
+          });
           // Double-click empty canvas → open insert menu
-          setInsertMenu({ x: (event as unknown as MouseEvent).clientX, y: (event as unknown as MouseEvent).clientY });
+          setInsertMenu({
+            x: (event as unknown as MouseEvent).clientX,
+            y: (event as unknown as MouseEvent).clientY,
+            flowX: flowPos.x,
+            flowY: flowPos.y,
+          });
         }}
         proOptions={{ hideAttribution: true }}
+        style={{ cursor: panMode ? "grab" : "default" }}
       >
         <MiniMap
           nodeStrokeColor="#303947"
@@ -931,7 +1360,48 @@ function InnerCanvas({
           gap={24}
           size={1}
         />
+
       </ReactFlow>
+
+      {/* ── Save status ── */}
+      <div
+        style={{
+          position: "absolute",
+          right: 16,
+          bottom: 16,
+          zIndex: 10,
+          display: "flex",
+          alignItems: "center",
+          gap: 6,
+          background: "rgba(15,19,25,0.82)",
+          border: "1px solid rgba(30,41,59,0.7)",
+          borderRadius: 8,
+          padding: "5px 9px",
+          color:
+            saveStatus === "failed"
+              ? "#f48771"
+              : saveStatus === "saved"
+                ? "#7dd3a8"
+                : "#93a0b2",
+          fontSize: 11,
+          fontWeight: 600,
+          backdropFilter: "blur(10px)",
+          pointerEvents: "none",
+        }}
+      >
+        <span
+          className={`status-dot ${
+            saveStatus === "failed" ? "warning" : saveStatus === "saved" ? "active" : "idle"
+          }`}
+        />
+        {saveStatus === "failed"
+          ? "保存失败"
+          : saveStatus === "saving"
+            ? "保存中..."
+            : saveStatus === "dirty"
+              ? "有改动"
+              : "已保存"}
+      </div>
 
       {/* ── Left floating node palette ── */}
       <div
@@ -1303,6 +1773,33 @@ function InnerCanvas({
           </button>
         </Tooltip>
 
+        {/* Fit selected */}
+        <Tooltip title="适应选中 2">
+          <button
+            onClick={() => {
+              const selected = nodes.filter((n) => n.selected);
+              if (selected.length > 0) fitView({ padding: 0.25, duration: 400, nodes: selected });
+              else message.info("请先选中一个或多个节点");
+            }}
+            style={{
+              width: 30,
+              height: 30,
+              borderRadius: 6,
+              border: "none",
+              background: "transparent",
+              color: "#93a0b2",
+              cursor: "pointer",
+              display: "flex",
+              alignItems: "center",
+              justifyContent: "center",
+              fontSize: 14,
+              transition: "all 0.15s",
+            }}
+          >
+            <AimOutlined />
+          </button>
+        </Tooltip>
+
         {/* Separator */}
         <div style={{ width: 1, height: 18, background: "#1e293b", margin: "0 2px" }} />
 
@@ -1359,6 +1856,22 @@ function InnerCanvas({
 
         {/* Separator */}
         <div style={{ width: 1, height: 18, background: "#1e293b", margin: "0 2px" }} />
+
+        {/* Pan / Select mode */}
+        <Tooltip title={panMode ? "切回选择编辑 H" : "手形平移 H"}>
+          <button
+            onClick={() => setPanMode((v) => !v)}
+            style={{
+              width: 30, height: 30, borderRadius: 6, border: "none",
+              background: panMode ? "rgba(112,167,255,0.12)" : "transparent",
+              color: panMode ? "#70a7ff" : "#93a0b2", cursor: "pointer",
+              display: "flex", alignItems: "center", justifyContent: "center",
+              fontSize: 13, transition: "all 0.15s",
+            }}
+          >
+            <DragOutlined />
+          </button>
+        </Tooltip>
 
         {/* Lock / Unlock */}
         <Tooltip title={isLocked ? "解锁画布" : "锁定画布"}>
@@ -1465,148 +1978,65 @@ function InnerCanvas({
       )}
 
       {/* ── Insert-node popover (double-click empty canvas) ── */}
+      {/* ── Insert-node popover (double-click empty canvas) ── */}
       {insertMenu && (
-        <>
-          <div
-            style={{ position: "fixed", inset: 0, zIndex: 999 }}
-            onClick={closeInsertMenu}
-          />
-          <div
-            style={{
-              position: "fixed",
-              left: insertMenu.x,
-              top: insertMenu.y,
-              zIndex: 1000,
-              background: "rgba(15,19,25,0.96)",
-              backdropFilter: "blur(16px)",
-              WebkitBackdropFilter: "blur(16px)",
-              border: "1px solid rgba(30,41,59,0.8)",
-              borderRadius: 10,
-              padding: "6px 8px",
-              boxShadow: "0 8px 32px rgba(0,0,0,0.5)",
-              display: "flex",
-              flexDirection: "column",
-              gap: 2,
-              minWidth: 200,
-            }}
-          >
-            <div style={{ fontSize: 10, color: "#546072", padding: "2px 8px 4px", fontWeight: 600, letterSpacing: "0.03em" }}>
-              添加节点
-            </div>
+        <InsertMenuPopover
+          x={insertMenu.x}
+          y={insertMenu.y}
+          flowX={insertMenu.flowX}
+          flowY={insertMenu.flowY}
+          pid={pid!}
+          nodes={nodes}
+          edges={edges}
+          setNodes={setNodes}
+          setEdges={setEdges}
+          onLayoutChange={onLayoutChange}
+          saveTimerRef={saveTimerRef}
+          onClose={closeInsertMenu}
+        />
+      )}
 
-            {(() => {
-              // Helper: screen coord → canvas coord
-              const wp = document.querySelector(".react-flow__viewport") as HTMLElement;
-              const rfRect = (wp?.parentElement as HTMLElement)?.getBoundingClientRect();
-              const transform = wp?.style.transform || "";
-              const scaleMatch = transform.match(/scale\(([^)]+)\)/);
-              const scale = scaleMatch ? parseFloat(scaleMatch[1]) : 1;
-              const translateMatch = transform.match(/translate\(([^,]+),\s*([^)]+)\)/);
-              const tx = translateMatch ? parseFloat(translateMatch[1]) : 0;
-              const ty = translateMatch ? parseFloat(translateMatch[2]) : 0;
-              const canvasX = (insertMenu.x - (rfRect?.left || 0) - tx) / scale;
-              const canvasY = (insertMenu.y - (rfRect?.top || 0) - ty) / scale;
+      {/* ── Connect-menu popover (drag handle to empty canvas) ── */}
+      {connectMenu && (
+        <ConnectMenuPopover
+          screenX={connectMenu.screenX}
+          screenY={connectMenu.screenY}
+          flowX={connectMenu.flowX}
+          flowY={connectMenu.flowY}
+          sourceNodeId={connectMenu.sourceNodeId}
+          pid={pid!}
+          nodes={nodes}
+          edges={edges}
+          setNodes={setNodes}
+          setEdges={setEdges}
+          onLayoutChange={onLayoutChange}
+          saveTimerRef={saveTimerRef}
+          onClose={closeConnectMenu}
+        />
+      )}
 
-              const addNodeToList = (node: Node) => {
-                setNodes((nds) => {
-                  const updated = [...nds, node];
-                  onLayoutChange(updated, edges);
-                  if (pid) debouncedSave(pid, updated, edges, saveTimerRef);
-                  return updated;
-                });
-                closeInsertMenu();
-              };
-
-              const menuItems = [
-                {
-                  key: "storyboard",
-                  icon: <PictureOutlined style={{ color: "#70a7ff", fontSize: 14 }} />,
-                  label: "🎬 AI 生成构图",
-                  desc: "提示词 → AI 图片",
-                  color: "rgba(112,167,255,0.08)",
-                  action: () => {
-                    const id = `shot-${Date.now()}`;
-                    addNodeToList({
-                      id, type: "storyboardNode",
-                      position: { x: canvasX - NODE_W / 2, y: canvasY - NODE_H / 2 },
-                      draggable: true,
-                      data: { segmentId: id, scene: "手动添加", duration: 0, preview: "", imageUrl: "", status: "none", assetChips: [] },
-                    });
-                  },
-                },
-                {
-                  key: "image",
-                  icon: <FileImageOutlined style={{ color: "#4ade80", fontSize: 14 }} />,
-                  label: "🖼️ 参考图片",
-                  desc: "拖入或上传参考素材",
-                  color: "rgba(74,222,128,0.08)",
-                  action: () => {
-                    const id = `img-${Date.now()}`;
-                    addNodeToList({
-                      id, type: "assetNode",
-                      position: { x: canvasX - ASSET_W / 2, y: canvasY - ASSET_H / 2 },
-                      draggable: true,
-                      data: { assetId: id, name: "参考图片", kind: "other", imageUrl: "" },
-                    });
-                  },
-                },
-                {
-                  key: "video",
-                  icon: <VideoCameraOutlined style={{ color: "#a78bfa", fontSize: 14 }} />,
-                  label: "🎥 视频节点",
-                  desc: "视频片段占位",
-                  color: "rgba(167,139,250,0.08)",
-                  action: () => {
-                    const id = `vid-${Date.now()}`;
-                    addNodeToList({
-                      id, type: "videoNode",
-                      position: { x: canvasX - 150, y: canvasY - 150 },
-                      draggable: true,
-                      data: { segmentId: id, scene: "视频片段", duration: 0, prompt: "", videoUrl: "", status: "none" },
-                    });
-                  },
-                },
-                {
-                  key: "text",
-                  icon: <FormOutlined style={{ color: "#f4a54d", fontSize: 14 }} />,
-                  label: "📝 文字批注",
-                  desc: "笔记 / 对白 / 协作标注",
-                  color: "rgba(244,165,77,0.08)",
-                  action: () => {
-                    const id = `note-${Date.now()}`;
-                    addNodeToList({
-                      id, type: "textAnnotationNode",
-                      position: { x: canvasX - 120, y: canvasY - 60 },
-                      draggable: true,
-                      data: { text: "", _nodeId: id },
-                    });
-                  },
-                },
-              ];
-
-              return menuItems.map((item) => (
-                <button
-                  key={item.key}
-                  onClick={item.action}
-                  style={{
-                    display: "flex", alignItems: "center", gap: 10,
-                    padding: "8px 12px", borderRadius: 6, border: "none",
-                    background: "transparent", color: "#cbd3de", cursor: "pointer",
-                    fontSize: 13, textAlign: "left", transition: "background 0.1s",
-                  }}
-                  onMouseEnter={(e) => (e.currentTarget.style.background = item.color)}
-                  onMouseLeave={(e) => (e.currentTarget.style.background = "transparent")}
-                >
-                  {item.icon}
-                  <div style={{ flex: 1 }}>
-                    <div style={{ fontSize: 13, fontWeight: 500 }}>{item.label}</div>
-                    <div style={{ fontSize: 10, color: "#546072" }}>{item.desc}</div>
-                  </div>
-                </button>
-              ));
-            })()}
-          </div>
-        </>
+      {/* ── Pan mode hint ── */}
+      {panMode && !isLocked && (
+        <div
+          style={{
+            position: "absolute",
+            top: 54,
+            left: "50%",
+            transform: "translateX(-50%)",
+            zIndex: 9,
+            background: "rgba(112,167,255,0.12)",
+            color: "#9fc4ff",
+            border: "1px solid rgba(112,167,255,0.24)",
+            padding: "4px 12px",
+            borderRadius: 6,
+            fontSize: 11,
+            fontWeight: 600,
+            backdropFilter: "blur(8px)",
+            pointerEvents: "none",
+          }}
+        >
+          手形平移模式 · 按 H 切回编辑
+        </div>
       )}
 
       {/* ── Lock overlay ── */}
@@ -1662,6 +2092,9 @@ function InnerCanvas({
                 ["Ctrl+Z", "撤销"],
                 ["Ctrl+Y / Ctrl+Shift+Z", "重做"],
                 ["Ctrl+0", "适应全部画布"],
+                ["1", "适应全部画布"],
+                ["2", "适应选中节点"],
+                ["H", "切换手形平移"],
                 ["Delete / Backspace", "删除选中"],
                 ["Alt + 拖拽节点", "克隆节点"],
                 ["Shift + 拖拽", "框选多个节点"],
@@ -1747,6 +2180,7 @@ export default function StoryboardCanvasPage() {
     setCanvasNodes(entry.nodes);
     setCanvasEdges(entry.edges);
     setHistoryIndex(newIdx);
+    setNodesVersion((v) => v + 1); // sync InnerCanvas
     if (pid) debouncedSave(pid, entry.nodes, entry.edges, saveTimerRef);
   }, [pid]);
 
@@ -1758,6 +2192,7 @@ export default function StoryboardCanvasPage() {
     setCanvasNodes(entry.nodes);
     setCanvasEdges(entry.edges);
     setHistoryIndex(newIdx);
+    setNodesVersion((v) => v + 1); // sync InnerCanvas
     if (pid) debouncedSave(pid, entry.nodes, entry.edges, saveTimerRef);
   }, [pid]);
 
@@ -1887,8 +2322,25 @@ export default function StoryboardCanvasPage() {
               },
             };
           }
+          // exportImageNode
+          if (nodeType === "exportImageNode") {
+            return {
+              id: n.id, type: "exportImageNode", position: n.position || { x: 0, y: 0 },
+              draggable: true,
+              data: {
+                sourceNodeId: n.data?.sourceNodeId || "",
+                sourcePrompt: n.data?.sourcePrompt || "",
+                model: n.data?.model || "",
+                imageUrl: n.data?.imageUrl || "",
+                status: n.data?.status || "none",
+              },
+            };
+          }
           // Storyboard node (default)
           const sid = n.data?.segmentId || n.id;
+          const imagePool: string[] = n.data?.imagePool || [];
+          const rawPreview = n.data?.preview || n.data?.prompt || "";
+          const resolvedPreview = resolveRefs(rawPreview, imagePool);
           return {
             id: n.id,
             type: nodeType,
@@ -1898,10 +2350,12 @@ export default function StoryboardCanvasPage() {
               segmentId: sid,
               scene: n.data?.scene || "",
               duration: n.data?.duration || 0,
-              preview: pmap[sid] || n.data?.preview || "",
+              preview: resolvedPreview || pmap[sid] || "",
+              prompt: resolvedPreview || pmap[sid] || "",
               imageUrl: n.data?.imageUrl || "",
               status: n.data?.status || "none",
               renderJobId: n.data?.renderJobId,
+              imagePool,
               assetChips: (segAssets.get(sid) || []).map((a) => ({
                 id: a.id, name: a.name, kind: a.kind,
               })),
@@ -2096,10 +2550,22 @@ export default function StoryboardCanvasPage() {
 
   const handleRender = useCallback(
     async (segmentId: string, prompt: string, _model?: string) => {
-      if (!pid || !prompt) return;
+      if (!pid) return;
+      if (!prompt) {
+        message.warning("请先在节点中输入提示词（点击 💬 编辑按钮）");
+        return;
+      }
       setRenderingJobs((prev) => new Set(prev).add(segmentId));
 
       try {
+        // ── 收集上游图片 + 准备 prompt ──
+        const images = collectInputImages(segmentId, canvasNodes, canvasEdges);
+        const sourceNode = canvasNodes.find((n) => n.id === segmentId);
+        const imagePool = (sourceNode?.data as any)?.imagePool || [];
+        const { prompt: finalPrompt, referenceImages } = preparePromptForRender(
+          prompt, images, imagePool,
+        );
+
         setCanvasNodes((nds) =>
           nds.map((n: any) =>
             n.id === segmentId
@@ -2108,7 +2574,13 @@ export default function StoryboardCanvasPage() {
           ),
         );
 
-        const res = await renderStoryboard(pid, segmentId, prompt);
+        const refs = referenceImages.map((img) => ({
+          url: img.url,
+          role: img.role,
+          name: img.name,
+        }));
+
+        const res = await renderStoryboard(pid, segmentId, finalPrompt, _model, refs);
         const jobId: string = res.job_id;
 
         // Persist jobId to node so polling can resume after page navigation
@@ -2134,6 +2606,7 @@ export default function StoryboardCanvasPage() {
 
               if (job.status === "success") {
                 message.success(`${segmentId} 构图图已生成`);
+                // Reload storyboard to pick up backend changes (for inline mode)
                 const sbData = await getStoryboard(pid);
                 const nodeData = sbData.nodes?.find(
                   (n: any) => n.id === segmentId,
@@ -2202,7 +2675,7 @@ export default function StoryboardCanvasPage() {
         });
       }
     },
-    [pid, canvasEdges, saveTimerRef],
+    [pid, canvasNodes, canvasEdges, saveTimerRef],
   );
 
   // ── Batch render handler ──────────────────────────
@@ -2312,60 +2785,76 @@ export default function StoryboardCanvasPage() {
   }, [pid, frames, batchRendering]);
 
   // ── Layout change callback ─────────────────────────
+  // ONLY syncs canvasNodes/canvasEdges. History is pushed at specific
+  // mutation points (drag stop, delete, connect, node create) — not
+  // on every intermediate drag move.
+
+  const canvasNodesRef = useRef(canvasNodes);
+  canvasNodesRef.current = canvasNodes;
+  const canvasEdgesRef = useRef(canvasEdges);
+  canvasEdgesRef.current = canvasEdges;
 
   const handleLayoutChange = useCallback(
-    (nodes: Node[], edges: Edge[]) => {
-      // Push to history on first move or significant change
-      const { historyIndex: idx } = historyRef.current;
-      if (idx === -1) {
-        pushHistory(nodes, edges);
-      }
+    (nodes: Node[], edges: Edge[], shouldSnapshot = true) => {
       setCanvasNodes(nodes);
       setCanvasEdges(edges);
+      if (shouldSnapshot) {
+        pushHistory(nodes, edges);
+      }
     },
     [pushHistory],
   );
 
-  // ── Capture current state before drag ──────────────
-
-  const handleDragStop = useCallback(() => {
-    // Save post-drag state as new history entry
-    pushHistory(canvasNodes, canvasEdges);
-    // eslint-disable-next-line react-hooks/exhaustive-deps
+  // ── History snapshot (called at mutation points) ──
+  const snapshotHistory = useCallback((nodes?: Node[], edges?: Edge[]) => {
+    pushHistory(
+      nodes ?? canvasNodesRef.current,
+      edges ?? canvasEdgesRef.current,
+    );
   }, [pushHistory]);
+
+  // ── Drag stop → push history ────────────────────────
+  const handleDragStop = useCallback(
+    (_event: any, _node: any) => {
+      snapshotHistory();
+    },
+    [snapshotHistory],
+  );
 
   // ── Manual save ────────────────────────────────────
 
   const handleSaveLayout = async () => {
     if (!pid) return;
     setSaving(true);
+    window.dispatchEvent(new CustomEvent("canvas-save-status", { detail: "saving" }));
     try {
+      const saveMapper = (n: any) => {
+        const nodeType = n.type || "storyboardNode";
+        if (nodeType === "assetNode") {
+          return { id: n.id, type: nodeType, position: n.position,
+            data: { assetId: n.data?.assetId, name: n.data?.name, kind: n.data?.kind, imageUrl: n.data?.imageUrl } };
+        }
+        if (nodeType === "textAnnotationNode") {
+          return { id: n.id, type: nodeType, position: n.position,
+            data: { text: n.data?.text, _nodeId: n.data?._nodeId || n.id } };
+        }
+        if (nodeType === "videoNode") {
+          return { id: n.id, type: nodeType, position: n.position,
+            data: { segmentId: n.data?.segmentId, scene: n.data?.scene, duration: n.data?.duration, prompt: n.data?.prompt, videoUrl: n.data?.videoUrl, status: n.data?.status } };
+        }
+        if (nodeType === "exportImageNode") {
+          return { id: n.id, type: nodeType, position: n.position,
+            data: { sourceNodeId: n.data?.sourceNodeId, sourcePrompt: n.data?.sourcePrompt, model: n.data?.model, imageUrl: n.data?.imageUrl, status: n.data?.status } };
+        }
+        // storyboardNode (default)
+        const { text: serializedPreview, pool: updatedPool } = tokenizeRefs(
+          n.data?.preview || "", n.data?.imagePool || [],
+        );
+        return { id: n.id, type: nodeType, position: n.position,
+          data: { segmentId: n.data?.segmentId, scene: n.data?.scene, duration: n.data?.duration, preview: serializedPreview, prompt: serializedPreview, imageUrl: n.data?.imageUrl, status: n.data?.status, assetChips: n.data?.assetChips, renderJobId: n.data?.renderJobId, imagePool: updatedPool } };
+      };
       const payload = {
-        nodes: canvasNodes.map((n: any) => {
-          const nodeType = n.type || "storyboardNode";
-          if (nodeType === "assetNode") {
-            return {
-              id: n.id, type: nodeType, position: n.position,
-              data: { assetId: n.data?.assetId, name: n.data?.name, kind: n.data?.kind, imageUrl: n.data?.imageUrl },
-            };
-          }
-          if (nodeType === "textAnnotationNode") {
-            return {
-              id: n.id, type: nodeType, position: n.position,
-              data: { text: n.data?.text, _nodeId: n.data?._nodeId || n.id },
-            };
-          }
-          if (nodeType === "videoNode") {
-            return {
-              id: n.id, type: nodeType, position: n.position,
-              data: { segmentId: n.data?.segmentId, scene: n.data?.scene, duration: n.data?.duration, prompt: n.data?.prompt, videoUrl: n.data?.videoUrl, status: n.data?.status },
-            };
-          }
-          return {
-            id: n.id, type: nodeType, position: n.position,
-            data: { segmentId: n.data?.segmentId, scene: n.data?.scene, duration: n.data?.duration, preview: n.data?.preview, imageUrl: n.data?.imageUrl, status: n.data?.status, assetChips: n.data?.assetChips, renderJobId: n.data?.renderJobId },
-          };
-        }),
+        nodes: canvasNodes.map(saveMapper),
         edges: canvasEdges.map((e) => ({
           id: e.id,
           source: e.source,
@@ -2377,8 +2866,10 @@ export default function StoryboardCanvasPage() {
         })),
       };
       await saveStoryboard(pid, payload);
+      window.dispatchEvent(new CustomEvent("canvas-save-status", { detail: "saved" }));
       message.success("画布局已保存");
     } catch {
+      window.dispatchEvent(new CustomEvent("canvas-save-status", { detail: "failed" }));
       message.error("保存失败");
     }
     setSaving(false);
@@ -2402,7 +2893,6 @@ export default function StoryboardCanvasPage() {
         position: "relative",
         overflow: "hidden",
       }}
-      onMouseUp={handleDragStop}
     >
       {frames.length === 0 ? (
         <div
@@ -2438,6 +2928,7 @@ export default function StoryboardCanvasPage() {
                 renderingJobs={renderingJobs}
                 onRender={handleRender}
                 onLayoutChange={handleLayoutChange}
+                snapshotHistory={snapshotHistory}
                 history={history}
                 historyIndex={historyIndex}
                 onUndo={handleUndo}

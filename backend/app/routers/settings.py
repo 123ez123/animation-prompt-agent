@@ -18,14 +18,18 @@ _BUILTIN_SKILL = Path(__file__).resolve().parents[3] / "prompts" / "prompt_skill
 
 
 class AppSettings(BaseModel):
-    # DeepSeek LLM
+    # Kimi LLM (primary)
     llm_api_key: str = ""
-    llm_api_base: str = "https://api.deepseek.com/v1"
-    llm_model: str = "deepseek-v4-flash"
-    # Minimax Vision
+    llm_api_base: str = "https://api.kimi.com/coding/v1"
+    llm_model: str = "kimi-for-coding"
+    # DeepSeek LLM (fallback)
+    llm_fallback_api_key: str = ""
+    llm_fallback_api_base: str = "https://api.deepseek.com/v1"
+    llm_fallback_model: str = "deepseek-chat"
+    # Kimi Vision (multimodal, same API as LLM)
     vision_api_key: str = ""
-    vision_api_base: str = "https://api.minimax.chat/v1"
-    vision_model: str = "minimax-m2"
+    vision_api_base: str = "https://api.kimi.com/coding/v1"
+    vision_model: str = "kimi-for-coding"
     # Runninghub 图片生成（默认最便宜的全能图片V2）
     image_api_key: str = ""
     image_api_base: str = "https://www.runninghub.ai"
@@ -94,6 +98,9 @@ def get_settings() -> AppSettings:
         llm_api_key=_mask_key(saved.get("llm_api_key", "") or settings.llm_api_key),
         llm_api_base=saved.get("llm_api_base") or settings.llm_api_base,
         llm_model=saved.get("llm_model") or settings.llm_model,
+        llm_fallback_api_key=_mask_key(saved.get("llm_fallback_api_key", "") or settings.llm_fallback_api_key),
+        llm_fallback_api_base=saved.get("llm_fallback_api_base") or settings.llm_fallback_api_base,
+        llm_fallback_model=saved.get("llm_fallback_model") or settings.llm_fallback_model,
         vision_api_key=_mask_key(saved.get("vision_api_key", "") or settings.vision_api_key),
         vision_api_base=saved.get("vision_api_base") or settings.vision_api_base,
         vision_model=saved.get("vision_model") or settings.vision_model,
@@ -137,6 +144,9 @@ def update_settings(body: AppSettings) -> AppSettings:
         "llm_api_key": resolve(body.llm_api_key, "llm_api_key", settings.llm_api_key),
         "llm_api_base": body.llm_api_base,
         "llm_model": body.llm_model,
+        "llm_fallback_api_key": resolve(body.llm_fallback_api_key, "llm_fallback_api_key", settings.llm_fallback_api_key),
+        "llm_fallback_api_base": body.llm_fallback_api_base,
+        "llm_fallback_model": body.llm_fallback_model,
         "vision_api_key": resolve(body.vision_api_key, "vision_api_key", settings.vision_api_key),
         "vision_api_base": body.vision_api_base,
         "vision_model": body.vision_model,

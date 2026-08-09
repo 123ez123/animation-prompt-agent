@@ -1,8 +1,8 @@
-import { memo, useCallback, useRef, useState } from "react";
-import { Handle, Position, type NodeProps } from "@xyflow/react";
+import { memo, useCallback, useMemo, useRef, useState } from "react";
+import { Handle, Position, useReactFlow, type NodeProps } from "@xyflow/react";
 import { Button, Spin, Tag } from "antd";
 import { PictureOutlined, CaretDownOutlined, CaretRightOutlined, EditOutlined } from "@ant-design/icons";
-import type { InputImage } from "../../utils/canvasUtils";
+import { collectInputImages, type InputImage } from "../../utils/canvasUtils";
 
 interface StoryboardNodeData {
   segmentId: string;
@@ -16,16 +16,13 @@ interface StoryboardNodeData {
   onRender?: (segmentId: string, prompt: string) => void;
   isRendering?: boolean;
   onImageClick?: (imageUrl: string, label: string) => void;
-  onPromptChange?: (nodeId: string, prompt: string) => void;
   /** Connected asset metadata — displayed as small chips */
   assetChips?: Array<{ id: string; name: string; kind?: string }>;
-  /** Upstream connected images (from collectInputImages) */
-  connectedImages?: InputImage[];
 }
 
 const NODE_W = 280;
 
-function StoryboardNode({ data, selected }: NodeProps) {
+function StoryboardNode({ data, selected, id }: NodeProps) {
   const nodeData = data as unknown as StoryboardNodeData;
   const {
     segmentId,
@@ -37,29 +34,48 @@ function StoryboardNode({ data, selected }: NodeProps) {
     onRender,
     isRendering,
     onImageClick,
-    onPromptChange,
-    connectedImages,
     assetChips,
   } = nodeData;
 
+  // ── Lazy compute connectedImages using ReactFlow state (avoids O(N×E) in parent) ──
+  const { getNodes, getEdges } = useReactFlow();
   const promptText = savedPrompt || preview || "";
   const [promptExpanded, setPromptExpanded] = useState(false);
   const [editingPrompt, setEditingPrompt] = useState(false);
   const [draftPrompt, setDraftPrompt] = useState(promptText);
+
+  // Only compute connectedImages when prompt is expanded (avoids work during drag)
+  const connectedImages: InputImage[] = useMemo(() => {
+    if (!promptExpanded) return [];
+    return collectInputImages(id, getNodes(), getEdges());
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [id, getNodes(), getEdges(), promptExpanded]);
   const textareaRef = useRef<HTMLTextAreaElement>(null);
+
+  // ── Fire prompt change via window event (avoids per-keystroke state sync) ──
+  const firePromptChange = useCallback(
+    (newPrompt: string) => {
+      window.dispatchEvent(
+        new CustomEvent("storyboard-prompt-change", {
+          detail: { nodeId: id, prompt: newPrompt },
+        }),
+      );
+    },
+    [id],
+  );
 
   const handleRenderClick = useCallback(
     (e: React.MouseEvent) => {
       e.stopPropagation();
       // Auto-commit draft if still in editing mode
-      if (editingPrompt && onPromptChange && draftPrompt.trim()) {
-        onPromptChange(segmentId, draftPrompt);
+      if (editingPrompt && draftPrompt.trim()) {
+        firePromptChange(draftPrompt);
         setEditingPrompt(false);
       }
       const textToUse = editingPrompt ? draftPrompt : promptText;
       if (onRender) onRender(segmentId, textToUse || promptText);
     },
-    [onRender, segmentId, promptText, editingPrompt, draftPrompt, onPromptChange],
+    [onRender, segmentId, promptText, editingPrompt, draftPrompt, firePromptChange],
   );
 
   const handleImgError = useCallback(
@@ -75,10 +91,10 @@ function StoryboardNode({ data, selected }: NodeProps) {
 
   const commitEdit = useCallback(() => {
     setEditingPrompt(false);
-    if (onPromptChange && draftPrompt !== promptText) {
-      onPromptChange(segmentId, draftPrompt);
+    if (draftPrompt !== promptText) {
+      firePromptChange(draftPrompt);
     }
-  }, [onPromptChange, segmentId, draftPrompt, promptText]);
+  }, [firePromptChange, draftPrompt, promptText]);
 
   const insertAtCursor = useCallback(
     (text: string) => {
@@ -377,8 +393,8 @@ function StoryboardNode({ data, selected }: NodeProps) {
               onMouseDown={(e) => e.stopPropagation()}
               onBlur={() => {
                 // Auto-commit on blur if text changed
-                if (onPromptChange && draftPrompt !== promptText && draftPrompt.trim()) {
-                  onPromptChange(segmentId, draftPrompt);
+                if (draftPrompt !== promptText && draftPrompt.trim()) {
+                  firePromptChange(draftPrompt);
                 }
                 setEditingPrompt(false);
               }}
@@ -386,10 +402,6 @@ function StoryboardNode({ data, selected }: NodeProps) {
                 if (e.key === "Escape") {
                   setDraftPrompt(promptText);
                   setEditingPrompt(false);
-                } else if (e.key === "Enter" && !e.shiftKey && (e.metaKey || e.ctrlKey)) {
-                  // Ctrl/Cmd+Enter to commit
-                  e.preventDefault();
-                  commitEdit();
                 }
               }}
               placeholder="输入提示词，可使用 @图1 @图2 引用上游图片..."

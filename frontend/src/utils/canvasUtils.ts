@@ -190,6 +190,19 @@ export const RESULT_W = 200;
 export const RESULT_H = 220;
 export const RESULT_GAP = 80;
 
+/** 从资产/结果节点拉出分镜时，给一个可直接生成的基础提示词。 */
+export function defaultStoryboardPromptForSource(sourceNode?: Node): string {
+  if (!sourceNode) return "";
+  const imageUrl = extractNodeImage(sourceNode);
+  if (!imageUrl) return "";
+  const d = sourceNode.data as Record<string, any>;
+  const name = String(d?.name || d?.segmentId || d?.sourceNodeId || sourceNode.id);
+  return [
+    `请根据 @图1（${name}）作为主要视觉参考，生成一张 16:9 动画预生产分镜构图图。`,
+    "要求：保留参考图中的主体视觉特征，画面构图清晰，适合后续视频生成；补充镜头景别、人物/物体位置、动作状态、环境氛围和光影方向。",
+  ].join("\n");
+}
+
 /** 创建标准节点（供拖线创建 / 面板 / 插入菜单共用）。 */
 export function createNode(
   kind: NodeKind,
@@ -210,7 +223,8 @@ export function createNode(
   const id = `${baseId}-${suffix}`;
 
   switch (kind) {
-    case "storyboard":
+    case "storyboard": {
+      const defaultPrompt = defaultStoryboardPromptForSource(sourceNode);
       return {
         id,
         type: "storyboardNode",
@@ -220,14 +234,15 @@ export function createNode(
           segmentId: id,
           scene: "手动添加",
           duration: 0,
-          preview: "",
-          prompt: "",
+          preview: defaultPrompt,
+          prompt: defaultPrompt,
           imageUrl: "",
           status: "none",
           assetChips: [],
           imagePool: [],
         },
       };
+    }
     case "asset":
       return {
         id,

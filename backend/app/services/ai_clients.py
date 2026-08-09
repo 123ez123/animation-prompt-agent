@@ -23,6 +23,10 @@ class LLMClient:
     调用 chat() 时优先使用 Kimi，若失败则自动降级到 DeepSeek。
     """
 
+    def __init__(self):
+        self._primary_client: AsyncOpenAI | None = None
+        self._fallback_client: AsyncOpenAI | None = None
+
     @property
     def is_configured(self) -> bool:
         return bool(settings.llm_api_key)
@@ -30,18 +34,24 @@ class LLMClient:
     def _get_primary_client(self) -> AsyncOpenAI | None:
         if not settings.llm_api_key:
             return None
-        return AsyncOpenAI(
-            base_url=settings.llm_api_base,
-            api_key=settings.llm_api_key,
-        )
+        if self._primary_client is None:
+            self._primary_client = AsyncOpenAI(
+                base_url=settings.llm_api_base,
+                api_key=settings.llm_api_key,
+                timeout=httpx.Timeout(180.0, connect=10.0),
+            )
+        return self._primary_client
 
     def _get_fallback_client(self) -> AsyncOpenAI | None:
         if not settings.llm_fallback_api_key:
             return None
-        return AsyncOpenAI(
-            base_url=settings.llm_fallback_api_base,
-            api_key=settings.llm_fallback_api_key,
-        )
+        if self._fallback_client is None:
+            self._fallback_client = AsyncOpenAI(
+                base_url=settings.llm_fallback_api_base,
+                api_key=settings.llm_fallback_api_key,
+                timeout=httpx.Timeout(180.0, connect=10.0),
+            )
+        return self._fallback_client
 
     @staticmethod
     def _is_kimi_model(model: str) -> bool:
@@ -56,6 +66,7 @@ class LLMClient:
         temperature: float,
         max_tokens: int,
         response_format: dict[str, Any] | None,
+        reasoning_effort: str | None = None,
     ) -> str:
         # Kimi 模型只接受 temperature=1
         effective_temp = 1.0 if self._is_kimi_model(model) else temperature
@@ -67,6 +78,8 @@ class LLMClient:
         }
         if response_format:
             kwargs["response_format"] = response_format
+        if reasoning_effort:
+            kwargs["extra_body"] = {"reasoning_effort": reasoning_effort}
         response = await client.chat.completions.create(**kwargs)
         msg = response.choices[0].message
         content = msg.content or ""
@@ -93,6 +106,7 @@ class LLMClient:
         temperature: float = 0,
         max_tokens: int = 8192,
         response_format: dict[str, Any] | None = None,
+        reasoning_effort: str | None = None,
     ) -> str:
         primary = self._get_primary_client()
         if primary is None:
@@ -103,6 +117,7 @@ class LLMClient:
         try:
             return await self._do_chat(
                 primary, primary_model, messages, temperature, max_tokens, response_format,
+                reasoning_effort=reasoning_effort,
             )
         except Exception as e:
             # 多模态消息（含图片）不降级到 DeepSeek（DeepSeek 不支持多模态）

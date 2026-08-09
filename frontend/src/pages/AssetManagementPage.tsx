@@ -358,8 +358,9 @@ export default function AssetManagementPage() {
             wordBreak: "break-word",
             border: "1px solid var(--border-default)",
           }}
-          dangerouslySetInnerHTML={{ __html: overview || "<span style='color:var(--text-muted)'>暂无导演总阐述</span>" }}
-        />
+        >
+          {overview || <span style={{ color: "var(--text-muted)" }}>暂无导演总阐述</span>}
+        </div>
       </Card>
       {segments.map((seg: any) => (
         <Card
@@ -399,10 +400,9 @@ export default function AssetManagementPage() {
                   minHeight: 100, whiteSpace: "pre-wrap", wordBreak: "break-word",
                   border: "1px solid var(--border-default)",
                 }}
-                dangerouslySetInnerHTML={{
-                  __html: (seg.director_description || "").replace(/\n/g, "<br>") || "<span style='color:var(--text-muted)'>暂无导演阐述</span>"
-                }}
-              />
+              >
+                {seg.director_description || <span style={{ color: "var(--text-muted)" }}>暂无导演阐述</span>}
+              </div>
             </div>
           </div>
         </Card>

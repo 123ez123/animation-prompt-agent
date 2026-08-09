@@ -6,6 +6,7 @@ import base64
 import json
 import re
 import secrets
+import threading
 from pathlib import Path
 
 from fastapi import APIRouter, Depends, HTTPException
@@ -18,6 +19,18 @@ from ..services.ai_clients import image_gen_client
 from ..services.storage import project_data_dir, storyboard_dir
 
 router = APIRouter(prefix="/api/projects/{pid}/storyboard", tags=["storyboard"])
+
+# ── 并发安全：每个 project 一把 storyboard 写入锁 ──
+_storyboard_locks: dict[str, threading.Lock] = {}
+_storyboard_locks_guard = threading.Lock()
+
+
+def _get_storyboard_lock(pid: str) -> threading.Lock:
+    """获取 project 级别的 storyboard 写入锁（防止并发覆盖）。"""
+    with _storyboard_locks_guard:
+        if pid not in _storyboard_locks:
+            _storyboard_locks[pid] = threading.Lock()
+        return _storyboard_locks[pid]
 
 
 @router.get("")
@@ -39,7 +52,8 @@ def save_storyboard(pid: str, body: dict, db: Session = Depends(get_db)):
         doc = Document(project_id=pid, kind="storyboard", data=data_str, version=1)
         db.add(doc)
     db.commit()
-    return {"ok": True}
+    version = doc.version if doc else 1
+    return {"ok": True, "version": version}
 
 
 @router.post("/render")
@@ -192,14 +206,42 @@ _MIME_MAP: dict[str, str] = {
 
 
 def _asset_to_data_uri(pid: str, asset_rel_path: str) -> str | None:
-    """将本地资产图片转为 base64 data URI，供图生图 API 使用。"""
-    full_path = project_data_dir(pid) / asset_rel_path
-    if not full_path.exists():
+    """将本地资产图片转为 base64 data URI，供图生图 API 使用。
+
+    安全：使用 resolve() + relative_to() 防止路径遍历攻击。
+    性能：超过 2048px 的图片自动缩小。
+    """
+    root = project_data_dir(pid).resolve()
+    try:
+        full_path = (root / asset_rel_path).resolve()
+        full_path.relative_to(root)
+    except (ValueError, OSError):
         return None
-    ext = full_path.suffix.lower()
-    mime = _MIME_MAP.get(ext, "image/png")
-    raw = full_path.read_bytes()
-    return f"data:{mime};base64,{base64.b64encode(raw).decode()}"
+    if not full_path.is_file():
+        return None
+    try:
+        from PIL import Image
+        import io
+        img = Image.open(full_path)
+        w, h = img.size
+        if max(w, h) > 2048:
+            ratio = 2048 / max(w, h)
+            img = img.resize((int(w * ratio), int(h * ratio)), Image.LANCZOS)
+        if img.mode in ("RGBA", "P", "LA"):
+            img = img.convert("RGBA")
+            buf = io.BytesIO()
+            img.save(buf, format="PNG", optimize=True)
+            return f"data:image/png;base64,{base64.b64encode(buf.getvalue()).decode()}"
+        else:
+            img = img.convert("RGB")
+            buf = io.BytesIO()
+            img.save(buf, format="JPEG", quality=85, optimize=True)
+            return f"data:image/jpeg;base64,{base64.b64encode(buf.getvalue()).decode()}"
+    except Exception:
+        ext = full_path.suffix.lower()
+        mime = _MIME_MAP.get(ext, "image/png")
+        raw = full_path.read_bytes()
+        return f"data:{mime};base64,{base64.b64encode(raw).decode()}"
 
 
 async def _render_image(
@@ -234,9 +276,9 @@ async def _render_image(
                 asset_data_uris.append((aid, uri))
 
         # ── 2b. 处理前端连线收集的参考图（canvas reference_images）──
+        # 安全：仅允许 /files/ 本地路径和 data: URI，禁止远程 URL（防止 SSRF）
         canvas_data_uris: list[tuple[str, str]] = []
         if reference_images:
-            import httpx
             for ref in reference_images:
                 url = ref.get("url", "")
                 if not url:
@@ -248,26 +290,22 @@ async def _render_image(
                         rest = url[len("/files/"):]
                         parts = rest.split("/", 1)
                         if len(parts) == 2:
-                            full = project_data_dir(pid) / parts[1]
-                            if full.exists():
+                            # 安全：resolve + relative_to 防路径遍历
+                            root = project_data_dir(pid).resolve()
+                            full = (root / parts[1]).resolve()
+                            full.relative_to(root)
+                            if full.is_file():
                                 ext = full.suffix.lower()
                                 mime = _MIME_MAP.get(ext, "image/png")
                                 raw = full.read_bytes()
                                 uri = f"data:{mime};base64,{base64.b64encode(raw).decode()}"
                                 canvas_data_uris.append((ref_id, uri))
-                    elif url.startswith("data:") or url.startswith("http"):
-                        # data URI 直传；远程 URL 下载后编码
-                        if url.startswith("data:"):
-                            canvas_data_uris.append((ref_id, url))
-                        else:
-                            async with httpx.AsyncClient(timeout=30) as client:
-                                resp = await client.get(url)
-                                resp.raise_for_status()
-                                content_type = resp.headers.get("content-type", "image/png")
-                                b64 = base64.b64encode(resp.content).decode()
-                                canvas_data_uris.append((ref_id, f"data:{content_type};base64,{b64}"))
-                except Exception:
-                    pass  # 跳过无法加载的图片
+                    elif url.startswith("data:"):
+                        # data URI 直传（前端本地 base64 编码，安全）
+                        canvas_data_uris.append((ref_id, url))
+                    # 拒绝 http/https URL（SSRF 防护）
+                except (ValueError, OSError):
+                    pass  # 跳过路径遍历或无法加载的图片
 
         # ── 3. 构建 @imageN 参考标签（与 ref_image_uris 顺序一致）──
         TYPE_CN: dict[str, str] = {"character": "角色", "location": "场景", "prop": "道具", "vehicle": "载具"}
@@ -387,40 +425,45 @@ Style: 3D anime cinematic keyframe, 16:9 widescreen, cinematic lighting, rich co
                 # mode="result": 前端自行创建结果节点，后端只返回 URL
                 # mode="inline" (默认): 后端更新源节点的 imageUrl
                 if mode != "result":
-                    doc = db.query(Document).filter_by(project_id=pid, kind="storyboard").first()
-                    if doc:
-                        storyboard = json.loads(doc.data)
-                    else:
-                        storyboard = {"nodes": [], "edges": []}
+                    # 持锁保护 storyboard 文档的读-改-写（防止批量渲染并发覆盖）
+                    lock = _get_storyboard_lock(pid)
+                    with lock:
+                        db.refresh(doc) if doc else None
+                        # 在锁内重新读取最新数据
+                        doc_locked = db.query(Document).filter_by(project_id=pid, kind="storyboard").first()
+                        if doc_locked:
+                            storyboard = json.loads(doc_locked.data)
+                        else:
+                            storyboard = {"nodes": [], "edges": []}
 
-                    found = False
-                    for node in storyboard.get("nodes", []):
-                        if node.get("id") == segment_id:
-                            node.setdefault("data", {})["imageUrl"] = image_url_full
-                            node["data"]["status"] = "ready"
-                            node["data"]["promptUsed"] = image_prompt[:200]
-                            found = True
-                            break
+                        found = False
+                        for node in storyboard.get("nodes", []):
+                            if node.get("id") == segment_id:
+                                node.setdefault("data", {})["imageUrl"] = image_url_full
+                                node["data"]["status"] = "ready"
+                                node["data"]["promptUsed"] = image_prompt[:200]
+                                found = True
+                                break
 
-                    if not found:
-                        storyboard.setdefault("nodes", []).append({
-                            "id": segment_id,
-                            "type": "storyboardNode",
-                            "position": {"x": len(storyboard["nodes"]) * 300, "y": 0},
-                            "data": {
-                                "segmentId": segment_id,
-                                "imageUrl": image_url_full,
-                                "status": "ready",
-                                "promptUsed": image_prompt[:200],
-                            },
-                        })
+                        if not found:
+                            storyboard.setdefault("nodes", []).append({
+                                "id": segment_id,
+                                "type": "storyboardNode",
+                                "position": {"x": len(storyboard["nodes"]) * 300, "y": 0},
+                                "data": {
+                                    "segmentId": segment_id,
+                                    "imageUrl": image_url_full,
+                                    "status": "ready",
+                                    "promptUsed": image_prompt[:200],
+                                },
+                            })
 
-                    if doc:
-                        doc.data = json.dumps(storyboard, ensure_ascii=False)
-                        doc.version = doc.version + 1
-                    else:
-                        db.add(Document(project_id=pid, kind="storyboard",
-                                       data=json.dumps(storyboard, ensure_ascii=False), version=1))
+                        if doc_locked:
+                            doc_locked.data = json.dumps(storyboard, ensure_ascii=False)
+                            doc_locked.version = doc_locked.version + 1
+                        else:
+                            db.add(Document(project_id=pid, kind="storyboard",
+                                           data=json.dumps(storyboard, ensure_ascii=False), version=1))
 
                 job = db.query(Job).filter_by(id=job_id).first()
                 if job:

@@ -72,12 +72,26 @@ def _mask_key(key: str) -> str:
 
 
 def load_skill_text() -> str:
-    """读取当前 Skill 文档内容。"""
+    """读取当前 Skill 文档内容（带内存缓存）。"""
+    global _skill_cache
+    if _skill_cache is not None:
+        return _skill_cache
     if SKILL_FILE.exists():
-        return SKILL_FILE.read_text("utf-8")
-    if _BUILTIN_SKILL.exists():
-        return _BUILTIN_SKILL.read_text("utf-8")
-    return ""
+        _skill_cache = SKILL_FILE.read_text("utf-8")
+    elif _BUILTIN_SKILL.exists():
+        _skill_cache = _BUILTIN_SKILL.read_text("utf-8")
+    else:
+        _skill_cache = ""
+    return _skill_cache
+
+
+def _clear_skill_cache():
+    """清除 Skill 缓存（保存新 Skill 后调用）。"""
+    global _skill_cache
+    _skill_cache = None
+
+
+_skill_cache: str | None = None
 
 
 def _get_service_status() -> dict:
@@ -182,4 +196,5 @@ def get_skill() -> SkillDoc:
 def update_skill(body: SkillDoc) -> SkillDoc:
     SKILL_FILE.parent.mkdir(parents=True, exist_ok=True)
     SKILL_FILE.write_text(body.content, "utf-8")
+    _clear_skill_cache()
     return SkillDoc(content=body.content)

@@ -36,24 +36,58 @@ ASSET_TYPE_CN: dict[str, str] = {
 }
 
 
-def _asset_to_data_uri(pid: str, asset: dict) -> str | None:
-    """将资产参考图转为 base64 data URI。失败返回 None。"""
+def _asset_to_data_uri(pid: str, asset: dict, max_px: int = 1536) -> str | None:
+    """将资产参考图转为 base64 data URI。失败返回 None。
+
+    安全：使用 resolve() + relative_to() 防止路径遍历攻击。
+    性能：超过 max_px 的图片会自动缩小，减少 API 请求体大小。
+    """
     asset_path = asset.get("path", "")
     if not asset_path:
         return None
     prefix = f"/files/{pid}/"
     if not asset_path.startswith(prefix):
         return None
-    local_path = settings.data_dir / "projects" / pid / asset_path[len(prefix):]
-    if not local_path.exists():
+    # 安全：解析真实路径并确保在项目数据目录内
+    root = (settings.data_dir / "projects" / pid).resolve()
+    try:
+        local_path = (root / asset_path[len(prefix):]).resolve()
+        local_path.relative_to(root)
+    except (ValueError, OSError):
+        return None
+    if not local_path.is_file():
         return None
     try:
         img_bytes = local_path.read_bytes()
-        b64 = base64.b64encode(img_bytes).decode()
-        ext = local_path.suffix.lstrip(".") or "jpeg"
-        return f"data:image/{ext};base64,{b64}"
+        # ── 图片压缩：超过 max_px 时缩小，减少 API 请求体 ──
+        from PIL import Image
+        import io
+        img = Image.open(io.BytesIO(img_bytes))
+        w, h = img.size
+        if max(w, h) > max_px:
+            ratio = max_px / max(w, h)
+            img = img.resize((int(w * ratio), int(h * ratio)), Image.LANCZOS)
+        # 转 RGB + JPEG 压缩（比 PNG 小 5-10x）
+        if img.mode in ("RGBA", "P", "LA"):
+            img = img.convert("RGBA")
+            buf = io.BytesIO()
+            img.save(buf, format="PNG", optimize=True)
+            b64 = base64.b64encode(buf.getvalue()).decode()
+            return f"data:image/png;base64,{b64}"
+        else:
+            img = img.convert("RGB")
+            buf = io.BytesIO()
+            img.save(buf, format="JPEG", quality=85, optimize=True)
+            b64 = base64.b64encode(buf.getvalue()).decode()
+            return f"data:image/jpeg;base64,{b64}"
     except Exception:
-        return None
+        # PIL 处理失败时回退到原始字节（兼容 SVG 等非位图格式）
+        try:
+            b64 = base64.b64encode(img_bytes).decode()
+            ext = local_path.suffix.lstrip(".") or "jpeg"
+            return f"data:image/{ext};base64,{b64}"
+        except Exception:
+            return None
 
 
 def _build_batch_multimodal_prompt(
@@ -385,16 +419,18 @@ async def regenerate_single_prompt(pid: str, body: dict, db: Session = Depends(g
         pid=pid,
     )
 
-    msg = await llm_client.chat(messages, max_tokens=16384)
+    msg = await llm_client.chat(messages, max_tokens=16384, reasoning_effort="low")
 
     cleaned = _clean_prompt_output(msg)
 
-    # 检测思考泄漏 → 用严格 prompt 重试
+    # 检测思考泄漏 → 用严格 prompt + 原 user content 重试
     if _looks_like_thinking(cleaned) or not cleaned:
+        # 复用原多模态消息中的 user content（含分段上下文和资产图片）
+        user_content = messages[1]["content"] if len(messages) > 1 else "请为以上分段生成视频提示词。"
         msg2 = await llm_client.chat([
             {"role": "system", "content": "你是视频提示词生成器。只输出最终提示词文本，禁止输出思考过程、分析、自我对话或任何解释。不要引用 Skill 规则、不要讨论格式、不要写「用户要求」或「我需要」。直接输出提示词。"},
-            {"role": "user", "content": prompt_input},
-        ], max_tokens=16384)
+            {"role": "user", "content": user_content},
+        ], max_tokens=16384, reasoning_effort="low")
         cleaned = _clean_prompt_output(msg2)
 
     if not cleaned:
@@ -445,61 +481,27 @@ async def _run_analysis(pid: str, job_id: str, script_text: str):
     from ..database import SessionLocal
     db = SessionLocal()
     try:
-        # 读取 directing-rules 作为 system prompt
-        import os
-        from pathlib import Path
-        rules_path = Path(__file__).resolve().parents[3] / "legacy" / "references" / "directing-rules.md"
-        system_prompt = ""
-        if rules_path.exists():
-            system_prompt = rules_path.read_text(encoding="utf-8")
-
         # 更新 job — 开始分析
         job = db.query(Job).filter_by(id=job_id).first()
         if job:
             job.result = json.dumps({"stage": "analyzing", "message": "正在调用 AI 分析剧本..."}, ensure_ascii=False)
         db.commit()
 
+        # 精简版导演规则（完整版见 legacy/references/directing-rules.md）
+        compact_rules = """导演核心规则：
+- 每段一个 beat_goal（一句话状态变化），禁止"本段主要表现"套话
+- director_fields: emotion_intent/spatial_relationship/camera_must_show(含景别如特写近景中景全景)/performance_scale(夸张或克制)
+- 时长含 dialogue_sec/pause_reaction_sec/action_sec/camera_transition_sec/safety_buffer_sec
+- 资产类型仅限 character/location/prop/vehicle
+- original_script_text 必须逐字复制原文，不得修改"""
         messages = [
-            {"role": "system", "content": f"""你是一位专业的 3D 动画导演。请根据以下导演规则，分析给定剧本并输出严格的 JSON。
-
-{system_prompt}
-
-输出 JSON 格式要求：
-{{
-  "overview": "300-700字的整集导演总阐述",
-  "assets": [{{"id": "C01", "type": "character", "name": "角色名", "notes": ""}}],
-  "segments": [{{
-    "segment_id": "EP001-S001",
-    "order": 1,
-    "duration": 12,
-    "original_script_text": "原文片段（必须逐字来自输入，不得修改任何字符）",
-    "scene": "01 场景名 内/外 日/夜",
-    "beat_goal": "一句话状态变化总结",
-    "starting_state": "起始状态",
-    "ending_beat": "结束落点",
-    "timing_breakdown": {{"dialogue_sec": 2.0, "pause_reaction_sec": 1.5, "action_sec": 3.0, "camera_transition_sec": 2.0, "safety_buffer_sec": 1.0}},
-    "timing_method": "估时依据说明",
-    "timing_confidence": "medium",
-    "director_fields": {{"emotion_intent": "", "spatial_relationship": "", "camera_must_show": "", "performance_scale": ""}},
-    "asset_ids": ["C01"],
-    "forced_split": false,
-    "split_reason": ""
-  }}]
-}}
-
-重要：
-- 请直接输出 JSON，不要用代码块包裹（不要 ```json）
-- original_script_text 必须跟输入原文逐字符完全一致
-- beat_goal 只写一句话状态变化，禁止使用"本段主要表现"等套话
-- director_fields 每项不超过 100 字
-- performance_scale 必须明确写"夸张"或"克制"
-- camera_must_show 必须包含至少一个具体景别或镜头类型（特写/近景/中景/全景等）
-- assets 的类型只能是 character/location/prop/vehicle
-"""},
-            {"role": "user", "content": f"请分析以下剧本：\n\n{script_text}"},
+            {"role": "system", "content": f"""你是专业3D动画导演。分析剧本，输出JSON（不要代码块）。
+{compact_rules}
+格式: {{"overview":"200-500字总阐述","assets":[{{"id":"C01","type":"character","name":"名","notes":"描述"}}],"segments":[{{"segment_id":"S01","order":1,"duration":30,"scene":"场景 内/外 日/夜","original_script_text":"原文逐字","beat_goal":"状态变化","starting_state":"起始","ending_beat":"落点","timing_breakdown":{{"dialogue_sec":0,"pause_reaction_sec":0,"action_sec":0,"camera_transition_sec":0,"safety_buffer_sec":0}},"timing_method":"依据","timing_confidence":"medium","director_fields":{{"emotion_intent":"","spatial_relationship":"","camera_must_show":"","performance_scale":""}},"asset_ids":["C01"],"forced_split":false,"split_reason":""}}]}}"""},
+            {"role": "user", "content": script_text},
         ]
 
-        result_text = await llm_client.chat(messages, max_tokens=32768)
+        result_text = await llm_client.chat(messages, max_tokens=16384, reasoning_effort="low")
 
         # 更新 job — 正在解析
         job = db.query(Job).filter_by(id=job_id).first()
@@ -564,12 +566,16 @@ async def _run_analysis(pid: str, job_id: str, script_text: str):
 
 def _clean_prompt_output(raw: str) -> str:
     """清理 LLM 输出的提示词：去掉代码块标记、提取代码块内实际内容。"""
+    import re
     text = raw.strip()
 
-    # ── 如果文本内部有完整的代码块，优先提取代码块内容 ──
-    # 这处理模型在思考文字中夹杂代码块的情况
-    import re
-    # 匹配 ````text` ... ```` 或 ```` ` ... ```` 代码块（跨行）
+    # ── 如果输出包含分段分隔标记，保留分隔结构，只去掉 ``` 标记 ──
+    if re.search(r"=+\s*\S+\s*=+", text):
+        # 去掉所有 ``` 代码块标记，保留分隔符和内容
+        text = re.sub(r"```(?:text|json|python|markdown)?\s*", "", text)
+        return text.strip()
+
+    # ── 否则按原有逻辑：提取代码块内实际内容 ──
     code_block_patterns = [
         re.compile(r"```(?:text)?\s*\n(.*?)```", re.DOTALL),
         re.compile(r"```(?:text)?\s*(.*?)```", re.DOTALL),
@@ -577,12 +583,8 @@ def _clean_prompt_output(raw: str) -> str:
     for pat in code_block_patterns:
         matches = pat.findall(text)
         if matches:
-            # 取最后一个（通常是最完整的）代码块内容
-            # 但如果第一个代码块看起来像模板示例（以"生成规格"开头且后续有更多内容），
-            # 取最后一个不以"片段 "开头模板块的内容
             candidates = [m.strip() for m in matches if m.strip()]
             if candidates:
-                # 优先取不以 Skill 示例格式开头的内容（排除模板示例泄漏）
                 real_candidates = [
                     c for c in candidates
                     if not c.startswith("生成规格") or "生成规格" not in c[:20]
@@ -590,11 +592,10 @@ def _clean_prompt_output(raw: str) -> str:
                 if real_candidates:
                     text = real_candidates[-1]
                 else:
-                    # 所有都是示例格式？取最后一个非空的
                     text = candidates[-1]
                 break
 
-    # 去掉开头/结尾的代码块标记（如果还有）
+    # 去掉开头/结尾的代码块标记
     for prefix in ("```text", "```"):
         if text.startswith(prefix):
             lines = text.split("\n")
@@ -702,10 +703,7 @@ async def _run_prompt_generation(pid: str, job_id: str, episode_data: dict):
             pid=pid,
         )
 
-        raw = await llm_client.chat(messages, max_tokens=32768)
-        logger.info("Kimi 批量输出长度: %d 字符", len(raw))
-        logger.debug("Kimi 批量输出前 500 字符: %s", raw[:500])
-
+        raw = await llm_client.chat(messages, max_tokens=16384, reasoning_effort="low")
         cleaned = _clean_prompt_output(raw)
 
         # 检测思考泄漏 → 重试
@@ -715,7 +713,7 @@ async def _run_prompt_generation(pid: str, job_id: str, episode_data: dict):
                 {"role": "system", "content": "你是视频提示词生成器。只输出最终提示词文本，禁止输出思考过程、分析或解释。严格使用 ========== segment_id ========== 作为段落分隔标记。"},
                 {"role": "user", "content": cleaned if cleaned else "请重新生成所有段落的提示词。"},
             ]
-            raw2 = await llm_client.chat(strict_messages, max_tokens=32768)
+            raw2 = await llm_client.chat(strict_messages, max_tokens=16384, reasoning_effort="low")
             cleaned = _clean_prompt_output(raw2)
 
         # ── 解析分隔标记，拆分为各段 ──
@@ -789,7 +787,6 @@ def _parse_batch_output(raw: str, segments: list[dict]) -> dict[str, str]:
     known_ids = {s.get("segment_id", "") for s in segments if s.get("segment_id")}
 
     logger.info("_parse_batch_output: text长度=%d known_ids=%s", len(raw), known_ids)
-    logger.debug("raw前500: %s", raw[:500])
 
     # 用正则匹配 ========== EP001-Sxxx ========== 分隔符
     pattern = re.compile(r"=+\s*(\S+)\s*=+\s*\n?")

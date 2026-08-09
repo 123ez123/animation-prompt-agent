@@ -40,11 +40,11 @@ def _cleanup_orphaned_jobs():
     finally:
         db.close()
 
-# CORS（开发用）
+# CORS（局域网用；前端通过代理或同源访问，不需要 credentials）
 app.add_middleware(
     CORSMiddleware,
     allow_origins=["*"],
-    allow_credentials=True,
+    allow_credentials=False,
     allow_methods=["*"],
     allow_headers=["*"],
 )

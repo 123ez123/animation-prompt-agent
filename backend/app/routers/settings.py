@@ -54,6 +54,10 @@ class AppSettings(BaseModel):
     # MiniMax 音色设计
     minimax_api_key: str = ""
     minimax_api_base: str = "https://api.minimaxi.com"
+    # 火山方舟 Seedance 视频生成
+    ark_api_key: str = ""
+    ark_api_base: str = "https://ark.cn-beijing.volces.com/api/v3"
+    ark_video_model: str = "doubao-seedance-2-0-mini-260615"
     # 资产概念图生成
     asset_gen_style: str = "高端 3D 动画电影资产参考图，PBR 材质，电影级布光，真实三维体积，非二维插画"  # 资产概念图默认视觉风格
     asset_gen_system_prompt: str = ASSET_GEN_SYSTEM_PROMPT_V2
@@ -109,12 +113,13 @@ _skill_cache: str | None = None
 
 def _get_service_status() -> dict:
     """返回各服务配置状态。"""
-    from ..services.ai_clients import llm_client, vision_client, image_gen_client, voice_design_client
+    from ..services.ai_clients import llm_client, vision_client, image_gen_client, voice_design_client, ark_video_client
     return {
         "llm_ready": llm_client.is_configured,
         "vision_ready": vision_client.is_configured,
         "image_ready": image_gen_client.is_configured,
         "voice_ready": voice_design_client.is_configured,
+        "ark_video_ready": ark_video_client.is_configured,
     }
 
 
@@ -139,6 +144,9 @@ def get_settings() -> AppSettings:
         image_to_image_alt_endpoint=saved.get("image_to_image_alt_endpoint") or settings.image_to_image_alt_endpoint,
         minimax_api_key=_mask_key(saved.get("minimax_api_key", "") or settings.minimax_api_key),
         minimax_api_base=saved.get("minimax_api_base") or settings.minimax_api_base,
+        ark_api_key=_mask_key(saved.get("ark_api_key", "") or settings.ark_api_key),
+        ark_api_base=saved.get("ark_api_base") or settings.ark_api_base,
+        ark_video_model=saved.get("ark_video_model") or settings.ark_video_model,
         asset_gen_style=saved.get("asset_gen_style") or "高端 3D 动画电影资产参考图，PBR 材质，电影级布光，真实三维体积，非二维插画",
         asset_gen_system_prompt=_asset_prompt_or_builtin(saved.get("asset_gen_system_prompt", "")),
     )
@@ -177,6 +185,9 @@ def update_settings(body: AppSettings) -> AppSettings:
         "image_to_image_alt_endpoint": body.image_to_image_alt_endpoint,
         "minimax_api_key": resolve(body.minimax_api_key, "minimax_api_key", settings.minimax_api_key),
         "minimax_api_base": body.minimax_api_base,
+        "ark_api_key": resolve(body.ark_api_key, "ark_api_key", settings.ark_api_key),
+        "ark_api_base": body.ark_api_base,
+        "ark_video_model": body.ark_video_model,
         "asset_gen_style": body.asset_gen_style,
         "asset_gen_system_prompt": body.asset_gen_system_prompt,
     }

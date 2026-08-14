@@ -1,6 +1,6 @@
 import { memo, useState } from "react";
 import { Handle, Position, type NodeProps } from "@xyflow/react";
-import { FileImageOutlined } from "@ant-design/icons";
+import { AudioOutlined, FileImageOutlined } from "@ant-design/icons";
 
 interface AssetNodeData {
   assetId: string;
@@ -25,7 +25,8 @@ function AssetNode({ data, selected }: NodeProps) {
   const cfg = KIND_CONFIG[kind] || KIND_CONFIG.other;
   const [imgError, setImgError] = useState(false);
 
-  const showImage = imageUrl && !imgError;
+  const isSound = kind === "sound";
+  const showImage = imageUrl && !imgError && !isSound;
 
   return (
     <div
@@ -75,7 +76,16 @@ function AssetNode({ data, selected }: NodeProps) {
           position: "relative",
         }}
       >
-        {showImage ? (
+        {isSound ? (
+          <div style={{ width: "100%", padding: "8px 10px", textAlign: "center" }}>
+            <AudioOutlined style={{ fontSize: 28, color: cfg.color, marginBottom: 8 }} />
+            {imageUrl ? (
+              <audio controls src={imageUrl} style={{ width: "100%", height: 28 }} />
+            ) : (
+              <span style={{ fontSize: 9, color: "#546072" }}>暂无音频</span>
+            )}
+          </div>
+        ) : showImage ? (
           <img
             src={imageUrl}
             alt={name}

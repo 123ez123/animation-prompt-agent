@@ -5,6 +5,8 @@ import asyncio
 import base64
 import json
 import logging
+import math
+import re
 import secrets
 from datetime import datetime
 from pathlib import Path
@@ -61,6 +63,161 @@ def _normalize_state_asset_bases(assets: list[dict]) -> None:
                 f"{str(asset.get('notes', '')).strip()} "
                 f"已从状态链 {previous} 归一到主资产 {root_id}，只改变 state_changes 指定状态。"
             ).strip()
+
+
+def _split_text_by_natural_units(text: str, pieces: int) -> list[str]:
+    """按自然句/换行拆文本，尽量不切断对白和表演节拍。"""
+    if pieces <= 1:
+        return [text]
+    units = [u for u in re.split(r"(?<=[。！？.!?])(\n*)", text) if u]
+    merged: list[str] = []
+    i = 0
+    while i < len(units):
+        current = units[i]
+        if i + 1 < len(units) and re.fullmatch(r"\n+", units[i + 1] or ""):
+            current += units[i + 1]
+            i += 1
+        merged.append(current)
+        i += 1
+    if len(merged) < pieces:
+        paragraphs = [p for p in re.split(r"(\n\n+)", text) if p]
+        merged = []
+        buf = ""
+        for part in paragraphs:
+            buf += part
+            if part.startswith("\n"):
+                merged.append(buf)
+                buf = ""
+        if buf:
+            merged.append(buf)
+    if len(merged) < pieces:
+        return [text]
+
+    total_len = max(1, sum(len(u) for u in merged))
+    target = total_len / pieces
+    chunks: list[str] = []
+    buf = ""
+    for unit in merged:
+        should_flush = buf and len(chunks) < pieces - 1 and len(buf) + len(unit) > target
+        if should_flush:
+            chunks.append(buf)
+            buf = unit
+        else:
+            buf += unit
+    if buf:
+        chunks.append(buf)
+    if len(chunks) > pieces:
+        chunks = chunks[:pieces - 1] + ["".join(chunks[pieces - 1:])]
+    return [c for c in chunks if c]
+
+
+def _scaled_timing_breakdown(source: dict, duration: int) -> dict:
+    """把原 timing_breakdown 按新时长缩放，保证五项合计等于 duration。"""
+    keys = ("dialogue_sec", "pause_reaction_sec", "action_sec", "camera_transition_sec", "safety_buffer_sec")
+    tb = source.get("timing_breakdown") or {}
+    values = [float(tb.get(k) or 0) for k in keys]
+    total = sum(values)
+    if total <= 0:
+        values = [0, max(duration - 2, 0), 1 if duration >= 3 else 0, 1 if duration >= 4 else 0, 0]
+        total = sum(values) or 1
+    scaled = [round(v * duration / total, 1) for v in values]
+    diff = round(duration - sum(scaled), 1)
+    scaled[-1] = round(max(0, scaled[-1] + diff), 1)
+    return dict(zip(keys, scaled))
+
+
+def _enforce_segment_duration_limit(segments: list[dict], hard_max: int) -> list[dict]:
+    """模型输出后再硬校正时长，避免 15s/30s 上限被模型忽略。"""
+    if hard_max <= 0:
+        return segments
+    result: list[dict] = []
+    for seg in segments:
+        duration = int(float(seg.get("duration") or 0))
+        if duration <= hard_max:
+            result.append(seg)
+            continue
+        pieces = max(2, math.ceil(duration / hard_max))
+        chunks = _split_text_by_natural_units(str(seg.get("original_script_text", "")), pieces)
+        if len(chunks) < pieces:
+            result.append(seg)
+            continue
+        per_duration = max(3, math.ceil(duration / len(chunks)))
+        for idx, chunk in enumerate(chunks, start=1):
+            new_seg = dict(seg)
+            new_seg["segment_id"] = f"{seg.get('segment_id', 'S')}-{idx}"
+            new_seg["original_script_text"] = chunk
+            new_seg["duration"] = min(hard_max, per_duration)
+            new_seg["timing_breakdown"] = _scaled_timing_breakdown(seg, int(new_seg["duration"]))
+            new_seg["beat_goal"] = f"{seg.get('beat_goal', '')}（自然拆分第{idx}段）".strip()
+            new_seg["starting_state"] = seg.get("starting_state", "")
+            new_seg["ending_beat"] = seg.get("ending_beat", "")
+            new_seg["forced_split"] = True
+            new_seg["split_reason"] = f"原片段约 {duration}s，超过当前模型单段 {hard_max}s 上限，按自然句/动作落点拆分。"
+            new_seg["timing_method"] = (
+                f"从原 {duration}s 片段按自然句、对白完成点和动作落点拆分；"
+                f"本段保留原片段的对白/反应/动作/镜头比例，缩放到 {new_seg['duration']}s。"
+            )
+            result.append(new_seg)
+    for order, seg in enumerate(result, start=1):
+        seg["order"] = order
+    return result
+
+
+def _ensure_context_state_assets(parsed: dict) -> None:
+    """根据剧本文本兜底补状态资产，并把对应片段指向状态资产。
+
+    中文说明：LLM 有时会把“病号服”直接写进角色主资产，导致后续没有
+    “普通母图 -> 病号服状态”的结构。这里做一次结构化补救，保证状态
+    资产可以从主资产母图独立派生，不靠连续变体。
+    """
+    assets = parsed.setdefault("assets", [])
+    segments = parsed.setdefault("segments", [])
+    asset_map = {str(a.get("id", "")): a for a in assets}
+
+    state_rules = [
+        ("hospital", re.compile(r"病号服|住院服|病房|住院|医院|病床|手术"), "病号服状态", "换成病号服/住院服，保留同一身份、脸型、体型比例和核心辨识特征"),
+        ("swim", re.compile(r"泳衣|泳装|泳池|游泳|下水|湿身"), "泳衣湿身状态", "换成泳衣或下水服装，加入湿发、水滴和皮肤水珠，保留同一身份、脸型和体型比例"),
+    ]
+
+    existing = {
+        (str(a.get("base_asset_id", "")), str(a.get("state_name", "")))
+        for a in assets
+        if a.get("state_variant") or a.get("base_asset_id")
+    }
+    for seg in segments:
+        text = str(seg.get("original_script_text", ""))
+        ids = [str(aid) for aid in seg.get("asset_ids", [])]
+        rewritten = list(ids)
+        for base_id in ids:
+            base = asset_map.get(base_id)
+            if not base or base.get("type") != "character" or base.get("base_asset_id"):
+                continue
+            if str(base.get("name", "")) and str(base.get("name", "")) not in text:
+                continue
+            for suffix, trigger, state_name, changes in state_rules:
+                if not trigger.search(text):
+                    continue
+                state_id = f"{base_id}_{suffix}"
+                if state_id not in asset_map and (base_id, state_name) not in existing:
+                    state_asset = {
+                        "id": state_id,
+                        "type": "character",
+                        "name": f"{base.get('name', base_id)} {state_name}",
+                        "notes": f"同一身份、脸型、体型比例和基础结构，只改变当前状态：{changes}",
+                        "state_variant": True,
+                        "base_asset_id": base_id,
+                        "state_name": state_name,
+                        "state_changes": changes,
+                        "status": "",
+                        "path": "",
+                        "original_filename": "",
+                    }
+                    assets.append(state_asset)
+                    asset_map[state_id] = state_asset
+                    existing.add((base_id, state_name))
+                if state_id in asset_map:
+                    rewritten = [state_id if aid == base_id else aid for aid in rewritten]
+        seg["asset_ids"] = list(dict.fromkeys(rewritten))
 
 
 # ═══════════════════════════════════════════════════════
@@ -702,7 +859,9 @@ async def _run_analysis(pid: str, job_id: str, script_text: str):
             result_text = result_text.rsplit("```", 1)[0]
 
         parsed = json.loads(result_text)
+        _ensure_context_state_assets(parsed)
         _normalize_state_asset_bases(parsed.get("assets", []))
+        parsed["segments"] = _enforce_segment_duration_limit(parsed.get("segments", []), hard_max)
 
         # 分段导演阐述留空：强制清空 director_description 与 director_fields
         for seg in parsed.get("segments", []):

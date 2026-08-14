@@ -18,6 +18,10 @@ export interface InputImage {
   role?: string; // "角色参考" | "场景参考" | "道具参考" | "载具参考" | "构图参考" ...
 }
 
+export interface InputMedia extends InputImage {
+  mediaType: "image" | "audio" | "video";
+}
+
 export type NodeKind = "storyboard" | "asset" | "video" | "text" | "exportImage";
 
 export const IMG_REF_TOKEN = "__img_ref__";
@@ -88,6 +92,43 @@ export function collectInputImages(
   return results;
 }
 
+/** 收集目标节点的所有直接上游素材；声音资产也会进入视频节点。 */
+export function collectInputMedia(
+  targetNodeId: string,
+  nodes: Node[],
+  edges: Edge[],
+): InputMedia[] {
+  const target = nodes.find((n) => n.id === targetNodeId);
+  if (!target) return [];
+
+  const results: InputMedia[] = [];
+  for (const n of getIncomers(target, nodes, edges)) {
+    const d = n.data as Record<string, any>;
+    const name = String(d?.name || d?.segmentId || d?.assetId || n.id);
+    if (n.type === "assetNode" && d?.kind === "sound" && d?.imageUrl) {
+      results.push({
+        nodeId: n.id,
+        url: String(d.imageUrl),
+        name,
+        role: roleForNode(n),
+        mediaType: "audio",
+      });
+      continue;
+    }
+    const imageUrl = extractNodeImage(n);
+    if (imageUrl) {
+      results.push({
+        nodeId: n.id,
+        url: imageUrl,
+        name,
+        role: roleForNode(n),
+        mediaType: "image",
+      });
+    }
+  }
+  return results;
+}
+
 // ═══════════════════════════════════════════════════════
 // @图N Ace 文本生成（参考项目的 Ace() 函数）
 // ═══════════════════════════════════════════════════════
@@ -102,6 +143,30 @@ export function buildAceText(images: InputImage[]): string {
       return `@图${i + 1}：${role}${extra}`;
     })
     .join("\n");
+}
+
+export function buildVideoReferenceText(media: InputMedia[]): string {
+  let imageIndex = 0;
+  let voiceIndex = 0;
+  return media
+    .map((item) => {
+      if (item.mediaType === "audio") {
+        voiceIndex += 1;
+        return `@voice${voiceIndex}：${item.role || "角色音色参考"} — ${item.name || item.nodeId}`;
+      }
+      imageIndex += 1;
+      return `@image${imageIndex}：${item.role || ROLE_CN.other} — ${item.name || item.nodeId}`;
+    })
+    .join("\n");
+}
+
+export function prepareVideoPromptForRender(prompt: string, inputMedia: InputMedia[]): string {
+  const cleaned = (prompt || "")
+    .replace(/^@image\d+[：:].*(?:\n|$)/gm, "")
+    .replace(/^@voice\d+[：:].*(?:\n|$)/gm, "")
+    .trim();
+  const refs = buildVideoReferenceText(inputMedia);
+  return [cleaned, refs ? `当前参考素材\n${refs}` : ""].filter(Boolean).join("\n\n");
 }
 
 /** 从 prompt 中解析所有 @图N 引用，返回去重排序的索引数组。 */
@@ -253,20 +318,25 @@ export function createNode(
         data: { assetId: id, name: "参考图片", kind: "other", imageUrl: "" },
       };
     case "video":
-      return {
-        id,
-        type: "videoNode",
-        position,
-        draggable: true,
-        data: {
-          segmentId: id,
-          scene: "视频片段",
-          duration: 0,
-          prompt: "",
-          videoUrl: "",
-          status: "none",
-        },
-      };
+      {
+        const d = (sourceNode?.data || {}) as Record<string, any>;
+        const inheritedPrompt = String(d?.prompt || d?.preview || "");
+        const inheritedSegmentId = String(d?.segmentId || id);
+        return {
+          id,
+          type: "videoNode",
+          position,
+          draggable: true,
+          data: {
+            segmentId: inheritedSegmentId,
+            scene: String(d?.scene || "视频片段"),
+            duration: Number(d?.duration || 0),
+            prompt: inheritedPrompt,
+            videoUrl: "",
+            status: "none",
+          },
+        };
+      }
     case "text":
       return {
         id,

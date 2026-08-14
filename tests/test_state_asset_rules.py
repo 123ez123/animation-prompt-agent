@@ -7,15 +7,20 @@ from __future__ import annotations
 import inspect
 from pathlib import Path
 
-from backend.app.routers.ai import _normalize_state_asset_bases
+from backend.app.routers.ai import (
+    _ensure_context_state_assets,
+    _enforce_segment_duration_limit,
+    _normalize_state_asset_bases,
+)
 from backend.app.routers.assets import (
     _normalize_voice_preview_text,
     generate_asset_image,
     generate_voice_design_sample,
     upload_asset_file,
 )
+from backend.app.routers.storyboard import _build_video_content
 from backend.app.services.asset_library import normalize_asset_name
-from backend.app.services.ai_clients import MiniMaxVoiceDesignClient
+from backend.app.services.ai_clients import ArkVideoClient, MiniMaxVoiceDesignClient
 from backend.app.services.storage import asset_disk_path
 from backend.app.validators import preproduction_errors
 
@@ -58,6 +63,60 @@ def test_state_chain_is_normalized_to_root_base_asset() -> None:
 
     assert assets[2]["base_asset_id"] == "C01"
     assert "归一到主资产 C01" in assets[2]["notes"]
+
+
+def test_context_state_asset_is_created_for_hospital_clothes() -> None:
+    parsed = {
+        "assets": [
+            {"id": "C01", "type": "character", "name": "小野", "notes": "十一岁男孩"},
+            {"id": "V01", "type": "sound", "name": "小野音色", "character_asset_id": "C01", "sound_kind": "voice"},
+        ],
+        "segments": [
+            {
+                "segment_id": "S01",
+                "original_script_text": "小野穿着浅灰病号服，坐在左侧蓝色椅子上。小野：我不想听见机器响。",
+                "asset_ids": ["C01", "V01"],
+            }
+        ],
+    }
+
+    _ensure_context_state_assets(parsed)
+
+    state = next(a for a in parsed["assets"] if a.get("id") == "C01_hospital")
+    assert state["base_asset_id"] == "C01"
+    assert state["state_variant"] is True
+    assert "病号服" in state["state_name"]
+    assert parsed["segments"][0]["asset_ids"] == ["C01_hospital", "V01"]
+
+
+def test_overlong_seedance_segment_is_split_on_natural_boundaries() -> None:
+    segments = [
+        {
+            "segment_id": "S04",
+            "duration": 20,
+            "original_script_text": "画面回到观察室。小野抬眼看向窗外，慢慢点头。\n小野：一、二、三。",
+            "beat_goal": "小野主动面对恐惧",
+            "starting_state": "小野低头",
+            "ending_beat": "小野数完",
+            "timing_breakdown": {
+                "dialogue_sec": 4,
+                "pause_reaction_sec": 6,
+                "action_sec": 5,
+                "camera_transition_sec": 3,
+                "safety_buffer_sec": 2,
+            },
+            "timing_method": "对白和反应估时",
+            "timing_confidence": "high",
+            "asset_ids": ["C01"],
+        }
+    ]
+
+    split = _enforce_segment_duration_limit(segments, 15)
+
+    assert len(split) == 2
+    assert all(seg["duration"] <= 15 for seg in split)
+    assert "".join(seg["original_script_text"] for seg in split) == segments[0]["original_script_text"]
+    assert all(seg["forced_split"] is True for seg in split)
 
 
 def test_costume_state_names_still_match_base_identity() -> None:
@@ -213,3 +272,31 @@ def test_voice_preview_text_is_normalized_to_audition_length() -> None:
     assert len(short) <= 29
     assert short.endswith(("。", "！", "？", ".", "!", "?"))
     assert len(long) <= 29
+
+
+def test_video_content_injects_image_and_voice_references() -> None:
+    content, stats = _build_video_content(
+        "p",
+        "女孩走进房间。",
+        [
+            {"url": "data:image/png;base64,AAA", "media_type": "image", "role": "角色参考", "name": "林夏"},
+            {"url": "data:audio/mpeg;base64,AAA", "media_type": "audio", "role": "角色音色参考", "name": "林夏音色"},
+        ],
+    )
+
+    assert content[0]["type"] == "text"
+    assert "@image1" in content[0]["text"]
+    assert "@voice1" in content[0]["text"]
+    assert content[1]["type"] == "image_url"
+    assert content[1]["role"] == "reference_image"
+    assert content[2]["type"] == "audio_url"
+    assert content[2]["role"] == "reference_audio"
+    assert stats["images"] == 1
+    assert stats["audio"] == 1
+
+
+def test_ark_video_client_extracts_nested_video_url_and_status() -> None:
+    data = {"status": "succeeded", "content": {"video_url": "https://example.com/out.mp4"}}
+
+    assert ArkVideoClient.task_status(data) == "succeeded"
+    assert ArkVideoClient.extract_video_url(data) == "https://example.com/out.mp4"

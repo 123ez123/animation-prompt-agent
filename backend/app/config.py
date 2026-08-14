@@ -74,6 +74,11 @@ class Settings:
     minimax_api_key: str = _env("MINIMAX_API_KEY", "")
     minimax_api_base: str = _env("MINIMAX_API_BASE", "https://api.minimaxi.com")
 
+    # ── 火山方舟 Seedance 视频生成 ──
+    ark_api_key: str = _env("ARK_API_KEY", "")
+    ark_api_base: str = _env("ARK_API_BASE", "https://ark.cn-beijing.volces.com/api/v3")
+    ark_video_model: str = _env("ARK_VIDEO_MODEL", "doubao-seedance-2-0-mini-260615")
+
     # ── 存储后端 ──
     storage_backend: str = _env("STORAGE_BACKEND", "local")   # "local" | "cos"
     # 腾讯云 COS 配置（仅 storage_backend=cos 时生效）
@@ -100,6 +105,7 @@ _field_names = [
     "image_api_key", "image_api_base",
     "image_endpoint", "image_to_image_endpoint", "image_to_image_alt_endpoint",
     "minimax_api_key", "minimax_api_base",
+    "ark_api_key", "ark_api_base", "ark_video_model",
     "storage_backend", "cos_secret_id", "cos_secret_key", "cos_bucket", "cos_region",
 ]
 for _k in _field_names:

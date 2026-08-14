@@ -7,6 +7,7 @@ import json
 import re
 import secrets
 import threading
+import time
 from pathlib import Path
 
 from fastapi import APIRouter, Depends, HTTPException
@@ -15,7 +16,7 @@ from sqlalchemy.orm import Session
 from ..config import settings
 from ..database import get_db
 from ..models import Document, Job, Project
-from ..services.ai_clients import image_gen_client
+from ..services.ai_clients import ark_video_client, image_gen_client
 from ..services.storage import project_data_dir, storyboard_dir
 
 router = APIRouter(prefix="/api/projects/{pid}/storyboard", tags=["storyboard"])
@@ -201,11 +202,64 @@ async def batch_render_storyboard(pid: str, body: dict, db: Session = Depends(ge
     return {"jobs": jobs, "total": len(jobs)}
 
 
+@router.post("/video-render")
+async def render_video_node(pid: str, body: dict, db: Session = Depends(get_db)):
+    """为无限画布视频节点生成视频 — 火山方舟 Seedance，默认 480p mini。"""
+    node_id = str(body.get("node_id") or "").strip()
+    prompt = str(body.get("prompt") or "").strip()
+    reference_media = body.get("reference_media") or []
+    if not node_id:
+        raise HTTPException(400, "需要 node_id")
+    if not prompt:
+        raise HTTPException(400, "需要视频提示词")
+    if not ark_video_client.is_configured:
+        raise HTTPException(400, "火山方舟 ARK_API_KEY 未配置")
+
+    duration = int(body.get("duration") or 5)
+    duration = max(3, min(duration, 15))
+    resolution = str(body.get("resolution") or "480p")
+    ratio = str(body.get("ratio") or "16:9")
+    model = str(body.get("model") or "") or None
+
+    content, ref_stats = _build_video_content(pid, prompt, reference_media)
+
+    job_id = f"job_{secrets.token_hex(6)}"
+    job = Job(id=job_id, project_id=pid, kind="render_video", status="running")
+    job.result = json.dumps({
+        "stage": "submitting",
+        "node_id": node_id,
+        "model": model or ark_video_client.default_model,
+        "resolution": resolution,
+        "duration": duration,
+        "reference_media": ref_stats,
+    }, ensure_ascii=False)
+    db.add(job)
+    db.commit()
+
+    asyncio.create_task(_render_video(
+        pid=pid,
+        job_id=job_id,
+        node_id=node_id,
+        content=content,
+        model=model,
+        duration=duration,
+        resolution=resolution,
+        ratio=ratio,
+    ))
+    return {"job_id": job_id}
+
+
 _MIME_MAP: dict[str, str] = {
     ".png": "image/png",
     ".jpg": "image/jpeg",
     ".jpeg": "image/jpeg",
     ".webp": "image/webp",
+    ".mp3": "audio/mpeg",
+    ".wav": "audio/wav",
+    ".m4a": "audio/mp4",
+    ".aac": "audio/aac",
+    ".ogg": "audio/ogg",
+    ".flac": "audio/flac",
 }
 
 
@@ -254,6 +308,76 @@ def _asset_to_data_uri(pid: str, asset_rel_path: str) -> str | None:
         mime = _MIME_MAP.get(ext, "image/png")
         raw = full_path.read_bytes()
         return f"data:{mime};base64,{base64.b64encode(raw).decode()}"
+
+
+def _local_file_to_data_uri(pid: str, url: str, allowed_prefix: str = "") -> str | None:
+    """把 /files/{pid}/... 本地文件转成 data URI，供火山方舟多模态参考使用。"""
+    if url.startswith("data:"):
+        return url
+    if url.startswith("http://") or url.startswith("https://"):
+        return url
+    if not url.startswith("/files/"):
+        return None
+    rest = url[len("/files/"):]
+    parts = rest.split("/", 1)
+    if len(parts) != 2:
+        return None
+    source_pid, relative = parts
+    if allowed_prefix and not relative.startswith(allowed_prefix):
+        return None
+    try:
+        root = project_data_dir(source_pid or pid).resolve()
+        full = (root / relative).resolve()
+        full.relative_to(root)
+    except (ValueError, OSError):
+        return None
+    if not full.is_file():
+        return None
+    mime = _MIME_MAP.get(full.suffix.lower(), "application/octet-stream")
+    raw = full.read_bytes()
+    return f"data:{mime};base64,{base64.b64encode(raw).decode()}"
+
+
+def _build_video_content(pid: str, prompt: str, reference_media: list[dict]) -> tuple[list[dict], dict]:
+    """构建火山方舟 content[]，并自动给提示词注入 @imageN / @voiceN。"""
+    image_count = 0
+    voice_count = 0
+    content: list[dict] = []
+    ref_lines: list[str] = []
+    stats = {"images": 0, "audio": 0, "skipped": 0}
+
+    for ref in reference_media[:12]:
+        url = str(ref.get("url") or "").strip()
+        media_type = str(ref.get("media_type") or ref.get("mediaType") or "image")
+        name = str(ref.get("name") or "参考素材")
+        role = str(ref.get("role") or "")
+        if not url:
+            continue
+        if media_type == "audio" or "音色" in role or "声音" in role:
+            uri = _local_file_to_data_uri(pid, url)
+            if not uri:
+                stats["skipped"] += 1
+                continue
+            voice_count += 1
+            ref_lines.append(f"@voice{voice_count}：{role or '角色音色参考'} — {name}")
+            content.append({"type": "audio_url", "audio_url": {"url": uri}, "role": "reference_audio"})
+            stats["audio"] += 1
+        else:
+            uri = _local_file_to_data_uri(pid, url)
+            if not uri:
+                stats["skipped"] += 1
+                continue
+            image_count += 1
+            ref_lines.append(f"@image{image_count}：{role or '视觉参考'} — {name}")
+            content.append({"type": "image_url", "image_url": {"url": uri}, "role": "reference_image"})
+            stats["images"] += 1
+
+    cleaned = re.sub(r'^@(image|voice)\d+[：:].*(?:\n|$)', '', prompt or "", flags=re.MULTILINE).strip()
+    final_prompt = cleaned
+    if ref_lines:
+        final_prompt = f"{cleaned}\n\n当前参考素材\n" + "\n".join(ref_lines)
+    content.insert(0, {"type": "text", "text": final_prompt[:4000]})
+    return content, stats
 
 
 async def _render_image(
@@ -377,8 +501,17 @@ async def _render_image(
         # 使用用户的完整 prompt（上限 4000 字）
         visual_prompt = clean_prompt.strip()[:4000]
 
-        # 最终 image prompt：用户的中文提示词为主，仅加一行风格标签
-        image_prompt = f"""{visual_prompt}
+        # 最终 image prompt：先声明“构图检查图”的产品目标，再接视频提示词。
+        # 中文说明：这里不是生成一张普通氛围图，而是给后续视频生成做逐镜头关键帧检查。
+        storyboard_grid_instruction = """请根据下面的视频提示词，生成该片段的镜头关键帧宫格图。
+核心要求：一个镜头对应一个关键帧格子；每个格子内部都必须是完整 16:9 电影画幅，不要裁切主体；如果视频提示词只有 1 个镜头，就生成单张完整 16:9 关键帧；如果有 2-6 个镜头，就把多个 16:9 关键帧整齐拼成网格。
+每个关键帧必须锁定对应镜头的景别、机位、人物站位/坐位、道具位置、动作起止状态、灯光方向和空间连续性。
+宫格只用于视觉检查，画面中绝对不要出现文字、编号、字幕、标签、分隔说明、箭头、水印或 UI；可以用干净细黑边或留白区分格子，但不要写任何字。"""
+
+        image_prompt = f"""{storyboard_grid_instruction}
+
+下面是需要转成关键帧宫格图的视频提示词：
+{visual_prompt}
 
 Style: 3D anime cinematic keyframe, 16:9 widescreen, cinematic lighting, rich color, detailed textures."""
 
@@ -440,7 +573,6 @@ Style: 3D anime cinematic keyframe, 16:9 widescreen, cinematic lighting, rich co
                     # 持锁保护 storyboard 文档的读-改-写（防止批量渲染并发覆盖）
                     lock = _get_storyboard_lock(pid)
                     with lock:
-                        db.refresh(doc) if doc else None
                         # 在锁内重新读取最新数据
                         doc_locked = db.query(Document).filter_by(project_id=pid, kind="storyboard").first()
                         if doc_locked:
@@ -501,6 +633,128 @@ Style: 3D anime cinematic keyframe, 16:9 widescreen, cinematic lighting, rich co
                 job.error = str(e)[:500]
                 job.result = json.dumps({
                     "stage": "error", "segment_id": segment_id,
+                    "error": str(e)[:500],
+                }, ensure_ascii=False)
+            db.commit()
+        except Exception:
+            pass
+    finally:
+        db.close()
+
+
+async def _render_video(
+    *,
+    pid: str,
+    job_id: str,
+    node_id: str,
+    content: list[dict],
+    model: str | None,
+    duration: int,
+    resolution: str,
+    ratio: str,
+):
+    """后台生成视频：提交火山方舟任务 → 轮询 → 下载视频 → 回写 videoNode。"""
+    from ..database import SessionLocal
+    db = SessionLocal()
+    ark_task_id = ""
+    try:
+        create_result = await ark_video_client.create_video_task(
+            content=content,
+            model=model,
+            resolution=resolution,
+            ratio=ratio,
+            duration=duration,
+            watermark=True,
+            generate_audio=True,
+        )
+        ark_task_id = create_result["task_id"]
+
+        job = db.query(Job).filter_by(id=job_id).first()
+        if job:
+            job.result = json.dumps({
+                "stage": "polling",
+                "node_id": node_id,
+                "ark_task_id": ark_task_id,
+                "model": create_result["payload"].get("model"),
+                "resolution": resolution,
+                "duration": duration,
+            }, ensure_ascii=False)
+            db.commit()
+
+        deadline = time.time() + 900
+        video_url = ""
+        last_status = ""
+        last_raw: dict = {}
+        while time.time() < deadline:
+            last_raw = await ark_video_client.get_video_task(ark_task_id)
+            last_status = ark_video_client.task_status(last_raw)
+            video_url = ark_video_client.extract_video_url(last_raw)
+            if last_status in {"succeeded", "success", "completed", "done"} and video_url:
+                break
+            if last_status in {"failed", "cancelled", "canceled", "error"}:
+                raise RuntimeError(f"火山方舟视频任务失败：{json.dumps(last_raw, ensure_ascii=False)[:500]}")
+            await asyncio.sleep(6)
+
+        if not video_url:
+            raise RuntimeError(f"火山方舟视频任务超时或未返回视频 URL，最后状态={last_status}")
+
+        relative_url = f"videos/{node_id}-{job_id}.mp4"
+        from ..services.storage_backend import get_storage
+        storage = get_storage()
+        saved_url = await storage.save_from_url(pid, relative_url, video_url)
+
+        lock = _get_storyboard_lock(pid)
+        with lock:
+            doc_locked = db.query(Document).filter_by(project_id=pid, kind="storyboard").first()
+            storyboard = json.loads(doc_locked.data) if doc_locked else {"nodes": [], "edges": []}
+            found = False
+            for node in storyboard.get("nodes", []):
+                if node.get("id") == node_id:
+                    data = node.setdefault("data", {})
+                    data["videoUrl"] = saved_url
+                    data["status"] = "ready"
+                    data["renderJobId"] = None
+                    data["arkTaskId"] = ark_task_id
+                    found = True
+                    break
+            if not found:
+                storyboard.setdefault("nodes", []).append({
+                    "id": node_id,
+                    "type": "videoNode",
+                    "position": {"x": len(storyboard["nodes"]) * 320, "y": 120},
+                    "data": {
+                        "segmentId": node_id,
+                        "videoUrl": saved_url,
+                        "status": "ready",
+                        "arkTaskId": ark_task_id,
+                    },
+                })
+            if doc_locked:
+                doc_locked.data = json.dumps(storyboard, ensure_ascii=False)
+                doc_locked.version = doc_locked.version + 1
+            else:
+                db.add(Document(project_id=pid, kind="storyboard", data=json.dumps(storyboard, ensure_ascii=False), version=1))
+
+        job = db.query(Job).filter_by(id=job_id).first()
+        if job:
+            job.status = "success"
+            job.result = json.dumps({
+                "stage": "done",
+                "node_id": node_id,
+                "ark_task_id": ark_task_id,
+                "video_url": saved_url,
+            }, ensure_ascii=False)
+        db.commit()
+    except Exception as e:
+        try:
+            job = db.query(Job).filter_by(id=job_id).first()
+            if job:
+                job.status = "failed"
+                job.error = str(e)[:500]
+                job.result = json.dumps({
+                    "stage": "error",
+                    "node_id": node_id,
+                    "ark_task_id": ark_task_id,
                     "error": str(e)[:500],
                 }, ensure_ascii=False)
             db.commit()

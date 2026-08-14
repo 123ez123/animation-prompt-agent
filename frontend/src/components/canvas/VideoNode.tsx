@@ -295,7 +295,24 @@ function VideoNode({ data, selected }: NodeProps) {
         }}
       >
         <span>🎥 视频节点</span>
-        <span style={{ color: "#3a3050" }}>即将推出</span>
+        <button
+          disabled={isGen || !savedPrompt}
+          onClick={(e) => {
+            e.stopPropagation();
+            onGenerateVideo?.(String((data as any)?._nodeId || segmentId), savedPrompt);
+          }}
+          style={{
+            border: "1px solid rgba(167,139,250,0.35)",
+            background: isGen ? "rgba(167,139,250,0.12)" : "rgba(167,139,250,0.08)",
+            color: hasVideo ? "#22c55e" : isGen ? "#a78bfa" : "#c4b5fd",
+            borderRadius: 4,
+            fontSize: 9,
+            padding: "1px 6px",
+            cursor: isGen || !savedPrompt ? "not-allowed" : "pointer",
+          }}
+        >
+          {hasVideo ? "重生成" : isGen ? "生成中" : "生成"}
+        </button>
       </div>
     </div>
   );

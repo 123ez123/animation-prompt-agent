@@ -100,6 +100,7 @@ export interface RenderReference {
   url: string;
   role?: string;
   name?: string;
+  media_type?: "image" | "audio" | "video";
 }
 
 export const renderStoryboard = (
@@ -130,6 +131,20 @@ export const batchRenderStoryboard = (
 ) =>
   api.post(`/projects/${pid}/storyboard/batch-render`, { segments }).then((r) => r.data);
 
+export const renderVideo = (
+  pid: string,
+  nodeId: string,
+  prompt: string,
+  referenceMedia?: RenderReference[],
+  options?: { model?: string; duration?: number; resolution?: string; ratio?: string }
+) =>
+  api.post(`/projects/${pid}/storyboard/video-render`, {
+    node_id: nodeId,
+    prompt,
+    reference_media: referenceMedia || [],
+    ...options,
+  }).then((r) => r.data);
+
 // ── 画布图片上传 ──
 export const uploadCanvasImage = (pid: string, file: File) => {
   const fd = new FormData();
@@ -155,6 +170,9 @@ export interface AppSettings {
   image_to_image_alt_endpoint: string;
   minimax_api_key: string;
   minimax_api_base: string;
+  ark_api_key: string;
+  ark_api_base: string;
+  ark_video_model: string;
   asset_gen_style: string;
   asset_gen_system_prompt: string;
 }
@@ -172,6 +190,7 @@ export const getServiceStatus = () =>
     vision_ready: boolean;
     image_ready: boolean;
     voice_ready: boolean;
+    ark_video_ready: boolean;
   }>);
 
 // ── Agent 对话 ──

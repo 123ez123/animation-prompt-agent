@@ -15,7 +15,7 @@ export default function SettingsModal({ open, onClose }: Props) {
   const [form] = Form.useForm<AppSettings>();
   const [loading, setLoading] = useState(false);
   const [fetching, setFetching] = useState(false);
-  const [status, setStatus] = useState<{ llm_ready: boolean; vision_ready: boolean; image_ready: boolean; voice_ready: boolean } | null>(null);
+  const [status, setStatus] = useState<{ llm_ready: boolean; vision_ready: boolean; image_ready: boolean; voice_ready: boolean; ark_video_ready: boolean } | null>(null);
   const { message } = App.useApp();
   const navigate = useNavigate();
 
@@ -184,6 +184,24 @@ export default function SettingsModal({ open, onClose }: Props) {
             {apiKeyField("minimax_api_key", "API Key", "输入 MiniMax API Key...")}
             <Form.Item label="API 地址" name="minimax_api_base">
               <Input placeholder="https://api.minimaxi.com" />
+            </Form.Item>
+          </div>
+
+          {/* ── 火山方舟视频生成 ── */}
+          <div style={{ background: "#141920", borderRadius: 8, padding: "12px 16px", marginBottom: 12, border: "1px solid #1e293b" }}>
+            <Text strong style={{ color: "#70a7ff", fontSize: 14 }}>
+              <PictureOutlined /> 火山方舟（Seedance 视频生成）
+              {status && statusBadge(status.ark_video_ready, "可选")}
+            </Text>
+            <div style={{ color: "#546072", fontSize: 11, marginTop: 2, marginBottom: 4 }}>
+              无限画布视频节点默认使用 480p mini 模型生成视频。
+            </div>
+            {apiKeyField("ark_api_key", "API Key", "输入火山方舟 API Key...")}
+            <Form.Item label="API 地址" name="ark_api_base">
+              <Input placeholder="https://ark.cn-beijing.volces.com/api/v3" />
+            </Form.Item>
+            <Form.Item label="默认视频模型" name="ark_video_model">
+              <Input placeholder="doubao-seedance-2-0-mini-260615" />
             </Form.Item>
           </div>
 

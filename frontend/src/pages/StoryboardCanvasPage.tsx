@@ -52,7 +52,6 @@ import {
   BackgroundVariant,
 } from "@xyflow/react";
 import "@xyflow/react/dist/style.css";
-import dagre from "dagre";
 
 import {
   getProject,
@@ -60,6 +59,7 @@ import {
   getStoryboard,
   saveStoryboard,
   renderStoryboard,
+  renderVideo,
   batchRenderStoryboard,
   getJob,
   uploadCanvasImage,
@@ -67,7 +67,9 @@ import {
 import { resolveUrl } from "../api/utils";
 import {
   collectInputImages,
+  collectInputMedia,
   preparePromptForRender,
+  prepareVideoPromptForRender,
   resolveRefs,
   tokenizeRefs,
   createNode as createCanvasNode,
@@ -110,10 +112,9 @@ interface HistoryEntry {
   edges: Edge[];
 }
 
-// ── dagre layout ───────────────────────────────────────
+// ── Column layout ──────────────────────────────────────
 
 const NODE_H = 460;
-const ASSET_GAP = 24;
 
 /** Per-segment asset info for layout + connection. */
 interface AssetInfo {
@@ -127,29 +128,56 @@ function dagreLayout(
   frames: FrameData[],
   segAssets: Map<string, AssetInfo[]>,
 ): { nodes: Node[]; edges: Edge[] } {
-  const g = new dagre.graphlib.Graph();
-  g.setDefaultEdgeLabel(() => ({}));
-  g.setGraph({ rankdir: "LR", nodesep: 60, ranksep: 80 });
-
-  for (const f of frames) {
-    g.setNode(f.segmentId, { width: NODE_W, height: NODE_H });
-  }
-  for (let i = 0; i < frames.length - 1; i++) {
-    g.setEdge(frames[i].segmentId, frames[i + 1].segmentId);
-  }
-
-  dagre.layout(g);
-
   const nodes: Node[] = [];
   const edges: Edge[] = [];
-  const addedAssets = new Set<string>();
+  const assetById = new Map<string, AssetInfo>();
+  for (const assets of segAssets.values()) {
+    for (const asset of assets) {
+      if (!assetById.has(asset.id)) assetById.set(asset.id, asset);
+    }
+  }
 
-  for (const f of frames) {
-    const pos = g.node(f.segmentId);
+  const assetColumns: Array<{ kind: string; x: number }> = [
+    { kind: "sound", x: 0 },
+    { kind: "location", x: 230 },
+    { kind: "character", x: 460 },
+    { kind: "prop", x: 690 },
+    { kind: "vehicle", x: 690 },
+    { kind: "other", x: 690 },
+  ];
+  const columnY: Record<string, number> = {};
+  const columnX = (kind?: string) => assetColumns.find((c) => c.kind === kind)?.x ?? 690;
+  const storyboardX = 1040;
+  const videoX = 1400;
+  const rowY0 = 0;
+  const rowGap = 340;
+
+  for (const asset of assetById.values()) {
+    const kind = asset.kind || "other";
+    const key = ["sound", "location", "character", "prop", "vehicle"].includes(kind) ? kind : "other";
+    const y = columnY[key] ?? rowY0;
+    columnY[key] = y + ASSET_H + 36;
+    nodes.push({
+      id: `asset-${asset.id}`,
+      type: "assetNode",
+      position: { x: columnX(key), y },
+      draggable: true,
+      data: {
+        assetId: asset.id,
+        name: asset.name,
+        kind: asset.kind,
+        imageUrl: asset.imageUrl || "",
+      },
+    });
+  }
+
+  for (let i = 0; i < frames.length; i++) {
+    const f = frames[i];
+    const y = rowY0 + i * rowGap;
     nodes.push({
       id: f.segmentId,
       type: "storyboardNode",
-      position: { x: pos.x - NODE_W / 2, y: pos.y - NODE_H / 2 },
+      position: { x: storyboardX, y },
       draggable: true,
       data: {
         segmentId: f.segmentId,
@@ -166,49 +194,62 @@ function dagreLayout(
       },
     });
 
-    // Place asset nodes above this segment
-    const assets = segAssets.get(f.segmentId) || [];
-    if (assets.length > 0) {
-      const totalW = assets.length * ASSET_W + (assets.length - 1) * ASSET_GAP;
-      const startX = pos.x - totalW / 2;
-      assets.forEach((a, i) => {
-        if (addedAssets.has(a.id)) return; // dedup — one asset node per asset
-        addedAssets.add(a.id);
-        nodes.push({
-          id: `asset-${a.id}`,
-          type: "assetNode",
-          position: {
-            x: startX + i * (ASSET_W + ASSET_GAP),
-            y: pos.y - NODE_H / 2 - ASSET_H - 40,
-          },
-          draggable: true,
-          data: {
-            assetId: a.id,
-            name: a.name,
-            kind: a.kind,
-            imageUrl: a.imageUrl || "",
-          },
-        });
+    nodes.push({
+      id: `video-${f.segmentId}`,
+      type: "videoNode",
+      position: { x: videoX, y },
+      draggable: true,
+      data: {
+        segmentId: f.segmentId,
+        scene: f.scene,
+        duration: f.duration,
+        prompt: f.preview,
+        videoUrl: "",
+        status: "none",
+      },
+    });
 
-        // Asset → segment edge
-        edges.push({
-          id: `ae-${a.id}-${f.segmentId}`,
-          source: `asset-${a.id}`,
-          target: f.segmentId,
-          type: "assetEdge",
-          style: { strokeDasharray: "6 4" },
-          markerEnd: {
-            type: MarkerType.ArrowClosed,
-            color: "#a78bfa",
-            width: 14,
-            height: 14,
-          },
-        });
+    edges.push({
+      id: `ve-${f.segmentId}`,
+      source: f.segmentId,
+      target: `video-${f.segmentId}`,
+      type: "gradient",
+      animated: false,
+      style: { stroke: "#70a7ff", strokeWidth: 2 },
+      markerEnd: { type: MarkerType.ArrowClosed, color: "#70a7ff", width: 10, height: 10 },
+    });
+
+    const assets = segAssets.get(f.segmentId) || [];
+    assets.forEach((a) => {
+      edges.push({
+        id: `ae-${a.id}-${f.segmentId}`,
+        source: `asset-${a.id}`,
+        target: f.segmentId,
+        type: "assetEdge",
+        style: { strokeDasharray: "6 4" },
+        markerEnd: {
+          type: MarkerType.ArrowClosed,
+          color: "#a78bfa",
+          width: 14,
+          height: 14,
+        },
       });
-    }
+      edges.push({
+        id: `ave-${a.id}-video-${f.segmentId}`,
+        source: `asset-${a.id}`,
+        target: `video-${f.segmentId}`,
+        type: "assetEdge",
+        style: { strokeDasharray: "6 4" },
+        markerEnd: {
+          type: MarkerType.ArrowClosed,
+          color: "#a78bfa",
+          width: 14,
+          height: 14,
+        },
+      });
+    });
   }
 
-  // Segment → segment edges
   for (let i = 0; i < frames.length - 1; i++) {
     edges.push({
       id: `e-${frames[i].segmentId}-${frames[i + 1].segmentId}`,
@@ -256,7 +297,7 @@ function debouncedSave(
           if (nodeType === "videoNode") {
             return {
               id: n.id, type: nodeType, position: n.position,
-              data: { segmentId: n.data?.segmentId, scene: n.data?.scene, duration: n.data?.duration, prompt: n.data?.prompt, videoUrl: n.data?.videoUrl, status: n.data?.status },
+              data: { segmentId: n.data?.segmentId, scene: n.data?.scene, duration: n.data?.duration, prompt: n.data?.prompt, videoUrl: n.data?.videoUrl, status: n.data?.status, renderJobId: n.data?.renderJobId, arkTaskId: n.data?.arkTaskId },
             };
           }
           if (nodeType === "exportImageNode") {
@@ -530,6 +571,7 @@ interface InnerCanvasProps {
   initialEdges: Edge[];
   renderingJobs: Set<string>;
   onRender: (segmentId: string, prompt: string, model?: string) => void;
+  onGenerateVideo: (nodeId: string, prompt: string) => void;
   onLayoutChange: (nodes: Node[], edges: Edge[], shouldSnapshot?: boolean) => void;
   // Undo/redo
   snapshotHistory: (nodes?: Node[], edges?: Edge[]) => void;
@@ -556,6 +598,7 @@ function InnerCanvas({
   initialEdges,
   renderingJobs,
   onRender,
+  onGenerateVideo,
   onLayoutChange,
   snapshotHistory,
   history,
@@ -1004,6 +1047,17 @@ function InnerCanvas({
             },
           };
         }
+        if (n.type === "videoNode") {
+          return {
+            ...n,
+            data: {
+              ...(n.data as Record<string, unknown>),
+              _nodeId: n.id,
+              onGenerateVideo,
+              isGenerating: renderingJobs.has(n.id),
+            },
+          };
+        }
         if (n.type === "exportImageNode") {
           return {
             ...n,
@@ -1015,7 +1069,7 @@ function InnerCanvas({
         }
         return n;
       }),
-    [nodes, onRender, renderingJobs, handleImageClick],
+    [nodes, onRender, onGenerateVideo, renderingJobs, handleImageClick],
   );
 
   // ── Context menu items ──
@@ -1652,6 +1706,17 @@ function InnerCanvas({
                 />
               </div>
               <div>
+                <div style={{ color: "#93a0b2", fontSize: 11, marginBottom: 4 }}>时长（秒）</div>
+                <Input
+                  size="small"
+                  type="number"
+                  min={3}
+                  max={15}
+                  value={selectedData.duration || frames.find((f) => f.segmentId === selectedData.segmentId)?.duration || 5}
+                  onChange={(e) => updateNodeData(selectedNode.id, { duration: Number(e.target.value || 5) })}
+                />
+              </div>
+              <div>
                 <div style={{ color: "#93a0b2", fontSize: 11, marginBottom: 4 }}>视频提示词</div>
                 <Input.TextArea
                   value={selectedData.prompt || ""}
@@ -1659,6 +1724,20 @@ function InnerCanvas({
                   onChange={(e) => updateNodeData(selectedNode.id, { prompt: e.target.value })}
                 />
               </div>
+              <div style={{ color: "#546072", fontSize: 11 }}>
+                上游参考素材：{collectInputMedia(selectedNode.id, nodes, edges).length} 个
+              </div>
+              <Button
+                block
+                size="small"
+                type="primary"
+                icon={<VideoCameraOutlined />}
+                loading={renderingJobs.has(selectedNode.id)}
+                disabled={!selectedData.prompt}
+                onClick={() => onGenerateVideo(selectedNode.id, selectedData.prompt || "")}
+              >
+                {selectedData.videoUrl ? "重新生成视频" : "生成视频"}
+              </Button>
               <div>
                 <div style={{ color: "#93a0b2", fontSize: 11, marginBottom: 4 }}>视频 URL</div>
                 <Input.TextArea
@@ -2487,6 +2566,7 @@ export default function StoryboardCanvasPage() {
           }
           // Video node
           if (nodeType === "videoNode") {
+            const matchedFrame = frameList.find((f) => f.segmentId === (n.data?.segmentId || n.id));
             return {
               id: n.id,
               type: "videoNode",
@@ -2494,11 +2574,13 @@ export default function StoryboardCanvasPage() {
               draggable: true,
               data: {
                 segmentId: n.data?.segmentId || n.id,
-                scene: n.data?.scene || "",
-                duration: n.data?.duration || 0,
-                prompt: n.data?.prompt || "",
+                scene: n.data?.scene || matchedFrame?.scene || "",
+                duration: n.data?.duration || matchedFrame?.duration || 0,
+                prompt: n.data?.prompt || matchedFrame?.preview || "",
                 videoUrl: n.data?.videoUrl || "",
                 status: n.data?.status || "none",
+                renderJobId: n.data?.renderJobId || null,
+                arkTaskId: n.data?.arkTaskId || "",
               },
             };
           }
@@ -2869,6 +2951,123 @@ export default function StoryboardCanvasPage() {
     [pid, saveTimerRef],
   );
 
+  const handleGenerateVideo = useCallback(
+    async (nodeId: string, prompt: string) => {
+      if (!pid) return;
+      if (!prompt.trim()) {
+        message.warning("请先在视频节点中输入提示词");
+        return;
+      }
+
+      const currentNodes = canvasNodesRef.current;
+      const currentEdges = canvasEdgesRef.current;
+      const sourceNode = currentNodes.find((n) => n.id === nodeId);
+      const media = collectInputMedia(nodeId, currentNodes, currentEdges);
+      const hasVisualRef = media.some((item) => item.mediaType === "image");
+      if (media.length === 0) {
+        message.warning("请先把构图图或资产节点连到视频节点，再生成视频");
+        return;
+      }
+      if (!hasVisualRef) {
+        message.warning("视频节点缺少视觉参考；请至少连接一个构图图、角色、场景或道具资产");
+        return;
+      }
+      const finalPrompt = prepareVideoPromptForRender(prompt, media);
+      const segmentId = String((sourceNode?.data as any)?.segmentId || "");
+      const matchedFrame = frames.find((f) => f.segmentId === segmentId || f.segmentId === nodeId);
+      const duration = Number((sourceNode?.data as any)?.duration || matchedFrame?.duration || 5) || 5;
+
+      setRenderingJobs((prev) => new Set(prev).add(nodeId));
+      setCanvasNodes((nds) =>
+        nds.map((n: any) =>
+          n.id === nodeId
+            ? { ...n, data: { ...n.data, status: "generating", prompt: finalPrompt } }
+            : n,
+        ),
+      );
+
+      try {
+        const res = await renderVideo(
+          pid,
+          nodeId,
+          finalPrompt,
+          media.map((item) => ({
+            url: item.url,
+            role: item.role,
+            name: item.name,
+            media_type: item.mediaType,
+          })),
+          { duration, resolution: "480p" },
+        );
+        const jobId: string = res.job_id;
+
+        setCanvasNodes((nds) => {
+          const updated = nds.map((n: any) =>
+            n.id === nodeId ? { ...n, data: { ...n.data, renderJobId: jobId } } : n,
+          );
+          debouncedSave(pid, updated, currentEdges, saveTimerRef);
+          return updated;
+        });
+
+        const pollTimer = setInterval(async () => {
+          try {
+            const job = await getJob(jobId);
+            if (job.status !== "success" && job.status !== "failed") return;
+            clearInterval(pollTimer);
+            setRenderingJobs((prev) => {
+              const next = new Set(prev);
+              next.delete(nodeId);
+              return next;
+            });
+
+            if (job.status === "success") {
+              const result = typeof job.result === "string" ? JSON.parse(job.result || "{}") : (job.result || {});
+              const videoUrl = result.video_url || "";
+              setCanvasNodes((nds) => {
+                const updated = nds.map((n: any) =>
+                  n.id === nodeId
+                    ? { ...n, data: { ...n.data, videoUrl, status: "ready", isGenerating: false, renderJobId: null } }
+                    : n,
+                );
+                debouncedSave(pid, updated, currentEdges, saveTimerRef);
+                return updated;
+              });
+              message.success(`${nodeId} 视频已生成`);
+            } else {
+              setCanvasNodes((nds) =>
+                nds.map((n: any) =>
+                  n.id === nodeId ? { ...n, data: { ...n.data, status: "failed", renderJobId: null } } : n,
+                ),
+              );
+              message.error(job.error || "视频生成失败");
+            }
+          } catch (e: any) {
+            clearInterval(pollTimer);
+            setRenderingJobs((prev) => {
+              const next = new Set(prev);
+              next.delete(nodeId);
+              return next;
+            });
+            message.error(e?.message || "查询视频任务失败");
+          }
+        }, 6000);
+      } catch (e: any) {
+        setRenderingJobs((prev) => {
+          const next = new Set(prev);
+          next.delete(nodeId);
+          return next;
+        });
+        setCanvasNodes((nds) =>
+          nds.map((n: any) =>
+            n.id === nodeId ? { ...n, data: { ...n.data, status: "failed" } } : n,
+          ),
+        );
+        message.error(e?.response?.data?.detail || e?.message || "视频生成失败");
+      }
+    },
+    [pid, saveTimerRef],
+  );
+
   // ── Batch render handler ──────────────────────────
 
   const handleBatchRender = useCallback(async () => {
@@ -3026,7 +3225,7 @@ export default function StoryboardCanvasPage() {
         }
         if (nodeType === "videoNode") {
           return { id: n.id, type: nodeType, position: n.position,
-            data: { segmentId: n.data?.segmentId, scene: n.data?.scene, duration: n.data?.duration, prompt: n.data?.prompt, videoUrl: n.data?.videoUrl, status: n.data?.status } };
+            data: { segmentId: n.data?.segmentId, scene: n.data?.scene, duration: n.data?.duration, prompt: n.data?.prompt, videoUrl: n.data?.videoUrl, status: n.data?.status, renderJobId: n.data?.renderJobId, arkTaskId: n.data?.arkTaskId } };
         }
         if (nodeType === "exportImageNode") {
           return { id: n.id, type: nodeType, position: n.position,
@@ -3113,6 +3312,7 @@ export default function StoryboardCanvasPage() {
                 initialEdges={canvasEdges}
                 renderingJobs={renderingJobs}
                 onRender={handleRender}
+                onGenerateVideo={handleGenerateVideo}
                 onLayoutChange={handleLayoutChange}
                 snapshotHistory={snapshotHistory}
                 history={history}

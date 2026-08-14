@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import json
 import logging
+import re
 import time
 from pathlib import Path
 from typing import Any
@@ -411,8 +412,114 @@ class MiniMaxVoiceDesignClient:
         return ".mp3"
 
 
+class ArkVideoClient:
+    """火山方舟 Seedance 视频生成客户端。
+
+    使用官方异步任务接口：
+    POST /contents/generations/tasks 创建任务，GET /contents/generations/tasks/{id} 查询。
+    """
+
+    @property
+    def is_configured(self) -> bool:
+        return bool(getattr(settings, "ark_api_key", ""))
+
+    @property
+    def api_key(self) -> str:
+        return getattr(settings, "ark_api_key", "")
+
+    @property
+    def base_url(self) -> str:
+        return (getattr(settings, "ark_api_base", "") or "https://ark.cn-beijing.volces.com/api/v3").rstrip("/")
+
+    @property
+    def default_model(self) -> str:
+        return getattr(settings, "ark_video_model", "") or "doubao-seedance-2-0-mini-260615"
+
+    def _headers(self) -> dict[str, str]:
+        return {
+            "Authorization": f"Bearer {self.api_key}",
+            "Content-Type": "application/json",
+        }
+
+    async def create_video_task(
+        self,
+        *,
+        content: list[dict[str, Any]],
+        model: str | None = None,
+        resolution: str = "480p",
+        ratio: str = "16:9",
+        duration: int = 5,
+        watermark: bool = True,
+        generate_audio: bool = True,
+    ) -> dict[str, Any]:
+        if not self.is_configured:
+            raise RuntimeError("火山方舟 ARK_API_KEY 未配置")
+        payload = {
+            "model": model or self.default_model,
+            "content": content,
+            "resolution": resolution,
+            "ratio": ratio,
+            "duration": duration,
+            "watermark": watermark,
+            "generate_audio": generate_audio,
+        }
+        async with httpx.AsyncClient(timeout=httpx.Timeout(60.0, connect=10.0)) as client:
+            resp = await client.post(
+                f"{self.base_url}/contents/generations/tasks",
+                headers=self._headers(),
+                json=payload,
+            )
+        if resp.status_code >= 400:
+            raise RuntimeError(f"火山方舟创建视频任务返回 {resp.status_code}: {resp.text[:500]}")
+        data = resp.json()
+        task_id = data.get("id") or data.get("task_id") or data.get("data", {}).get("id") or data.get("data", {}).get("task_id")
+        if not task_id:
+            raise RuntimeError(f"火山方舟未返回任务 ID: {json.dumps(data, ensure_ascii=False)[:500]}")
+        return {"task_id": task_id, "raw": data, "payload": payload}
+
+    async def get_video_task(self, task_id: str) -> dict[str, Any]:
+        if not self.is_configured:
+            raise RuntimeError("火山方舟 ARK_API_KEY 未配置")
+        async with httpx.AsyncClient(timeout=httpx.Timeout(30.0, connect=10.0)) as client:
+            resp = await client.get(
+                f"{self.base_url}/contents/generations/tasks/{task_id}",
+                headers=self._headers(),
+            )
+        if resp.status_code >= 400:
+            raise RuntimeError(f"火山方舟查询视频任务返回 {resp.status_code}: {resp.text[:500]}")
+        return resp.json()
+
+    @staticmethod
+    def extract_video_url(data: dict[str, Any]) -> str:
+        """兼容 SDK/REST 常见返回结构，递归找 video_url/url。"""
+        def walk(value: Any) -> str:
+            if isinstance(value, dict):
+                for key in ("video_url", "videoUrl"):
+                    if isinstance(value.get(key), str) and value[key]:
+                        return value[key]
+                if isinstance(value.get("url"), str) and re.search(r"\.(mp4|mov|webm)(\?|$)", value["url"], re.I):
+                    return value["url"]
+                for child in value.values():
+                    found = walk(child)
+                    if found:
+                        return found
+            elif isinstance(value, list):
+                for item in value:
+                    found = walk(item)
+                    if found:
+                        return found
+            return ""
+
+        return walk(data)
+
+    @staticmethod
+    def task_status(data: dict[str, Any]) -> str:
+        return str(data.get("status") or data.get("data", {}).get("status") or "").lower()
+
+
 # 全局单例
 llm_client = LLMClient()
 vision_client = VisionClient()
 image_gen_client = ImageGenClient()
 voice_design_client = MiniMaxVoiceDesignClient()
+ark_video_client = ArkVideoClient()

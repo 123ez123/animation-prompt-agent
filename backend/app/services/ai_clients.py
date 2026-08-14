@@ -333,7 +333,86 @@ class ImageGenClient:
             Path(save_path).write_bytes(resp.content)
 
 
+class MiniMaxVoiceDesignClient:
+    """MiniMax 音色设计 API。
+
+    官方 voice_design 接口返回 trial_audio 的 hex 字符串，不是下载链接。
+    调用方需要把 hex 解码成音频二进制后再保存到资产库。
+    """
+
+    @property
+    def is_configured(self) -> bool:
+        return bool(getattr(settings, "minimax_api_key", ""))
+
+    @property
+    def base_url(self) -> str:
+        return (getattr(settings, "minimax_api_base", "") or "https://api.minimaxi.com").rstrip("/")
+
+    @property
+    def api_key(self) -> str:
+        return getattr(settings, "minimax_api_key", "")
+
+    async def design_voice(
+        self,
+        *,
+        prompt: str,
+        preview_text: str,
+        voice_id: str = "",
+        aigc_watermark: bool = False,
+    ) -> dict[str, Any]:
+        if not self.is_configured:
+            raise RuntimeError("MiniMax API Key 未配置，请先在设置或 .env 中配置")
+        payload: dict[str, Any] = {
+            "prompt": prompt,
+            "preview_text": preview_text,
+            "aigc_watermark": aigc_watermark,
+        }
+        if voice_id:
+            payload["voice_id"] = voice_id
+        headers = {
+            "Authorization": f"Bearer {self.api_key}",
+            "Content-Type": "application/json",
+        }
+        async with httpx.AsyncClient(timeout=httpx.Timeout(90.0, connect=10.0)) as client:
+            resp = await client.post(f"{self.base_url}/v1/voice_design", headers=headers, json=payload)
+        if resp.status_code >= 400:
+            raise RuntimeError(f"MiniMax 音色设计返回 {resp.status_code}: {resp.text[:500]}")
+        data = resp.json()
+        base_resp = data.get("base_resp") or {}
+        status_code = base_resp.get("status_code", 0)
+        if status_code not in (0, "0", None):
+            raise RuntimeError(f"MiniMax 音色设计失败: {base_resp.get('status_msg') or data}")
+        if not data.get("trial_audio"):
+            raise RuntimeError("MiniMax 未返回 trial_audio 音频数据")
+        return data
+
+    @staticmethod
+    def decode_trial_audio(trial_audio: str) -> bytes:
+        """把 MiniMax 返回的 hex 音频转成二进制。"""
+        compact = "".join(str(trial_audio or "").split())
+        if not compact:
+            raise ValueError("trial_audio 为空")
+        try:
+            return bytes.fromhex(compact)
+        except ValueError as exc:
+            raise ValueError("trial_audio 不是有效的 hex 编码") from exc
+
+    @staticmethod
+    def audio_extension(audio: bytes) -> str:
+        """根据文件头判断扩展名；MiniMax 常见返回为 MP3。"""
+        if audio.startswith(b"RIFF") and audio[8:12] == b"WAVE":
+            return ".wav"
+        if audio.startswith(b"ID3") or audio[:2] in (b"\xff\xfb", b"\xff\xf3", b"\xff\xf2"):
+            return ".mp3"
+        if audio.startswith(b"OggS"):
+            return ".ogg"
+        if audio.startswith(b"fLaC"):
+            return ".flac"
+        return ".mp3"
+
+
 # 全局单例
 llm_client = LLMClient()
 vision_client = VisionClient()
 image_gen_client = ImageGenClient()
+voice_design_client = MiniMaxVoiceDesignClient()

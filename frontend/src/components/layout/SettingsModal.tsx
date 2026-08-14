@@ -1,6 +1,6 @@
 import { useEffect, useState } from "react";
 import { Modal, Form, Input, Button, App, Spin, Divider, Typography, Tag } from "antd";
-import { SettingOutlined, EditOutlined, RobotOutlined, EyeOutlined, PictureOutlined, SafetyCertificateOutlined, CheckCircleFilled, CloseCircleFilled } from "@ant-design/icons";
+import { AudioOutlined, SettingOutlined, EditOutlined, RobotOutlined, EyeOutlined, PictureOutlined, SafetyCertificateOutlined, CheckCircleFilled, CloseCircleFilled } from "@ant-design/icons";
 import { getSettings, updateSettings, getServiceStatus, AppSettings } from "../../api/client";
 import { useNavigate } from "react-router-dom";
 
@@ -15,7 +15,7 @@ export default function SettingsModal({ open, onClose }: Props) {
   const [form] = Form.useForm<AppSettings>();
   const [loading, setLoading] = useState(false);
   const [fetching, setFetching] = useState(false);
-  const [status, setStatus] = useState<{ llm_ready: boolean; vision_ready: boolean; image_ready: boolean } | null>(null);
+  const [status, setStatus] = useState<{ llm_ready: boolean; vision_ready: boolean; image_ready: boolean; voice_ready: boolean } | null>(null);
   const { message } = App.useApp();
   const navigate = useNavigate();
 
@@ -170,6 +170,21 @@ export default function SettingsModal({ open, onClose }: Props) {
             <div style={{ fontSize: 11, color: "#546072", marginTop: -8, marginBottom: 8 }}>
               💡 可选端点：全能图片V2 (最便宜) | 全能图片PRO | 悠船v7 (MJ风格) | GPT Image 2 | Seedream v5
             </div>
+          </div>
+
+          {/* ── MiniMax 音色设计 ── */}
+          <div style={{ background: "#141920", borderRadius: 8, padding: "12px 16px", marginBottom: 12, border: "1px solid #1e293b" }}>
+            <Text strong style={{ color: "#70a7ff", fontSize: 14 }}>
+              <AudioOutlined /> MiniMax（角色音色设计）
+              {status && statusBadge(status.voice_ready, "可选")}
+            </Text>
+            <div style={{ color: "#546072", fontSize: 11, marginTop: 2, marginBottom: 4 }}>
+              根据角色音色描述生成试听音频，直接写入 V01/V02 声音资产。
+            </div>
+            {apiKeyField("minimax_api_key", "API Key", "输入 MiniMax API Key...")}
+            <Form.Item label="API 地址" name="minimax_api_base">
+              <Input placeholder="https://api.minimaxi.com" />
+            </Form.Item>
           </div>
 
           {/* ── Skill 文档入口 ── */}

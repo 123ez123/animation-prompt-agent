@@ -45,6 +45,25 @@ export const uploadAssetImage = (pid: string, aid: string, file: File) => {
     })
     .then((r) => r.data);
 };
+export const uploadAssetFile = (
+  pid: string,
+  aid: string,
+  file: File,
+  metadata?: { source?: string; provider?: string; importMethod?: string }
+) => {
+  const fd = new FormData();
+  fd.append("file", file);
+  return api
+    .post(`/projects/${pid}/assets/${aid}/file`, fd, {
+      headers: {
+        "X-Filename": encodeURIComponent(file.name),
+        ...(metadata?.source ? { "X-Asset-Source": metadata.source } : {}),
+        ...(metadata?.provider ? { "X-Asset-Provider": metadata.provider } : {}),
+        ...(metadata?.importMethod ? { "X-Import-Method": metadata.importMethod } : {}),
+      },
+    })
+    .then((r) => r.data);
+};
 export const markAssetNone = (pid: string, aid: string) =>
   api.post(`/projects/${pid}/assets/${aid}/none`).then((r) => r.data);
 export const generateAssetImage = (pid: string, aid: string, prompt?: string) =>
@@ -54,6 +73,11 @@ export const createStateAsset = (
   aid: string,
   body: { state_name: string; state_changes: string; name?: string }
 ) => api.post(`/projects/${pid}/assets/${aid}/state`, body).then((r) => r.data);
+export const generateAssetVoiceDesign = (
+  pid: string,
+  aid: string,
+  body?: { prompt?: string; preview_text?: string }
+) => api.post(`/projects/${pid}/assets/${aid}/voice-design`, body || {}).then((r) => r.data);
 
 // ── AI ──
 export const analyzeScript = (pid: string) =>
@@ -129,6 +153,8 @@ export interface AppSettings {
   image_endpoint: string;
   image_to_image_endpoint: string;
   image_to_image_alt_endpoint: string;
+  minimax_api_key: string;
+  minimax_api_base: string;
   asset_gen_style: string;
   asset_gen_system_prompt: string;
 }
@@ -145,6 +171,7 @@ export const getServiceStatus = () =>
     llm_ready: boolean;
     vision_ready: boolean;
     image_ready: boolean;
+    voice_ready: boolean;
   }>);
 
 // ── Agent 对话 ──

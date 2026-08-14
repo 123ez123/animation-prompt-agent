@@ -68,7 +68,7 @@ def _normalize_state_asset_bases(assets: list[dict]) -> None:
 # ═══════════════════════════════════════════════════════
 
 ASSET_TYPE_CN: dict[str, str] = {
-    "character": "角色", "location": "场景", "prop": "道具", "vehicle": "载具",
+    "character": "角色", "location": "场景", "prop": "道具", "vehicle": "载具", "sound": "声音",
 }
 
 
@@ -154,6 +154,28 @@ def _build_batch_multimodal_prompt(
                 seen_aids.add(aid)
                 all_asset_ids.append(aid)
 
+    # ── 预读取资产图并建立 @imageN 标签；角色音色建立 @voiceN 标签 ──
+    image_refs: list[tuple[str, str, str, str]] = []  # (aid, tag, type_cn, data_uri)
+    image_tag_by_aid: dict[str, str] = {}
+    voice_tag_by_aid: dict[str, str] = {}
+    for aid in all_asset_ids:
+        a = asset_map.get(aid)
+        if not a:
+            continue
+        if a.get("type") == "sound" and a.get("sound_kind") == "voice":
+            voice_tag_by_aid[aid] = f"@voice{len(voice_tag_by_aid) + 1}"
+            continue
+        if not a.get("path"):
+            continue
+        data_uri = _asset_to_data_uri(pid, a)
+        if not data_uri:
+            continue
+        tag = f"@image{len(image_refs) + 1}"
+        atype = a.get("type", "other")
+        type_cn = ASSET_TYPE_CN.get(atype, "资产")
+        image_refs.append((aid, tag, type_cn, data_uri))
+        image_tag_by_aid[aid] = tag
+
     # ── 资产文字清单 ──
     asset_text_lines: list[str] = []
     for aid in all_asset_ids:
@@ -164,9 +186,20 @@ def _build_batch_multimodal_prompt(
         type_cn = ASSET_TYPE_CN.get(atype, "资产")
         name = a.get("name", aid)
         line = f"@资产 {name} [{type_cn}] id={aid}"
+        if image_tag_by_aid.get(aid):
+            line += f"；参考图={image_tag_by_aid[aid]}"
+        if voice_tag_by_aid.get(aid):
+            line += f"；角色音色={voice_tag_by_aid[aid]}"
         if a.get("notes"):
             line += f" — {a['notes']}"
-        line += " 📎有参考图" if a.get("path") else " (文字描述，无参考图)"
+        if a.get("type") == "sound" and a.get("voice_profile"):
+            line += f"；voice_profile={a.get('voice_profile')}"
+        if a.get("type") == "sound" and a.get("sample_text"):
+            line += f"；sample_text={a.get('sample_text')}"
+        if a.get("type") == "sound":
+            line += "；音色资料=已上传音频样本" if a.get("path") else "；音色资料=文字描述，待上传音频样本"
+        else:
+            line += " 📎有参考图" if a.get("path") else " (文字描述，无参考图)"
         asset_text_lines.append(line)
 
     asset_text_block = "\n".join(f"- {l}" for l in asset_text_lines) if asset_text_lines else "（无）"
@@ -192,7 +225,8 @@ def _build_batch_multimodal_prompt(
         for aid in seg_aids:
             a = asset_map.get(aid)
             if a:
-                seg_asset_names.append(f"@资产 {a.get('name', aid)}")
+                tag = image_tag_by_aid.get(aid) or voice_tag_by_aid.get(aid) or "无参考图"
+                seg_asset_names.append(f"@资产 {a.get('name', aid)}({tag})")
         asset_refs = "、".join(seg_asset_names) if seg_asset_names else "（无）"
 
         block = f"""### 分段 {i+1}/{total}：{seg_id}
@@ -230,19 +264,12 @@ def _build_batch_multimodal_prompt(
     ]
 
     # ── 嵌入全部资产图片（每张图只传一次）──
-    for aid in all_asset_ids:
-        a = asset_map.get(aid)
-        if not a or not a.get("path"):
-            continue
-        data_uri = _asset_to_data_uri(pid, a)
-        if not data_uri:
-            continue
+    for aid, tag, type_cn, data_uri in image_refs:
+        a = asset_map.get(aid) or {}
         name = a.get("name", aid)
-        atype = a.get("type", "other")
-        type_cn = ASSET_TYPE_CN.get(atype, "资产")
         user_content.append({
             "type": "text",
-            "text": f"📷 @资产「{name}」({type_cn}) 参考图：",
+            "text": f"📷 {tag} = @资产「{name}」({type_cn}) 参考图：",
         })
         user_content.append({
             "type": "image_url",
@@ -263,7 +290,12 @@ def _build_batch_multimodal_prompt(
 （以此类推，共 {total} 个分段）
 
 要求：
-- 结合参考图的视觉特征，用 @资产名 标注各资产的关键视觉描述
+- 每段必须包含“当前参考素材”区块，逐条写清本段使用的 @imageN 与 @资产名，例如“@image1 @资产林夏：红发、金黄色上衣，锁定脸型和体型比例”
+- 如果本段有角色对白，必须在“当前参考素材”区块写入该角色的 @voiceN 音色资产，例如“@voice1 @资产林夏音色：清亮但克制的少女声线，锁定音色、语速和情绪尺度”
+- 结合参考图的视觉特征，用 @imageN + @资产名 标注各资产的关键视觉描述；不要把多个角色共用同一个 @imageN
+- 三人以上、多人同房间、正反打、桌边对坐、门窗/桌椅/杯子等位置关系必须包含“GEO 空间图”区块，写清画面左/右、门/窗/桌/椅地标、角色坐站位置、朝向、距离和道具移动路径
+- 同一物理房间的连续分段必须重复或明确更新 GEO 空间图，禁止只写“延续上一段”
+- 输出设置不得臆造界面没有提供的帧率、分辨率或编码参数；未提供时只写“使用平台当前设置/最高可用原生分辨率”，不要写 24fps、25fps、30fps 等具体帧率
 - 不要输出思考过程、分析或解释
 - 严格使用 ========== segment_id ========== 作为分隔标记"""
     user_content.append({"type": "text", "text": instruction})
@@ -302,6 +334,27 @@ def _build_single_multimodal_prompt(
         nxt = segments[current_idx + 1]
         next_text = f"后段 {nxt.get('segment_id', '')}：{nxt.get('original_script_text', '')}"
 
+    image_refs: list[tuple[str, str, str, str]] = []
+    image_tag_by_aid: dict[str, str] = {}
+    voice_tag_by_aid: dict[str, str] = {}
+    for aid in seg_asset_ids:
+        a = asset_map.get(aid)
+        if not a:
+            continue
+        if a.get("type") == "sound" and a.get("sound_kind") == "voice":
+            voice_tag_by_aid[aid] = f"@voice{len(voice_tag_by_aid) + 1}"
+            continue
+        if not a.get("path"):
+            continue
+        data_uri = _asset_to_data_uri(pid, a)
+        if not data_uri:
+            continue
+        tag = f"@image{len(image_refs) + 1}"
+        atype = a.get("type", "other")
+        type_cn = ASSET_TYPE_CN.get(atype, "资产")
+        image_refs.append((aid, tag, type_cn, data_uri))
+        image_tag_by_aid[aid] = tag
+
     asset_text_lines: list[str] = []
     for aid in seg_asset_ids:
         a = asset_map.get(aid)
@@ -311,9 +364,20 @@ def _build_single_multimodal_prompt(
         type_cn = ASSET_TYPE_CN.get(atype, "资产")
         name = a.get("name", aid)
         line = f"@资产 {name} [{type_cn}] id={aid}"
+        if image_tag_by_aid.get(aid):
+            line += f"；参考图={image_tag_by_aid[aid]}"
+        if voice_tag_by_aid.get(aid):
+            line += f"；角色音色={voice_tag_by_aid[aid]}"
         if a.get("notes"):
             line += f" — {a['notes']}"
-        line += " 📎有参考图" if a.get("path") else " (文字描述，无参考图)"
+        if a.get("type") == "sound" and a.get("voice_profile"):
+            line += f"；voice_profile={a.get('voice_profile')}"
+        if a.get("type") == "sound" and a.get("sample_text"):
+            line += f"；sample_text={a.get('sample_text')}"
+        if a.get("type") == "sound":
+            line += "；音色资料=已上传音频样本" if a.get("path") else "；音色资料=文字描述，待上传音频样本"
+        else:
+            line += " 📎有参考图" if a.get("path") else " (文字描述，无参考图)"
         asset_text_lines.append(line)
 
     asset_text_block = "\n".join(f"- {l}" for l in asset_text_lines) if asset_text_lines else "（无）"
@@ -342,19 +406,12 @@ def _build_single_multimodal_prompt(
         {"type": "text", "text": text_context},
     ]
 
-    for aid in seg_asset_ids:
-        a = asset_map.get(aid)
-        if not a or not a.get("path"):
-            continue
-        data_uri = _asset_to_data_uri(pid, a)
-        if not data_uri:
-            continue
+    for aid, tag, type_cn, data_uri in image_refs:
+        a = asset_map.get(aid) or {}
         name = a.get("name", aid)
-        atype = a.get("type", "other")
-        type_cn = ASSET_TYPE_CN.get(atype, "资产")
         user_content.append({
             "type": "text",
-            "text": f"📷 @资产「{name}」({type_cn}) 参考图：",
+            "text": f"📷 {tag} = @资产「{name}」({type_cn}) 参考图：",
         })
         user_content.append({
             "type": "image_url",
@@ -365,7 +422,12 @@ def _build_single_multimodal_prompt(
 请根据以上 Skill 规则、完整剧本、分段信息，以及资产参考图，为当前分段生成视频生成提示词。
 
 要求：
-- 结合参考图的视觉特征，在提示词中用 @资产名 标注各资产的关键视觉描述
+- 必须包含“当前参考素材”区块，逐条写清本段使用的 @imageN 与 @资产名，例如“@image1 @资产林夏：红发、金黄色上衣，锁定脸型和体型比例”
+- 如果本段有角色对白，必须在“当前参考素材”区块写入该角色的 @voiceN 音色资产，例如“@voice1 @资产林夏音色：清亮但克制的少女声线，锁定音色、语速和情绪尺度”
+- 结合参考图的视觉特征，在提示词中用 @imageN + @资产名 标注各资产的关键视觉描述；不要把多个角色共用同一个 @imageN
+- 三人以上、多人同房间、正反打、桌边对坐、门窗/桌椅/杯子等位置关系必须包含“GEO 空间图”区块，写清画面左/右、门/窗/桌/椅地标、角色坐站位置、朝向、距离和道具移动路径
+- 同一物理房间的连续分段必须重复或明确更新 GEO 空间图，禁止只写“延续上一段”
+- 输出设置不得臆造界面没有提供的帧率、分辨率或编码参数；未提供时只写“使用平台当前设置/最高可用原生分辨率”，不要写 24fps、25fps、30fps 等具体帧率
 - 不要输出思考过程、分析或解释——只输出最终提示词文本。"""
     user_content.append({"type": "text", "text": instruction})
 
@@ -373,6 +435,30 @@ def _build_single_multimodal_prompt(
         {"role": "system", "content": skill_text},
         {"role": "user", "content": user_content},
     ]
+
+
+def _messages_without_images(messages: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    """把多模态消息降级成纯文本消息。
+
+    Kimi 多模态不可用时，DeepSeek 不能接收 image_url。这里保留全部文字、
+    @imageN 标签、资产 notes 和空间规则，只移除图片二进制内容。
+    """
+    stripped: list[dict[str, Any]] = []
+    for msg in messages:
+        content = msg.get("content", "")
+        if not isinstance(content, list):
+            stripped.append(dict(msg))
+            continue
+        text_parts: list[str] = []
+        for block in content:
+            if not isinstance(block, dict):
+                continue
+            if block.get("type") == "text":
+                text_parts.append(str(block.get("text", "")))
+            elif block.get("type") == "image_url":
+                text_parts.append("（参考图因多模态服务不可用未能读取；请使用上方资产名称、notes 和空间规则锁定。）")
+        stripped.append({"role": msg.get("role", "user"), "content": "\n".join(text_parts)})
+    return stripped
 
 
 @router.post("/projects/{pid}/ai/analyze")
@@ -459,7 +545,13 @@ async def regenerate_single_prompt(pid: str, body: dict, db: Session = Depends(g
         pid=pid,
     )
 
-    msg = await llm_client.chat(messages, max_tokens=16384, reasoning_effort="low")
+    fallback_text_only = False
+    try:
+        msg = await llm_client.chat(messages, max_tokens=16384, reasoning_effort="low")
+    except Exception as e:
+        logger.warning("单段多模态提示词生成失败，降级为纯文本资产说明生成: %s", e)
+        fallback_text_only = True
+        msg = await llm_client.chat(_messages_without_images(messages), max_tokens=16384, reasoning_effort="low")
 
     cleaned = _clean_prompt_output(msg)
 
@@ -467,10 +559,16 @@ async def regenerate_single_prompt(pid: str, body: dict, db: Session = Depends(g
     if _looks_like_thinking(cleaned) or not cleaned:
         # 复用原多模态消息中的 user content（含分段上下文和资产图片）
         user_content = messages[1]["content"] if len(messages) > 1 else "请为以上分段生成视频提示词。"
-        msg2 = await llm_client.chat([
+        retry_messages = [
             {"role": "system", "content": "你是视频提示词生成器。只输出最终提示词文本，禁止输出思考过程、分析、自我对话或任何解释。不要引用 Skill 规则、不要讨论格式、不要写「用户要求」或「我需要」。直接输出提示词。"},
             {"role": "user", "content": user_content},
-        ], max_tokens=16384, reasoning_effort="low")
+        ]
+        try:
+            msg2 = await llm_client.chat(retry_messages, max_tokens=16384, reasoning_effort="low")
+        except Exception as e:
+            logger.warning("单段严格多模态重试失败，降级为纯文本资产说明生成: %s", e)
+            fallback_text_only = True
+            msg2 = await llm_client.chat(_messages_without_images(retry_messages), max_tokens=16384, reasoning_effort="low")
         cleaned = _clean_prompt_output(msg2)
 
     if not cleaned:
@@ -498,6 +596,7 @@ async def regenerate_single_prompt(pid: str, body: dict, db: Session = Depends(g
         "ok": True,
         "segment_id": segment_id,
         "prompt": new_prompt,
+        "fallback_text_only": fallback_text_only,
     }
 
 
@@ -569,7 +668,9 @@ async def _run_analysis(pid: str, job_id: str, script_text: str):
 - dialogue_sec 按实际台词、语速、打断、拖音、哭笑估算；pause_reaction_sec 给眼神、理解、犹豫、震惊、笑点和情绪落点；action_sec 给准备、起势、接触、结果、余势；camera_transition_sec 给空间建立、读图、运镜、转场；safety_buffer_sec 只保留少量呼吸和口型余量
 - timing_method 必须说明本段为什么是这个秒数，写出对白/反应/动作/镜头中的至少两项依据；不要写“按字数估算”“简单估算”“根据文本长度”
 - forced_split 仅用于超过 {hard_max} 秒上限、模型难以稳定完成、或自然强落点无法合并；为 true 时 split_reason 必须写具体原因；自然分段则 forced_split=false
-- 资产类型仅限 character/location/prop/vehicle；基础资产先列普通/干净/默认状态
+- 资产类型仅限 character/location/prop/vehicle/sound；基础视觉资产先列普通/干净/默认状态
+- 角色只要有对白、旁白、哭笑、喊叫、呼吸声或其他可听表演，就必须为该角色新增角色音色资产：type=sound、sound_kind=voice、character_asset_id=对应角色ID、voice_profile=年龄感/音色质地/语速/情绪尺度/口音或语言特征、sample_text=可用于试音的一句短对白；id 建议 V01、V02
+- 含对白的分段 asset_ids 必须同时引用可见角色资产和对应角色音色资产，例如 C01 与 V01；没有对白但有明显呼吸/哭笑/喊叫时也引用音色资产
 - 同一角色、地点、道具或载具出现任何会影响画面的可见状态变化时，必须新增状态资产，而不是把多个状态混在同一个资产 notes 里；角色状态包括湿身、血迹、伤口、换装、病号服、泳衣、校服、睡衣、制服、战斗服、礼服、防护服、职业装、囚服、妆容/发型变化、年龄阶段变化、战损；场景/道具状态包括修复、破损、发光、雨夜场景、火灾场景、被破坏道具
 - 状态识别必须根据剧本文字里的可见结果推导：如果剧本写住院/手术/病房且角色会入镜，需拆“病号服/住院状态”；写游泳/泳池/海边下水，需拆“泳衣/湿身状态”；写上学/训练/比赛/婚礼/执行任务等，需判断校服、训练服、比赛服、礼服、制服或防护服是否成为当前可见状态
 - 状态资产仍使用原资产 type，并填写 state_variant=true、base_asset_id=主资产ID、state_name=状态名、state_changes=只变化的服装/发型/妆容/部位/材质/污损/天气/损伤；notes 必须说明“同一身份/脸型/体型比例/基础结构/场地几何，只改变指定状态”
@@ -580,7 +681,7 @@ async def _run_analysis(pid: str, job_id: str, script_text: str):
             {"role": "system", "content": f"""你是专业3D动画导演。分析剧本，输出JSON（不要代码块）。
 {compact_rules}
 {reuse_instruction}
-格式: {{"overview":"200-500字总阐述","assets":[{{"id":"C01","type":"character","name":"名","notes":"默认状态描述","state_variant":false,"base_asset_id":"","state_name":"","state_changes":""}},{{"id":"C01_wet","type":"character","name":"名 湿身状态","notes":"同一身份、脸型、体型比例和服装基础结构，只增加湿发、湿衣和水痕","state_variant":true,"base_asset_id":"C01","state_name":"湿身","state_changes":"头发湿贴、衣服吸水变深、皮肤有水珠"}}],"segments":[{{"segment_id":"S01","order":1,"duration":30,"scene":"场景 内/外 日/夜","original_script_text":"原文逐字","beat_goal":"状态变化","starting_state":"起始","ending_beat":"落点","timing_breakdown":{{"dialogue_sec":0,"pause_reaction_sec":0,"action_sec":0,"camera_transition_sec":0,"safety_buffer_sec":0}},"timing_method":"依据","timing_confidence":"medium","director_description":"","director_fields":{{}},"asset_ids":["C01"],"forced_split":false,"split_reason":""}}]}}"""},
+格式: {{"overview":"200-500字总阐述","assets":[{{"id":"C01","type":"character","name":"名","notes":"默认状态描述","state_variant":false,"base_asset_id":"","state_name":"","state_changes":""}},{{"id":"V01","type":"sound","name":"名 音色","notes":"角色音色资产，用于该角色所有对白和可听表演","status":"","path":"","sound_kind":"voice","character_asset_id":"C01","voice_profile":"清亮但克制的少女声线，中速，情绪爆发时略带气声","sample_text":"你把杯子推过来。"}},{{"id":"C01_wet","type":"character","name":"名 湿身状态","notes":"同一身份、脸型、体型比例和服装基础结构，只增加湿发、湿衣和水痕","state_variant":true,"base_asset_id":"C01","state_name":"湿身","state_changes":"头发湿贴、衣服吸水变深、皮肤有水珠"}}],"segments":[{{"segment_id":"S01","order":1,"duration":30,"scene":"场景 内/外 日/夜","original_script_text":"原文逐字","beat_goal":"状态变化","starting_state":"起始","ending_beat":"落点","timing_breakdown":{{"dialogue_sec":0,"pause_reaction_sec":0,"action_sec":0,"camera_transition_sec":0,"safety_buffer_sec":0}},"timing_method":"依据","timing_confidence":"medium","director_description":"","director_fields":{{}},"asset_ids":["C01","V01"],"forced_split":false,"split_reason":""}}]}}"""},
             {"role": "user", "content": script_text},
         ]
 
@@ -811,7 +912,13 @@ async def _run_prompt_generation(pid: str, job_id: str, episode_data: dict):
             pid=pid,
         )
 
-        raw = await llm_client.chat(messages, max_tokens=16384, reasoning_effort="low")
+        fallback_text_only = False
+        try:
+            raw = await llm_client.chat(messages, max_tokens=16384, reasoning_effort="low")
+        except Exception as e:
+            logger.warning("批量多模态提示词生成失败，降级为纯文本资产说明生成: %s", e)
+            fallback_text_only = True
+            raw = await llm_client.chat(_messages_without_images(messages), max_tokens=16384, reasoning_effort="low")
         cleaned = _clean_prompt_output(raw)
 
         # 检测思考泄漏 → 重试
@@ -866,6 +973,7 @@ async def _run_prompt_generation(pid: str, job_id: str, episode_data: dict):
             job.result = json.dumps({
                 "count": ok_count, "total": total, "progress": total,
                 "stage": "done",
+                "fallback_text_only": fallback_text_only,
                 "skipped": [{"segment_id": p["segment_id"], "reason": p.get("_reason", "")} for p in skipped],
             }, ensure_ascii=False)
         db.commit()

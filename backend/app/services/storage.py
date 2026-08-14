@@ -5,7 +5,7 @@ import re
 from pathlib import Path
 
 from ..config import settings
-from ..validators import ASSET_FOLDERS, ALLOWED_IMAGE_EXTENSIONS, safe_name
+from ..validators import ASSET_FOLDERS, ALLOWED_AUDIO_EXTENSIONS, ALLOWED_IMAGE_EXTENSIONS, safe_name
 
 
 def project_data_dir(project_id: str) -> Path:
@@ -22,7 +22,11 @@ def storyboard_dir(project_id: str) -> Path:
 
 def asset_disk_path(project_id: str, asset: dict, original_name: str) -> tuple[Path, str]:
     extension = Path(original_name).suffix.lower()
-    if extension not in ALLOWED_IMAGE_EXTENSIONS:
+    asset_type = asset.get("type")
+    allowed = ALLOWED_AUDIO_EXTENSIONS if asset_type == "sound" else ALLOWED_IMAGE_EXTENSIONS
+    if extension not in allowed:
+        if asset_type == "sound":
+            raise ValueError("声音资产只支持 MP3、WAV、M4A、AAC、OGG 或 FLAC")
         raise ValueError("只支持 PNG、JPG、JPEG 或 WEBP 图片")
     folder = ASSET_FOLDERS.get(asset.get("type"))
     if not folder:

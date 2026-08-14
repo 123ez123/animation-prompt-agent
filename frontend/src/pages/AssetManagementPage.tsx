@@ -16,14 +16,16 @@ import {
   Modal,
   Divider,
 } from "antd";
-import { InboxOutlined, PictureOutlined, CheckCircleOutlined, CloseCircleOutlined, RobotOutlined, ZoomInOutlined } from "@ant-design/icons";
+import { AudioOutlined, DownloadOutlined, InboxOutlined, PictureOutlined, CheckCircleOutlined, CloseCircleOutlined, RobotOutlined, ZoomInOutlined } from "@ant-design/icons";
 import {
   getProject,
   getDocument,
   saveDocument,
   listAssets,
+  uploadAssetFile,
   uploadAssetImage,
   markAssetNone,
+  generateAssetVoiceDesign,
   generateAssetImage,
   createStateAsset,
 } from "../api/client";
@@ -53,6 +55,15 @@ interface AssetItem {
   source_project_id?: string;
   source_episode_id?: string;
   storage?: "local" | "cloud" | string;
+  sound_kind?: string;
+  character_asset_id?: string;
+  voice_profile?: string;
+  sample_text?: string;
+  provider?: string;
+  source_app?: string;
+  import_method?: string;
+  provider_voice_id?: string;
+  voice_design_prompt?: string;
 }
 
 const TYPE_CONFIG: Record<string, { label: string; color: string; bg: string }> = {
@@ -60,6 +71,15 @@ const TYPE_CONFIG: Record<string, { label: string; color: string; bg: string }> 
   location:  { label: "场景", color: "var(--color-location)", bg: "var(--color-location-soft)" },
   prop:      { label: "道具", color: "var(--color-prop)", bg: "var(--color-prop-soft)" },
   vehicle:   { label: "载具", color: "var(--color-vehicle)", bg: "var(--color-vehicle-soft)" },
+  sound:     { label: "声音", color: "var(--color-sound)", bg: "var(--color-sound-soft)" },
+};
+
+const SOURCE_LABELS: Record<string, string> = {
+  minimax_audio_web: "MiniMax Audio 网页端",
+  minimax_web: "MiniMax Audio 网页端",
+  minimax_voice_design_api: "MiniMax 音色设计 API",
+  minimax_api: "MiniMax 音色设计 API",
+  manual: "手动上传",
 };
 
 export default function AssetManagementPage() {
@@ -99,11 +119,18 @@ export default function AssetManagementPage() {
 
   const handleUpload = async (aid: string, file: File) => {
     try {
-      const res = await uploadAssetImage(pid!, aid, file);
+      const asset = assets.find((a) => a.id === aid);
+      const res = asset?.type === "sound"
+        ? await uploadAssetFile(pid!, aid, file, {
+            source: "minimax_audio_web",
+            provider: "minimax_web",
+            importMethod: "manual_download_upload",
+          })
+        : await uploadAssetImage(pid!, aid, file);
       setAssets((prev) =>
         prev.map((a) => (a.id === aid ? { ...a, ...res.asset } : a))
       );
-      message.success(`${aid} 图片已上传`);
+      message.success(`${aid} ${asset?.type === "sound" ? "音频" : "图片"}已上传`);
     } catch (e: any) {
       message.error(`上传失败: ${e?.response?.data?.detail || e.message}`);
     }
@@ -122,8 +149,12 @@ export default function AssetManagementPage() {
   };
 
   const [genLoading, setGenLoading] = useState<Record<string, boolean>>({});
+  const [voiceLoading, setVoiceLoading] = useState<Record<string, boolean>>({});
   const [viewAsset, setViewAsset] = useState<AssetItem | null>(null);
   const [editPrompt, setEditPrompt] = useState("");
+  const [voiceEditAsset, setVoiceEditAsset] = useState<AssetItem | null>(null);
+  const [voicePrompt, setVoicePrompt] = useState("");
+  const [voicePreviewText, setVoicePreviewText] = useState("");
   const [stateBaseAsset, setStateBaseAsset] = useState<AssetItem | null>(null);
   const [stateName, setStateName] = useState("");
   const [stateChanges, setStateChanges] = useState("");
@@ -158,6 +189,44 @@ export default function AssetManagementPage() {
     } finally {
       setGenLoading((prev) => ({ ...prev, [aid]: false }));
     }
+  };
+
+  const handleGenerateVoiceDesign = async (asset: AssetItem) => {
+    const prompt = (voicePrompt || asset.voice_profile || asset.notes || "").trim();
+    const previewText = (voicePreviewText || asset.sample_text || "你好，我在这里。").trim();
+    if (!prompt) {
+      message.warning("这个音色资产缺少 voice_profile 或 notes，先补一句音色描述");
+      return;
+    }
+    setVoiceLoading((prev) => ({ ...prev, [asset.id]: true }));
+    try {
+      const res = await generateAssetVoiceDesign(pid!, asset.id, {
+        prompt,
+        preview_text: previewText,
+      });
+      const mergedAsset = {
+        ...asset,
+        ...res.asset,
+        voice_profile: res.asset?.voice_profile || prompt,
+        voice_design_prompt: res.asset?.voice_design_prompt || prompt,
+        sample_text: res.asset?.sample_text || previewText,
+      };
+      setAssets((prev) => prev.map((a) => (a.id === asset.id ? { ...a, ...mergedAsset } : a)));
+      setVoiceEditAsset((prev) => (prev?.id === asset.id ? { ...prev, ...mergedAsset } : prev));
+      setVoicePrompt((res.asset?.voice_design_prompt || res.asset?.voice_profile || prompt) as string);
+      setVoicePreviewText((res.asset?.sample_text || previewText) as string);
+      message.success(`${asset.id} MiniMax 音色样本已生成并写入资产库`);
+    } catch (e: any) {
+      message.error(e?.response?.data?.detail || e?.message || "MiniMax 音色生成失败");
+    } finally {
+      setVoiceLoading((prev) => ({ ...prev, [asset.id]: false }));
+    }
+  };
+
+  const openVoiceEditor = (asset: AssetItem) => {
+    setVoiceEditAsset(asset);
+    setVoicePrompt(asset.voice_design_prompt || asset.voice_profile || asset.notes || "");
+    setVoicePreviewText(asset.sample_text || "你好，我在这里。");
   };
 
   const openStateCreator = (asset: AssetItem) => {
@@ -207,6 +276,15 @@ export default function AssetManagementPage() {
       source_project_id: a.source_project_id || "",
       source_episode_id: a.source_episode_id || "",
       storage: a.storage || "local",
+      sound_kind: a.sound_kind || "",
+      character_asset_id: a.character_asset_id || "",
+      voice_profile: a.voice_profile || "",
+      sample_text: a.sample_text || "",
+      provider: a.provider || "",
+      source_app: a.source_app || "",
+      import_method: a.import_method || "",
+      provider_voice_id: a.provider_voice_id || "",
+      voice_design_prompt: a.voice_design_prompt || "",
     }));
     setEpisodeData(data);
 
@@ -242,6 +320,8 @@ export default function AssetManagementPage() {
         const baseAsset = assets.find((a) => a.id === asset.base_asset_id);
         const isReusedAsset = asset.reuse_status === "reused" || !!asset.reused_from_project_id;
         const isReady = asset.status === "ready" && !!asset.path;
+        const isSoundAsset = asset.type === "sound";
+        const linkedCharacter = assets.find((a) => a.id === asset.character_asset_id);
         return (
         <Card
           key={asset.id}
@@ -295,6 +375,30 @@ export default function AssetManagementPage() {
                 <br />
                 <span>{asset.state_changes || asset.notes || "暂无状态变化说明"}</span>
               </>
+            ) : isSoundAsset ? (
+              <>
+                <span>绑定角色 {asset.character_asset_id || "未绑定"}{linkedCharacter?.name ? ` · ${linkedCharacter.name}` : ""}</span>
+                <br />
+                <span>{asset.voice_profile || asset.notes || "暂无音色描述"}</span>
+                {asset.sample_text && (
+                  <>
+                    <br />
+                    <span>试音句：{asset.sample_text}</span>
+                  </>
+                )}
+                {(asset.source_app || asset.provider) && (
+                  <>
+                    <br />
+                    <span>来源：{SOURCE_LABELS[asset.source_app || asset.provider || ""] || asset.source_app || asset.provider}</span>
+                  </>
+                )}
+                {asset.provider_voice_id && (
+                  <>
+                    <br />
+                    <span>voice_id：{asset.provider_voice_id}</span>
+                  </>
+                )}
+              </>
             ) : (
               <>
                 {isReusedAsset && (
@@ -321,7 +425,20 @@ export default function AssetManagementPage() {
             borderRadius: "var(--radius-sm)",
             overflow: "hidden",
           }}>
-            {(asset.status === "ready" && asset.path) ? (
+            {(asset.status === "ready" && asset.path && isSoundAsset) ? (
+              <div style={{
+                width: "100%",
+                padding: "14px 12px",
+                background: "var(--bg-input)",
+                borderRadius: "var(--radius-sm)",
+                border: "1px solid var(--border-default)",
+                textAlign: "center",
+              }}>
+                <AudioOutlined style={{ color: cfg.color, fontSize: 26, marginBottom: 8 }} />
+                <audio controls src={resolveUrl(asset.path, pid!)} style={{ width: "100%" }} />
+                <Tag color="green" style={{ marginTop: 8 }}>音频已上传</Tag>
+              </div>
+            ) : (asset.status === "ready" && asset.path) ? (
               <div style={{ textAlign: "center", width: "100%", position: "relative" }}>
                 <img
                   src={resolveUrl(asset.path, pid!)}
@@ -377,16 +494,20 @@ export default function AssetManagementPage() {
             ) : (
               <div style={{ width: "100%", textAlign: "center" }}>
                 <Dragger
-                  accept="image/png,image/jpeg,image/webp"
+                  accept={isSoundAsset ? "audio/mpeg,audio/wav,audio/mp4,audio/aac,audio/ogg,audio/flac" : "image/png,image/jpeg,image/webp"}
                   showUploadList={false}
                   customRequest={({ file }) => handleUpload(asset.id, file as File)}
                   style={{ width: "100%", background: "transparent" }}
                 >
                   <p className="ant-upload-drag-icon" style={{ marginBottom: 4 }}>
-                    <InboxOutlined style={{ color: "var(--color-primary)", fontSize: 28 }} />
+                    {isSoundAsset ? (
+                      <AudioOutlined style={{ color: "var(--color-primary)", fontSize: 28 }} />
+                    ) : (
+                      <InboxOutlined style={{ color: "var(--color-primary)", fontSize: 28 }} />
+                    )}
                   </p>
                   <p style={{ color: "var(--text-secondary)", fontSize: 11, margin: 0 }}>
-                    拖入图片或点击上传
+                    {isSoundAsset ? "导入 MiniMax 下载的音色样本" : "拖入图片或点击上传"}
                   </p>
                 </Dragger>
               </div>
@@ -395,18 +516,44 @@ export default function AssetManagementPage() {
 
           {/* Action buttons */}
           <Space style={{ justifyContent: "flex-end", width: "100%", marginTop: "auto" }}>
-            <Tooltip title={isReady ? "已有可用资产，会自动跳过普通生成；只有需要更新时才点这里重生成" : isStateAsset ? "AI 会读取主资产图，用图生图派生当前状态" : "AI 根据资产名称和描述自动生成概念设计图"}>
-              <Button
-                size="small"
-                type="dashed"
-                icon={<RobotOutlined />}
-                loading={genLoading[asset.id]}
-                onClick={() => handleGenerateAsset(asset.id)}
-              >
-                {genLoading[asset.id] ? "生成中…" : isReady ? "重新生成" : isStateAsset ? "派生生成" : "AI 生成"}
-              </Button>
-            </Tooltip>
-            {!isStateAsset && (
+            {isSoundAsset && (
+              <Tooltip title="到 MiniMax 网页端设计音色，下载音频后回到这里导入当前资产">
+                <Button
+                  size="small"
+                  icon={<DownloadOutlined />}
+                  onClick={() => window.open("https://www.minimaxi.com/audio/voice-design", "_blank", "noopener,noreferrer")}
+                >
+                  MiniMax 设计
+                </Button>
+              </Tooltip>
+            )}
+            {isSoundAsset && (
+              <Tooltip title="编辑音色提示词和试听文本，再调用 MiniMax API 覆盖当前声音资产">
+                <Button
+                  size="small"
+                  type="primary"
+                  icon={<AudioOutlined />}
+                  loading={voiceLoading[asset.id]}
+                  onClick={() => openVoiceEditor(asset)}
+                >
+                  编辑音色
+                </Button>
+              </Tooltip>
+            )}
+            {!isSoundAsset && (
+              <Tooltip title={isReady ? "已有可用资产，会自动跳过普通生成；只有需要更新时才点这里重生成" : isStateAsset ? "AI 会读取主资产图，用图生图派生当前状态" : "AI 根据资产名称和描述自动生成概念设计图"}>
+                <Button
+                  size="small"
+                  type="dashed"
+                  icon={<RobotOutlined />}
+                  loading={genLoading[asset.id]}
+                  onClick={() => handleGenerateAsset(asset.id)}
+                >
+                  {genLoading[asset.id] ? "生成中…" : isReady ? "重新生成" : isStateAsset ? "派生生成" : "AI 生成"}
+                </Button>
+              </Tooltip>
+            )}
+            {!isStateAsset && !isSoundAsset && (
               <Button size="small" onClick={() => openStateCreator(asset)}>
                 新增状态
               </Button>
@@ -619,6 +766,76 @@ export default function AssetManagementPage() {
               )}
             </div>
           </div>
+        )}
+      </Modal>
+
+      <Modal
+        title={voiceEditAsset ? `${voiceEditAsset.id} ${voiceEditAsset.name} · 音色设计` : "音色设计"}
+        open={!!voiceEditAsset}
+        onCancel={() => setVoiceEditAsset(null)}
+        width={680}
+        destroyOnClose
+        footer={voiceEditAsset ? (
+          <Space>
+            <Button onClick={() => setVoiceEditAsset(null)}>取消</Button>
+            <Button
+              type="primary"
+              icon={<AudioOutlined />}
+              loading={voiceLoading[voiceEditAsset.id]}
+              disabled={!voicePrompt.trim()}
+              onClick={() => handleGenerateVoiceDesign(voiceEditAsset)}
+            >
+              重新生成并覆盖
+            </Button>
+          </Space>
+        ) : null}
+      >
+        {voiceEditAsset && (
+          <Space direction="vertical" style={{ width: "100%" }} size={12}>
+            {voiceEditAsset.path && (
+              <div style={{
+                padding: 12,
+                background: "var(--bg-input)",
+                borderRadius: "var(--radius-sm)",
+                border: "1px solid var(--border-default)",
+              }}>
+                <Typography.Text strong>当前音色样本</Typography.Text>
+                <audio
+                  controls
+                  key={voiceEditAsset.path}
+                  src={resolveUrl(voiceEditAsset.path, pid!)}
+                  style={{ width: "100%", marginTop: 8 }}
+                />
+              </div>
+            )}
+            <div>
+              <Typography.Text strong>音色提示词</Typography.Text>
+              <Input.TextArea
+                value={voicePrompt}
+                onChange={(e) => setVoicePrompt(e.target.value)}
+                rows={5}
+                placeholder="例如：7岁中国男孩，声音清亮自然，有一点好奇和紧张，不要卡通化，普通话。"
+                style={{ marginTop: 6, lineHeight: 1.7 }}
+              />
+            </div>
+            <div>
+              <Typography.Text strong>试听文本</Typography.Text>
+              <Input.TextArea
+                value={voicePreviewText}
+                onChange={(e) => setVoicePreviewText(e.target.value)}
+                rows={3}
+                maxLength={500}
+                showCount
+                placeholder="内容不重要，主要用于听音色；系统会自动控制在约 3-5 秒。"
+                style={{ marginTop: 6, lineHeight: 1.7 }}
+              />
+            </div>
+            {voiceEditAsset.provider_voice_id && (
+              <Typography.Text type="secondary" style={{ fontSize: 12 }}>
+                voice_id：{voiceEditAsset.provider_voice_id}
+              </Typography.Text>
+            )}
+          </Space>
         )}
       </Modal>
 

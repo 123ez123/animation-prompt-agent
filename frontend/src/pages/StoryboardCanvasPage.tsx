@@ -1614,6 +1614,7 @@ function InnerCanvas({
                     { value: "location", label: "场景" },
                     { value: "prop", label: "道具" },
                     { value: "vehicle", label: "载具" },
+                    { value: "sound", label: "声音" },
                     { value: "other", label: "素材" },
                   ]}
                 />

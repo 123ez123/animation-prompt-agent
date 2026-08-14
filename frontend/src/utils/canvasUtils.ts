@@ -31,6 +31,7 @@ const ROLE_CN: Record<string, string> = {
   location: "场景参考",
   prop: "道具参考",
   vehicle: "载具参考",
+  sound: "角色音色参考",
   other: "素材参考",
   storyboard: "构图参考",
   export: "生成结果参考",

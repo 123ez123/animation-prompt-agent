@@ -98,6 +98,8 @@ async def render_storyboard(pid: str, body: dict, db: Session = Depends(get_db))
     # 构建 asset_id → path 映射
     asset_path_map: dict[str, str] = {}
     for a in assets:
+        if a.get("type") == "sound":
+            continue
         if a.get("id") in seg_asset_ids and a.get("path"):
             asset_path_map[a["id"]] = a["path"]
 
@@ -137,6 +139,8 @@ async def batch_render_storyboard(pid: str, body: dict, db: Session = Depends(ge
     # 构建 asset_id → path 映射
     asset_path_map_global: dict[str, str] = {}
     for a in all_assets:
+        if a.get("type") == "sound":
+            continue
         if a.get("path"):
             asset_path_map_global[a["id"]] = a["path"]
 

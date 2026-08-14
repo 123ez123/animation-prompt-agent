@@ -29,6 +29,8 @@
   --color-prop-soft: rgba(167, 139, 250, 0.12);
   --color-vehicle: #f472b6;
   --color-vehicle-soft: rgba(244, 114, 182, 0.12);
+  --color-sound: #34d399;
+  --color-sound-soft: rgba(52, 211, 153, 0.12);
 
   /* ── 背景层次 (深→浅) ── */
   --bg-app: #0b0e14;
@@ -168,6 +170,7 @@ html, body, #root {
 .card-accent.location::before  { background: var(--color-location); }
 .card-accent.prop::before      { background: var(--color-prop); }
 .card-accent.vehicle::before   { background: var(--color-vehicle); }
+.card-accent.sound::before     { background: var(--color-sound); }
 
 /* Button hover scale */
 .ant-btn:not(.ant-btn-link):not(.ant-btn-text):hover {

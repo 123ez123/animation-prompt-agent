@@ -8,8 +8,15 @@ import inspect
 from pathlib import Path
 
 from backend.app.routers.ai import _normalize_state_asset_bases
-from backend.app.routers.assets import generate_asset_image
+from backend.app.routers.assets import (
+    _normalize_voice_preview_text,
+    generate_asset_image,
+    generate_voice_design_sample,
+    upload_asset_file,
+)
 from backend.app.services.asset_library import normalize_asset_name
+from backend.app.services.ai_clients import MiniMaxVoiceDesignClient
+from backend.app.services.storage import asset_disk_path
 from backend.app.validators import preproduction_errors
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -19,6 +26,9 @@ def test_state_rules_include_costume_and_mother_image_terms() -> None:
     ai_source = (ROOT / "backend/app/routers/ai.py").read_text("utf-8")
     skill_text = (ROOT / "backend/prompts/prompt_skill.md").read_text("utf-8")
     asset_source = inspect.getsource(generate_asset_image)
+    state_source = (ROOT / "backend/app/routers/assets.py").read_text("utf-8")
+    upload_source = inspect.getsource(upload_asset_file)
+    voice_design_source = inspect.getsource(generate_voice_design_sample)
 
     for term in ["病号服", "泳衣", "校服", "睡衣", "制服", "战斗服", "防护服"]:
         assert term in ai_source
@@ -28,6 +38,13 @@ def test_state_rules_include_costume_and_mother_image_terms() -> None:
     assert "禁止状态套状态" in ai_source
     assert "主资产母图" in asset_source
     assert "不得使用任何其他状态变体作为参考" in asset_source
+    assert "声音资产不支持新增状态" in state_source
+    assert "provider" in upload_source
+    assert "source_app" in upload_source
+    assert "import_method" in upload_source
+    assert "minimax_api" in voice_design_source
+    assert "api_voice_design" in voice_design_source
+    assert "provider_voice_id" in voice_design_source
 
 
 def test_state_chain_is_normalized_to_root_base_asset() -> None:
@@ -107,3 +124,92 @@ def test_validator_requires_visible_costume_state_assets() -> None:
     }
     fixed_errors = preproduction_errors(data_with_state, script)
     assert not any("病号服/住院状态" in err for err in fixed_errors)
+
+
+def test_voice_asset_must_bind_to_character_and_uses_sound_folder() -> None:
+    script = "林夏说：你把杯子推过来。"
+    data = {
+        "episode": {"director_overview": "x" * 200, "target_model": "Seedance 2.5"},
+        "analysis": {"estimated_total_duration_sec": 6},
+        "assets": [
+            {"id": "C01", "type": "character", "name": "林夏", "status": "ready", "path": "/files/p/assets/characters/c01.png"},
+            {
+                "id": "V01",
+                "type": "sound",
+                "name": "林夏音色",
+                "status": "ready",
+                "path": "/files/p/assets/sounds/v01.mp3",
+                "sound_kind": "voice",
+                "character_asset_id": "C01",
+                "voice_profile": "清亮但克制的少女声线，中速",
+                "sample_text": "你把杯子推过来。",
+                "provider": "minimax_web",
+                "source_app": "minimax_audio_web",
+                "import_method": "manual_download_upload",
+                "provider_voice_id": "ttv-voice-test",
+                "voice_design_prompt": "清亮但克制的少女声线，中速",
+            },
+        ],
+        "segments": [
+            {
+                "segment_id": "S01",
+                "order": 1,
+                "duration": 6,
+                "scene": "01 病房 内 夜",
+                "original_script_text": script,
+                "beat_goal": "林夏提出请求",
+                "starting_state": "林夏看向杯子",
+                "ending_beat": "她说完后等待回应",
+                "timing_breakdown": {
+                    "dialogue_sec": 2,
+                    "pause_reaction_sec": 1,
+                    "action_sec": 1,
+                    "camera_transition_sec": 1,
+                    "safety_buffer_sec": 1,
+                },
+                "timing_method": "对白约2秒，停顿反应1秒，手部动作1秒，镜头轻微调整1秒并保留1秒缓冲",
+                "timing_confidence": "medium",
+                "asset_ids": ["C01", "V01"],
+                "forced_split": False,
+                "split_reason": "",
+            }
+        ],
+    }
+
+    errors = preproduction_errors(data, script)
+    assert not any("角色音色" in err or "sound_kind" in err or "character_asset_id" in err for err in errors)
+
+    bad_data = {
+        **data,
+        "assets": [
+            data["assets"][0],
+            {**data["assets"][1], "id": "V02", "character_asset_id": ""},
+        ],
+        "segments": [{**data["segments"][0], "asset_ids": ["C01", "V02"]}],
+    }
+    bad_errors = preproduction_errors(bad_data, script)
+    assert any("角色音色资产缺少 character_asset_id" in err for err in bad_errors)
+
+    target, relative = asset_disk_path("p", data["assets"][1], "voice.mp3")
+    assert relative.startswith("assets/sounds/")
+    assert target.name.endswith(".mp3")
+
+
+def test_minimax_trial_audio_hex_decoding_and_extension_detection() -> None:
+    mp3_bytes = b"ID3\x04\x00\x00\x00\x00\x00\x00audio"
+    encoded = mp3_bytes.hex()
+
+    decoded = MiniMaxVoiceDesignClient.decode_trial_audio(encoded)
+
+    assert decoded == mp3_bytes
+    assert MiniMaxVoiceDesignClient.audio_extension(decoded) == ".mp3"
+
+
+def test_voice_preview_text_is_normalized_to_audition_length() -> None:
+    short = _normalize_voice_preview_text("妈妈")
+    long = _normalize_voice_preview_text("这是一段非常非常长的试听文本，主要用于测试系统会不会把试听音频控制在五秒以内。")
+
+    assert len(short) >= 16
+    assert len(short) <= 29
+    assert short.endswith(("。", "！", "？", ".", "!", "?"))
+    assert len(long) <= 29

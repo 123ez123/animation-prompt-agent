@@ -18,7 +18,7 @@ from ..database import get_db
 from ..models import Document, Project
 from ..services.storage import asset_disk_path, project_data_dir, safe_file_path
 from ..services.asset_library import project_series_id, save_assets_to_series_library
-from ..validators import ALLOWED_IMAGE_EXTENSIONS
+from ..validators import ALLOWED_AUDIO_EXTENSIONS, ALLOWED_IMAGE_EXTENSIONS
 
 router = APIRouter(tags=["assets"])
 
@@ -28,6 +28,12 @@ _MIME_MAP = {
     ".jpg": "image/jpeg",
     ".jpeg": "image/jpeg",
     ".webp": "image/webp",
+    ".mp3": "audio/mpeg",
+    ".wav": "audio/wav",
+    ".m4a": "audio/mp4",
+    ".aac": "audio/aac",
+    ".ogg": "audio/ogg",
+    ".flac": "audio/flac",
 }
 
 
@@ -128,10 +134,91 @@ def _is_mechanical_or_nonhuman_character(asset: dict) -> bool:
     return bool(re.search(r"机器人|机甲|机械|履带|无人机|载具|动物|怪物|球形|传感器|外壳", text))
 
 
+def _normalize_voice_preview_text(text: str) -> str:
+    """把 MiniMax 音色试听文本控制在约 3-5 秒。
+
+    MiniMax 音色设计接口没有 duration 参数，只能靠 preview_text 长度控时。
+    这里按普通中文试听语速估算：16-28 个中文字符通常足够听出音色，
+    内容不参与剧情，只用于辨别年龄感、音色质地、气息和情绪尺度。
+    """
+    cleaned = re.sub(r"\s+", "", str(text or "")).strip()
+    neutral = "我刚才听见那个声音了，你也听见了吗？"
+    if not cleaned:
+        cleaned = neutral
+    while len(cleaned) < 16:
+        cleaned += neutral
+    if len(cleaned) > 28:
+        cleaned = cleaned[:28]
+    if cleaned[-1] not in "。！？.!?":
+        cleaned += "。"
+    return cleaned
+
+
 @router.get("/api/projects/{pid}/assets")
 def list_assets(pid: str, db: Session = Depends(get_db)):
     data, _ = _get_episode_data(pid, db)
     return data.get("assets", [])
+
+
+@router.post("/api/projects/{pid}/assets/{aid}/file")
+async def upload_asset_file(
+    pid: str,
+    aid: str,
+    file: UploadFile = File(...),
+    x_filename: str = Header(default="asset.png", alias="X-Filename"),
+    x_asset_source: str = Header(default="", alias="X-Asset-Source"),
+    x_asset_provider: str = Header(default="", alias="X-Asset-Provider"),
+    x_import_method: str = Header(default="", alias="X-Import-Method"),
+    db: Session = Depends(get_db),
+):
+    data, doc = _get_episode_data(pid, db)
+    asset = _find_asset(data, aid)
+    if not asset:
+        raise HTTPException(404, "资产编号不存在")
+
+    content = await file.read()
+    if len(content) > MAX_UPLOAD:
+        raise HTTPException(413, "文件超过 30MB")
+
+    original = x_filename or file.filename or "asset.png"
+    asset_type = asset.get("type", "prop")
+
+    if asset_type == "sound":
+        ext = Path(original).suffix.lower()
+        if ext not in ALLOWED_AUDIO_EXTENSIONS:
+            raise HTTPException(400, "声音资产只支持 MP3、WAV、M4A、AAC、OGG 或 FLAC")
+    else:
+        # Validate image before saving
+        try:
+            Image.open(BytesIO(content)).verify()
+        except Exception:
+            raise HTTPException(400, "上传内容不是有效图片")
+
+    # 计算存储路径（仅用于校验扩展名和路径格式）
+    target, relative = asset_disk_path(pid, asset, original)
+
+    # 通过存储后端保存（本地/云）
+    from ..services.storage_backend import get_storage
+    storage = get_storage()
+    url = await storage.save(pid, relative, content)
+
+    def update_uploaded_asset(a: dict) -> None:
+        patch = {"path": url, "status": "ready", "original_filename": original}
+        if asset_type == "sound":
+            # 中文说明：声音资产常来自 MiniMax 网页端下载，这里只记录来源，
+            # 不做网页抓取或候选卡槽，后续跨集复用时能知道样本从哪里来。
+            patch.update({
+                "provider": x_asset_provider or a.get("provider") or "manual",
+                "source_app": x_asset_source or a.get("source_app") or "",
+                "import_method": x_import_method or a.get("import_method") or "manual_upload",
+            })
+        a.update(patch)
+
+    asset, _ = _atomic_asset_update(pid, aid, update_uploaded_asset, db)
+    latest_data, _ = _get_episode_data(pid, db)
+    _sync_asset_to_library(pid, latest_data, asset, db)
+
+    return {"ok": True, "asset": asset}
 
 
 @router.post("/api/projects/{pid}/assets/{aid}/image")
@@ -142,40 +229,7 @@ async def upload_asset_image(
     x_filename: str = Header(default="asset.png", alias="X-Filename"),
     db: Session = Depends(get_db),
 ):
-    data, doc = _get_episode_data(pid, db)
-    asset = _find_asset(data, aid)
-    if not asset:
-        raise HTTPException(404, "资产编号不存在")
-
-    content = await file.read()
-    if len(content) > MAX_UPLOAD:
-        raise HTTPException(413, "图片超过 30MB")
-
-    original = x_filename or file.filename or "asset.png"
-
-    # Validate image before saving
-    try:
-        Image.open(BytesIO(content)).verify()
-    except Exception:
-        raise HTTPException(400, "上传内容不是有效图片")
-
-    # 计算存储路径（仅用于校验扩展名和路径格式）
-    target, relative = asset_disk_path(pid, asset, original)
-
-    # 通过存储后端保存（本地/云）
-    from ..services.storage_backend import get_storage
-    storage = get_storage()
-    url = await storage.save(pid, relative, content)
-
-    asset, _ = _atomic_asset_update(
-        pid, aid,
-        lambda a: a.update({"path": url, "status": "ready", "original_filename": original}),
-        db,
-    )
-    latest_data, _ = _get_episode_data(pid, db)
-    _sync_asset_to_library(pid, latest_data, asset, db)
-
-    return {"ok": True, "asset": asset}
+    return await upload_asset_file(pid, aid, file, x_filename, "", "", "", db)
 
 
 @router.post("/api/projects/{pid}/assets/{aid}/none")
@@ -188,6 +242,72 @@ def mark_asset_none(pid: str, aid: str, db: Session = Depends(get_db)):
     latest_data, _ = _get_episode_data(pid, db)
     _sync_asset_to_library(pid, latest_data, asset, db)
     return {"ok": True, "asset": asset}
+
+
+@router.post("/api/projects/{pid}/assets/{aid}/voice-design")
+async def generate_voice_design_sample(pid: str, aid: str, body: dict = {}, db: Session = Depends(get_db)):
+    """用 MiniMax 音色设计 API 生成角色音色样本，并直接保存到当前声音资产。"""
+    data, _ = _get_episode_data(pid, db)
+    asset = _find_asset(data, aid)
+    if not asset:
+        raise HTTPException(404, "资产编号不存在")
+    if asset.get("type") != "sound" or asset.get("sound_kind") != "voice":
+        raise HTTPException(400, "只有角色音色声音资产可以调用音色设计")
+
+    prompt = str(body.get("prompt") or asset.get("voice_profile") or asset.get("notes") or "").strip()
+    preview_text = _normalize_voice_preview_text(str(body.get("preview_text") or asset.get("sample_text") or ""))
+    if not prompt:
+        raise HTTPException(400, "音色资产缺少 voice_profile 或 notes，无法设计音色")
+    if not preview_text:
+        raise HTTPException(400, "试听文本不能为空")
+    if len(preview_text) > 500:
+        raise HTTPException(400, "MiniMax preview_text 最多 500 字")
+
+    from ..services.ai_clients import voice_design_client
+    if not voice_design_client.is_configured:
+        raise HTTPException(400, "MiniMax API Key 未配置")
+
+    try:
+        result = await voice_design_client.design_voice(
+            prompt=prompt,
+            preview_text=preview_text,
+            voice_id=str(body.get("voice_id") or ""),
+            aigc_watermark=bool(body.get("aigc_watermark", False)),
+        )
+        audio_bytes = voice_design_client.decode_trial_audio(str(result.get("trial_audio", "")))
+    except Exception as exc:
+        raise HTTPException(502, f"MiniMax 音色设计失败：{exc}") from exc
+
+    ext = voice_design_client.audio_extension(audio_bytes)
+    ts = int(time.time())
+    original = f"{asset.get('name') or aid}_minimax_voice_{ts}{ext}"
+    target, relative = asset_disk_path(pid, asset, original)
+
+    from ..services.storage_backend import get_storage
+    storage = get_storage()
+    url = await storage.save(pid, relative, audio_bytes)
+
+    voice_id = str(result.get("voice_id", "")).strip()
+
+    def update_voice_asset(a: dict) -> None:
+        # 中文说明：这里直接覆盖当前 V01 音色资产，不创建候选卡槽。
+        a.update({
+            "path": url,
+            "status": "ready",
+            "original_filename": original,
+            "provider": "minimax_api",
+            "source_app": "minimax_voice_design_api",
+            "import_method": "api_voice_design",
+            "provider_voice_id": voice_id,
+            "voice_profile": prompt,
+            "voice_design_prompt": prompt,
+            "sample_text": preview_text,
+        })
+
+    asset, _ = _atomic_asset_update(pid, aid, update_voice_asset, db)
+    latest_data, _ = _get_episode_data(pid, db)
+    _sync_asset_to_library(pid, latest_data, asset, db)
+    return {"ok": True, "asset": asset, "voice_id": voice_id}
 
 
 @router.post("/api/projects/{pid}/assets/{aid}/state")
@@ -214,6 +334,8 @@ def create_state_asset(pid: str, aid: str, body: dict, db: Session = Depends(get
             raise HTTPException(404, f"主资产 {aid} 不存在")
         if base.get("base_asset_id"):
             raise HTTPException(400, "不能从状态资产继续派生状态；请选择主资产")
+        if base.get("type") == "sound":
+            raise HTTPException(400, "声音资产不支持新增状态；请直接重新生成或上传新的音色样本")
 
         index = 1
         existing_ids = {str(a.get("id", "")) for a in assets}
@@ -263,6 +385,8 @@ async def generate_asset_image(pid: str, aid: str, body: dict = {}, db: Session 
     from ..services.ai_clients import llm_client, image_gen_client
 
     asset_type = asset.get("type", "prop")
+    if asset_type == "sound":
+        raise HTTPException(400, "角色音色资产不走图片生成；请上传音频样本，后续可接入配音/音色模型")
     type_cn = {"character": "角色", "location": "场景", "prop": "道具", "vehicle": "载具"}.get(asset_type, "资产")
     asset_name = asset.get("name", aid)
     asset_notes = asset.get("notes", "")

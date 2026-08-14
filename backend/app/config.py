@@ -70,6 +70,10 @@ class Settings:
     image_to_image_endpoint: str = _env("IMAGE_TO_IMAGE_ENDPOINT", "rhart-image-n-g31-flash/image-to-image")    # 图生图（默认最便宜）
     image_to_image_alt_endpoint: str = _env("IMAGE_TO_IMAGE_ALT_ENDPOINT", "rhart-image-n-pro/text-to-image")  # 图生图备选（PRO 品质）
 
+    # ── MiniMax 音色设计 ──
+    minimax_api_key: str = _env("MINIMAX_API_KEY", "")
+    minimax_api_base: str = _env("MINIMAX_API_BASE", "https://api.minimaxi.com")
+
     # ── 存储后端 ──
     storage_backend: str = _env("STORAGE_BACKEND", "local")   # "local" | "cos"
     # 腾讯云 COS 配置（仅 storage_backend=cos 时生效）
@@ -95,6 +99,7 @@ _field_names = [
     "vision_api_key", "vision_api_base", "vision_model",
     "image_api_key", "image_api_base",
     "image_endpoint", "image_to_image_endpoint", "image_to_image_alt_endpoint",
+    "minimax_api_key", "minimax_api_base",
     "storage_backend", "cos_secret_id", "cos_secret_key", "cos_bucket", "cos_region",
 ]
 for _k in _field_names:

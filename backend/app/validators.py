@@ -44,8 +44,10 @@ ASSET_FOLDERS = {
     "location": "locations",
     "prop": "props",
     "vehicle": "vehicles",
+    "sound": "sounds",
 }
 ALLOWED_IMAGE_EXTENSIONS = {".png", ".jpg", ".jpeg", ".webp"}
+ALLOWED_AUDIO_EXTENSIONS = {".mp3", ".wav", ".m4a", ".aac", ".ogg", ".flac"}
 
 
 def normalize_text(value: object) -> str:
@@ -113,8 +115,13 @@ def validate_assets(data: dict, errors: list[str], script_text: str = "") -> Non
         if aid in known:
             errors.append(f"资产编号重复：{aid}")
         known[aid] = asset
-        if asset.get("type") not in {"character", "location", "prop", "vehicle"}:
+        if asset.get("type") not in {"character", "location", "prop", "vehicle", "sound"}:
             errors.append(f"{aid} 资产类型无效：{asset.get('type')}")
+        if asset.get("type") == "sound":
+            if asset.get("sound_kind") != "voice":
+                errors.append(f"{aid} 声音资产当前仅支持角色音色 sound_kind=voice")
+            if not str(asset.get("character_asset_id", "")).strip():
+                errors.append(f"{aid} 角色音色资产缺少 character_asset_id")
         status = asset.get("status")
         if status not in {"ready", "none"}:
             errors.append(f"{aid} {asset.get('name', '')} 尚未提供参考图或明确标记为「无资产」")
@@ -129,6 +136,12 @@ def validate_assets(data: dict, errors: list[str], script_text: str = "") -> Non
             if not str(asset.get("state_changes", "")).strip():
                 errors.append(f"{aid} 状态资产缺少 state_changes")
     for aid, asset in known.items():
+        if asset.get("type") == "sound":
+            character_id = str(asset.get("character_asset_id", "")).strip()
+            if character_id and character_id not in known:
+                errors.append(f"{aid} 角色音色绑定了不存在的角色资产：{character_id}")
+            elif character_id and known.get(character_id, {}).get("type") != "character":
+                errors.append(f"{aid} character_asset_id 必须指向 character 资产")
         base_id = str(asset.get("base_asset_id", "")).strip()
         if not base_id:
             continue

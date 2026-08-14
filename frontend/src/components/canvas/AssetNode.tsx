@@ -14,6 +14,7 @@ const KIND_CONFIG: Record<string, { label: string; color: string; bg: string }> 
   location:   { label: "场景", color: "var(--color-location)", bg: "var(--color-location-soft)" },
   prop:       { label: "道具", color: "var(--color-prop)", bg: "var(--color-prop-soft)" },
   vehicle:    { label: "载具", color: "var(--color-vehicle)", bg: "var(--color-vehicle-soft)" },
+  sound:      { label: "声音", color: "var(--color-sound)", bg: "var(--color-sound-soft)" },
   other:      { label: "素材", color: "var(--text-muted)", bg: "rgba(148,163,184,0.10)" },
 };
 

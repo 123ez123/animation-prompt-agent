@@ -51,6 +51,9 @@ class AppSettings(BaseModel):
     image_endpoint: str = "rhart-image-n-g31-flash/text-to-image"           # 文生图（最便宜）
     image_to_image_endpoint: str = "rhart-image-n-g31-flash/image-to-image" # 图生图（最便宜）
     image_to_image_alt_endpoint: str = "rhart-image-n-pro/text-to-image"    # 图生图备选（PRO 品质）
+    # MiniMax 音色设计
+    minimax_api_key: str = ""
+    minimax_api_base: str = "https://api.minimaxi.com"
     # 资产概念图生成
     asset_gen_style: str = "高端 3D 动画电影资产参考图，PBR 材质，电影级布光，真实三维体积，非二维插画"  # 资产概念图默认视觉风格
     asset_gen_system_prompt: str = ASSET_GEN_SYSTEM_PROMPT_V2
@@ -106,11 +109,12 @@ _skill_cache: str | None = None
 
 def _get_service_status() -> dict:
     """返回各服务配置状态。"""
-    from ..services.ai_clients import llm_client, vision_client, image_gen_client
+    from ..services.ai_clients import llm_client, vision_client, image_gen_client, voice_design_client
     return {
         "llm_ready": llm_client.is_configured,
         "vision_ready": vision_client.is_configured,
         "image_ready": image_gen_client.is_configured,
+        "voice_ready": voice_design_client.is_configured,
     }
 
 
@@ -133,6 +137,8 @@ def get_settings() -> AppSettings:
         image_endpoint=saved.get("image_endpoint") or settings.image_endpoint,
         image_to_image_endpoint=saved.get("image_to_image_endpoint") or settings.image_to_image_endpoint,
         image_to_image_alt_endpoint=saved.get("image_to_image_alt_endpoint") or settings.image_to_image_alt_endpoint,
+        minimax_api_key=_mask_key(saved.get("minimax_api_key", "") or settings.minimax_api_key),
+        minimax_api_base=saved.get("minimax_api_base") or settings.minimax_api_base,
         asset_gen_style=saved.get("asset_gen_style") or "高端 3D 动画电影资产参考图，PBR 材质，电影级布光，真实三维体积，非二维插画",
         asset_gen_system_prompt=_asset_prompt_or_builtin(saved.get("asset_gen_system_prompt", "")),
     )
@@ -169,6 +175,8 @@ def update_settings(body: AppSettings) -> AppSettings:
         "image_endpoint": body.image_endpoint,
         "image_to_image_endpoint": body.image_to_image_endpoint,
         "image_to_image_alt_endpoint": body.image_to_image_alt_endpoint,
+        "minimax_api_key": resolve(body.minimax_api_key, "minimax_api_key", settings.minimax_api_key),
+        "minimax_api_base": body.minimax_api_base,
         "asset_gen_style": body.asset_gen_style,
         "asset_gen_system_prompt": body.asset_gen_system_prompt,
     }

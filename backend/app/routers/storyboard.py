@@ -211,9 +211,17 @@ def _asset_to_data_uri(pid: str, asset_rel_path: str) -> str | None:
     安全：使用 resolve() + relative_to() 防止路径遍历攻击。
     性能：超过 2048px 的图片自动缩小。
     """
-    root = project_data_dir(pid).resolve()
+    source_pid = pid
+    relative_path = asset_rel_path
+    if asset_rel_path.startswith("/files/"):
+        rest = asset_rel_path[len("/files/"):]
+        parts = rest.split("/", 1)
+        if len(parts) != 2:
+            return None
+        source_pid, relative_path = parts
+    root = project_data_dir(source_pid).resolve()
     try:
-        full_path = (root / asset_rel_path).resolve()
+        full_path = (root / relative_path).resolve()
         full_path.relative_to(root)
     except (ValueError, OSError):
         return None
@@ -291,7 +299,7 @@ async def _render_image(
                         parts = rest.split("/", 1)
                         if len(parts) == 2:
                             # 安全：resolve + relative_to 防路径遍历
-                            root = project_data_dir(pid).resolve()
+                            root = project_data_dir(parts[0]).resolve()
                             full = (root / parts[1]).resolve()
                             full.relative_to(root)
                             if full.is_file():

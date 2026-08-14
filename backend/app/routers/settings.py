@@ -16,6 +16,21 @@ SKILL_FILE = settings.data_dir / "prompt_skill.md"
 
 _BUILTIN_SKILL = Path(__file__).resolve().parents[3] / "prompts" / "prompt_skill.md"
 
+ASSET_GEN_SYSTEM_PROMPT_V2 = (
+    "ASSET_PROMPT_SYSTEM_V2\n"
+    "你是影视动画资产参考图提示词设计师。请根据资产信息和故事上下文，用中文写一条可直接用于生图的 prompt。\n\n"
+    "硬性总规则：\n"
+    "- 只输出最终 prompt，不要解释，不要代码块，不要编号列表。\n"
+    "- 画面绝对不能出现任何文字、标签、标题、编号、水印、签名、UI、标尺、注释线、箭头或说明框。\n"
+    "- 资产图必须是固定版式的生产参考图，不要做海报、剧照、宣传图或氛围插画。\n"
+    "- 必须是高端 3D 动画电影质感：PBR 材质、真实体积光、全局光照、柔和棚拍或电影级布光、清晰三维体积、可读厚度和真实阴影。\n"
+    "- 禁止二维动画、赛璐璐、扁平插画、漫画线稿、手绘草图、水彩、油画、厚涂概念插画、平面卡通、Q版、贴纸风、低多边形玩具感。\n"
+    "- 锁定故事设定中的身份、比例、材质、时代、职业、环境逻辑和关键道具；不要生成与故事无关的通用 stock 概念图。\n"
+    "- 纯色或极简背景只用于角色、道具、载具参考板；场景资产必须服务故事地点，展示可用于分镜和运镜的空间结构。\n\n"
+    "关键构图要求：\n{type_layout}\n\n"
+    "输出 prompt 必须包含：资产名称、故事功能、固定版式、主体外观/材质/比例、背景要求、灯光要求、禁止文字标签。"
+)
+
 
 class AppSettings(BaseModel):
     # Kimi LLM (primary)
@@ -37,18 +52,8 @@ class AppSettings(BaseModel):
     image_to_image_endpoint: str = "rhart-image-n-g31-flash/image-to-image" # 图生图（最便宜）
     image_to_image_alt_endpoint: str = "rhart-image-n-pro/text-to-image"    # 图生图备选（PRO 品质）
     # 资产概念图生成
-    asset_gen_style: str = "3D 渲染风格"                                    # 资产概念图默认视觉风格
-    asset_gen_system_prompt: str = (
-        "你是专业的动画概念设计师。请根据资产信息，用中文写一条 text-to-image prompt，"
-        "用于生成 {style} 的概念设计图。\n\n"
-        "关键构图要求：\n{type_layout}\n\n"
-        "额外要求：\n"
-        "- 中文提示词，适合 Flux / Kolors 等支持中文的生图模型\n"
-        "- 突出设计细节，材质，比例，氛围\n"
-        "- 纯色或简洁背景（concept art / reference sheet 风格）\n"
-        "- 约 80-150 字\n"
-        "- 只输出提示词文本，不要加引号，代码块或解释"
-    )
+    asset_gen_style: str = "高端 3D 动画电影资产参考图，PBR 材质，电影级布光，真实三维体积，非二维插画"  # 资产概念图默认视觉风格
+    asset_gen_system_prompt: str = ASSET_GEN_SYSTEM_PROMPT_V2
 
 
 def _load_from_file() -> dict:
@@ -69,6 +74,11 @@ def _mask_key(key: str) -> str:
     if key and len(key) > 8:
         return key[:4] + "*" * (len(key) - 8) + key[-4:]
     return key
+
+
+def _asset_prompt_or_builtin(saved_prompt: str = "") -> str:
+    """旧版资产提示词会导致文字标签和排版漂移，自动回退到新版内置模板。"""
+    return saved_prompt if "ASSET_PROMPT_SYSTEM_V2" in saved_prompt else ASSET_GEN_SYSTEM_PROMPT_V2
 
 
 def load_skill_text() -> str:
@@ -123,18 +133,8 @@ def get_settings() -> AppSettings:
         image_endpoint=saved.get("image_endpoint") or settings.image_endpoint,
         image_to_image_endpoint=saved.get("image_to_image_endpoint") or settings.image_to_image_endpoint,
         image_to_image_alt_endpoint=saved.get("image_to_image_alt_endpoint") or settings.image_to_image_alt_endpoint,
-        asset_gen_style=saved.get("asset_gen_style") or "3D 渲染风格",
-        asset_gen_system_prompt=saved.get("asset_gen_system_prompt") or (
-            "你是专业的动画概念设计师。请根据资产信息，用中文写一条 text-to-image prompt，"
-            "用于生成 {style} 的概念设计图。\n\n"
-            "关键构图要求：\n{type_layout}\n\n"
-            "额外要求：\n"
-            "- 中文提示词，适合 Flux / Kolors 等支持中文的生图模型\n"
-            "- 突出设计细节，材质，比例，氛围\n"
-            "- 纯色或简洁背景（concept art / reference sheet 风格）\n"
-            "- 约 80-150 字\n"
-            "- 只输出提示词文本，不要加引号，代码块或解释"
-        ),
+        asset_gen_style=saved.get("asset_gen_style") or "高端 3D 动画电影资产参考图，PBR 材质，电影级布光，真实三维体积，非二维插画",
+        asset_gen_system_prompt=_asset_prompt_or_builtin(saved.get("asset_gen_system_prompt", "")),
     )
 
 

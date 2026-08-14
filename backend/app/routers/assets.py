@@ -5,6 +5,7 @@ import json
 import re
 import threading
 import time
+import base64
 from datetime import datetime
 from io import BytesIO
 from pathlib import Path
@@ -16,11 +17,18 @@ from sqlalchemy.orm import Session
 from ..database import get_db
 from ..models import Document, Project
 from ..services.storage import asset_disk_path, project_data_dir, safe_file_path
+from ..services.asset_library import project_series_id, save_assets_to_series_library
 from ..validators import ALLOWED_IMAGE_EXTENSIONS
 
 router = APIRouter(tags=["assets"])
 
 MAX_UPLOAD = 30 * 1024 * 1024  # 30MB
+_MIME_MAP = {
+    ".png": "image/png",
+    ".jpg": "image/jpeg",
+    ".jpeg": "image/jpeg",
+    ".webp": "image/webp",
+}
 
 
 def _get_episode_data(pid: str, db: Session) -> tuple[dict, Document]:
@@ -32,6 +40,92 @@ def _get_episode_data(pid: str, db: Session) -> tuple[dict, Document]:
 
 def _find_asset(data: dict, asset_id: str) -> dict | None:
     return next((a for a in data.get("assets", []) if a.get("id") == asset_id), None)
+
+
+def _sync_asset_to_library(pid: str, data: dict, asset: dict, db: Session) -> None:
+    """资产变成 ready/none 后同步到本地系列库，供后续集数复用。"""
+    project = db.query(Project).filter_by(id=pid).first()
+    series_id = project_series_id(project, data)
+    prepared = {
+        **asset,
+        "series_id": series_id,
+        "source_project_id": pid,
+        "source_episode_id": data.get("episode", {}).get("episode_id", "EP001"),
+    }
+    save_assets_to_series_library(series_id, [prepared])
+
+
+def _asset_reference_uri(pid: str, asset: dict) -> str:
+    """返回图生图可用的参考图 URI。
+
+    本地存储的 /files/... 对外部生图服务通常不可访问，所以转成 data URI。
+    云存储或公网 http(s) 地址则直接复用。
+    """
+    path = str(asset.get("path", "")).strip()
+    if not path:
+        return ""
+    if path.startswith("http://") or path.startswith("https://") or path.startswith("data:"):
+        return path
+    relative = path
+    if path.startswith("/files/"):
+        rest = path[len("/files/"):]
+        parts = rest.split("/", 1)
+        if len(parts) != 2:
+            return ""
+        # 复用上一集资产时，图片可能属于旧项目 ID；按路径里真实 project_id 读取。
+        source_pid = parts[0] or pid
+        relative = parts[1]
+    else:
+        source_pid = pid
+    full = safe_file_path(source_pid, relative)
+    if not full:
+        return ""
+    mime = _MIME_MAP.get(full.suffix.lower(), "image/png")
+    raw = full.read_bytes()
+    return f"data:{mime};base64,{base64.b64encode(raw).decode()}"
+
+
+def _asset_story_context(data: dict, aid: str, limit: int = 1200) -> str:
+    """提取引用该资产的剧本上下文，用于让场景/角色资产贴合故事。"""
+    chunks: list[str] = []
+    for segment in data.get("segments", []):
+        if aid not in set(map(str, segment.get("asset_ids", []))):
+            continue
+        scene = str(segment.get("scene", "")).strip()
+        goal = str(segment.get("beat_goal", "")).strip()
+        text = str(segment.get("original_script_text", "")).strip()
+        line = f"{segment.get('segment_id', '')}｜{scene}｜{goal}｜{text}"
+        chunks.append(line)
+    joined = "\n".join(chunks)
+    return joined[:limit]
+
+
+def _default_asset_prompt_system() -> str:
+    from ..routers.settings import ASSET_GEN_SYSTEM_PROMPT_V2
+    return ASSET_GEN_SYSTEM_PROMPT_V2
+
+
+def _soften_image_safety_terms(prompt: str) -> str:
+    """把容易触发图片服务安全审核的受伤词，降为动画资产可接受的表面痕迹。"""
+    replacements = {
+        "血迹": "红色擦痕",
+        "血痕": "红色擦痕",
+        "血水": "红色水痕",
+        "流血": "出现红色擦伤痕迹",
+        "少量血": "少量红色擦痕",
+        "伤口": "擦伤痕迹",
+        "被划伤": "出现擦伤痕迹",
+    }
+    softened = prompt
+    for src, dst in replacements.items():
+        softened = softened.replace(src, dst)
+    return softened
+
+
+def _is_mechanical_or_nonhuman_character(asset: dict) -> bool:
+    """判断角色是否不适合使用“正面身体去头”的人类角色版式。"""
+    text = f"{asset.get('id', '')} {asset.get('name', '')} {asset.get('notes', '')}"
+    return bool(re.search(r"机器人|机甲|机械|履带|无人机|载具|动物|怪物|球形|传感器|外壳", text))
 
 
 @router.get("/api/projects/{pid}/assets")
@@ -78,6 +172,8 @@ async def upload_asset_image(
         lambda a: a.update({"path": url, "status": "ready", "original_filename": original}),
         db,
     )
+    latest_data, _ = _get_episode_data(pid, db)
+    _sync_asset_to_library(pid, latest_data, asset, db)
 
     return {"ok": True, "asset": asset}
 
@@ -89,7 +185,68 @@ def mark_asset_none(pid: str, aid: str, db: Session = Depends(get_db)):
         lambda a: a.update({"path": "", "status": "none"}),
         db,
     )
+    latest_data, _ = _get_episode_data(pid, db)
+    _sync_asset_to_library(pid, latest_data, asset, db)
     return {"ok": True, "asset": asset}
+
+
+@router.post("/api/projects/{pid}/assets/{aid}/state")
+def create_state_asset(pid: str, aid: str, body: dict, db: Session = Depends(get_db)):
+    """从主资产创建一个状态资产，例如湿身、受伤、战损、雨夜场景。"""
+    state_name = str(body.get("state_name", "")).strip()
+    state_changes = str(body.get("state_changes", "")).strip()
+    custom_name = str(body.get("name", "")).strip()
+    if not state_name:
+        raise HTTPException(400, "请填写状态名称")
+    if not state_changes:
+        raise HTTPException(400, "请填写状态变化")
+
+    lock = _get_project_write_lock(pid)
+    with lock:
+        doc = db.query(Document).filter_by(project_id=pid, kind="episode").first()
+        if not doc:
+            raise HTTPException(404, "episode 文档不存在")
+        db.refresh(doc)
+        data = json.loads(doc.data)
+        assets = data.setdefault("assets", [])
+        base = next((a for a in assets if a.get("id") == aid), None)
+        if not base:
+            raise HTTPException(404, f"主资产 {aid} 不存在")
+        if base.get("base_asset_id"):
+            raise HTTPException(400, "不能从状态资产继续派生状态；请选择主资产")
+
+        index = 1
+        existing_ids = {str(a.get("id", "")) for a in assets}
+        new_id = f"{aid}_state{index:02d}"
+        while new_id in existing_ids:
+            index += 1
+            new_id = f"{aid}_state{index:02d}"
+
+        new_asset = {
+            "id": new_id,
+            "type": base.get("type", "prop"),
+            "name": custom_name or f"{base.get('name', aid)} {state_name}",
+            "name_edited": bool(custom_name),
+            "status": "",
+            "path": "",
+            "notes": f"同一身份、比例、基础结构或场地几何，只改变当前状态：{state_changes}",
+            "original_filename": "",
+            "state_variant": True,
+            "base_asset_id": aid,
+            "state_name": state_name,
+            "state_changes": state_changes,
+        }
+        insert_at = assets.index(base) + 1
+        assets.insert(insert_at, new_asset)
+
+        wf = data.setdefault("workflow", {})
+        wf.setdefault("approvals", {})["preproduction"] = False
+        wf["phase"] = "preproduction_edit"
+        doc.data = json.dumps(data, ensure_ascii=False)
+        doc.version = doc.version + 1
+        doc.updated_at = datetime.now().isoformat(timespec="seconds")
+        db.commit()
+        return {"ok": True, "asset": new_asset, "assets": assets, "version": doc.version}
 
 
 @router.post("/api/projects/{pid}/assets/{aid}/generate")
@@ -109,6 +266,11 @@ async def generate_asset_image(pid: str, aid: str, body: dict = {}, db: Session 
     type_cn = {"character": "角色", "location": "场景", "prop": "道具", "vehicle": "载具"}.get(asset_type, "资产")
     asset_name = asset.get("name", aid)
     asset_notes = asset.get("notes", "")
+    base_asset = _find_asset(data, str(asset.get("base_asset_id", ""))) if asset.get("base_asset_id") else None
+    is_state_variant = bool(asset.get("state_variant") or asset.get("base_asset_id"))
+    character_uses_robot_layout = asset_type == "character" and _is_mechanical_or_nonhuman_character(base_asset or asset)
+    state_name = str(asset.get("state_name", "")).strip()
+    state_changes = str(asset.get("state_changes", "")).strip()
 
     custom_prompt = (body.get("prompt") or "").strip()
 
@@ -119,35 +281,104 @@ async def generate_asset_image(pid: str, aid: str, body: dict = {}, db: Session 
         # 加载视觉风格设置
         from ..routers.settings import _load_from_file
         saved_settings = _load_from_file()
-        style = saved_settings.get("asset_gen_style") or "3D 渲染风格"
+        style = (
+            saved_settings.get("asset_gen_style")
+            or "高端 3D 动画电影资产参考图，PBR 材质，电影级布光，真实三维体积，非二维插画"
+        )
 
         # 按资产类型定制构图策略
-        type_layout = {
-            "character": "分屏构图：左侧=脸部近景特写（头肩,五官细节清晰）,右侧=三视图全身（正面居中,侧面,背面,站姿,统一光线）。角色设计参考图,正交视图。画面中不要有任何文字、标签或字幕。",
-            "location": "3/4 角度定场全景镜头,大景深广角展示完整环境和空间纵深感。电影感构图,哑光绘画风格。画面中不要有人物或角色。",
-            "prop": "三视图（正面居中,侧面,背面）,纯色背景,产品展示风格,展示完整物体,清晰轮廓和材质细节。",
-            "vehicle": "前侧 3/4 角度,纯色背景,展示完整载具设计,清晰轮廓,类似汽车概念设计图。",
-        }.get(asset_type, "前侧 3/4 视图,纯色背景,概念设计图风格,展示完整设计。")
+        if is_state_variant:
+            if asset_type == "character" and character_uses_robot_layout:
+                type_layout = (
+                    "机器人/非人角色状态派生参考图：沿用主资产固定版式，左侧为头部/传感器/核心部件大特写，右侧为完整前视、侧视、背视三视图。"
+                    "不要抹头，不要灰色占位圆，不要空白占位符；所有视图都保留完整机械外壳和轮廓，只改变 state_changes 指定状态。"
+                    "纯色中性棚拍背景，PBR 金属/玻璃/橡胶材质，电影级布光，真实三维体积。"
+                )
+            elif asset_type == "character":
+                type_layout = (
+                    "人类角色状态派生参考图：必须沿用主资产参考图的固定资产板版式，左侧大头肩正脸特写，右侧服装身体三视图。"
+                    "背景必须是纯色中性棚拍背景，禁止放入剧情场景、雨夜场景、泵站、走廊或任何环境地标。"
+                    "只改变 state_changes 指定的可见状态，锁定同一脸型、体型比例、服装基础结构和红色工具包等身份锚点。"
+                    "右侧正面身体仍为无头服装/身体参考，不能出现第二张小正脸。PBR 布料、湿润材质、真实皮肤和电影级棚拍光。"
+                )
+            else:
+                type_layout = (
+                    "状态派生参考图：必须沿用主资产参考图的版式、构图、身份、比例、基础结构、材质体系和场景几何；"
+                    "只改变 state_changes 指定的可见状态。场景状态图仍保持同一地点几何，只改变天气、破坏、光线或污损。"
+                    "不要重新设计角色、地点、道具或载具。必须保持高端 3D 动画电影质感、PBR 材质、真实体积和电影级布光。画面中不要有任何文字、标签或字幕。"
+                )
+        else:
+            type_layout = {
+                "character": (
+                    (
+                        "16:9 固定机器人/非人角色资产板，纯色浅灰或中性背景。左侧约 38% 画面是头部/传感器/核心部件大特写，材质和发光结构清晰。"
+                        "右侧约 62% 画面是完整前视、侧视、背视三视图，三者等高、站姿中性、比例一致、脚底/履带底部对齐。"
+                        "所有视图都必须保留完整机械头部/外壳轮廓，不要抹头，不要灰色占位圆，不要空白占位符。"
+                        "PBR 金属、玻璃、橡胶材质，真实倒角、接触阴影、电影级棚拍光，清晰三维体积。绝对不要二维、赛璐璐、漫画、手绘插画或扁平卡通。"
+                    )
+                    if character_uses_robot_layout else
+                    (
+                        "16:9 固定人类角色资产板，纯色浅灰或中性背景。左侧约 38% 画面是一张超清头肩大特写，只出现一次正脸，五官、发型、表情基准清晰。"
+                        "右侧约 62% 画面是服装身体三视图：无头正面身体、侧面全身、背面全身，三者等高、站姿中性、比例一致、脚底对齐。"
+                        "最重要：右侧第一个正面身体视图必须是无头服装/身体参考，从脖子根部以下开始，头部区域留空或被干净裁掉，不能出现脸、眼睛、鼻子、嘴、头发，也不能出现第二张小正脸。"
+                        "侧面和背面用于服装轮廓与背面状态，可保留头部外轮廓但不强调五官。"
+                        "统一柔和棚拍灯光、PBR 布料材质、真实皮肤次表面散射、清晰三维体积、电影动画角色质感，正交视图、无遮挡、无动作姿势、无背景故事场景。"
+                        "绝对不要文字、标签、标题、编号或分隔说明；绝对不要二维、赛璐璐、漫画、手绘插画或扁平卡通。"
+                    )
+                ),
+                "location": (
+                    "故事场景资产图，必须是一张单一完整定场图，不要多视图、不要拼版、不要小缩略图、不要右侧 inset 图、不要分镜格。"
+                    "必须根据剧本上下文设计具体地点：入口、出口、主要行动区、可躲藏/跌落/对峙的位置、前中后景地标、光源方向和运镜通道都要可读。"
+                    "使用 3/4 角度定场全景或轻微俯视广角，展示完整空间结构和纵深；必须是高端 3D 动画电影场景，PBR 金属/混凝土/水面材质，体积光，全局光照，真实阴影和景深。"
+                    "没有人物，除非剧本地点必须有固定雕像/机器等非角色物。环境细节必须服务故事事件和时代风格，不要通用漂亮场景。"
+                    "画面中绝对不要文字、路牌文字、标签、水印或说明框；绝对不要二维插画、厚涂概念图、漫画线稿或扁平动画背景。"
+                ),
+                "prop": (
+                    "固定道具资产板，纯色背景，三视图展示：正面、侧面、背面或打开/闭合状态；主体完整居中，材质、磨损、尺寸参照和关键可动结构清楚。"
+                    "必须是高端 3D 动画电影道具，PBR 玻璃/金属/塑料材质，真实折射、反射、厚度和接触阴影。"
+                    "如果道具在故事中会破损、发光或被携带，只画默认干净状态，状态变化另建状态资产。绝对不要文字、标签或说明线；不要二维图标、插画或平面设计。"
+                ),
+                "vehicle": (
+                    "固定载具资产板，纯色背景，前侧 3/4 主视图加侧面和背面小视图；比例、轮廓、材质、驾驶舱/入口、功能部件清晰。"
+                    "必须是高端 3D 动画电影载具，PBR 金属/玻璃/橡胶材质，真实体积、倒角、反射和接触阴影。"
+                    "不要海报化速度线，不要驾驶员，不要场景背景。绝对不要文字、标签或说明线；不要二维插画、线稿或玩具塑料感。"
+                ),
+            }.get(asset_type, "前侧 3/4 视图,纯色背景,概念设计图风格,展示完整设计。")
 
         # 加载用户自定义的系统提示词模板
-        default_system_prompt = (
-            "你是专业的动画概念设计师。请根据资产信息，用中文写一条 text-to-image prompt，"
-            "用于生成 {style} 的概念设计图。\n\n"
-            "关键构图要求：\n{type_layout}\n\n"
-            "额外要求：\n"
-            "- 中文提示词，适合 Flux / Kolors 等支持中文的生图模型\n"
-            "- 突出设计细节，材质，比例，氛围\n"
-            "- 纯色或简洁背景（concept art / reference sheet 风格）\n"
-            "- 约 80-150 字\n"
-            "- 只输出提示词文本，不要加引号，代码块或解释"
-        )
+        default_system_prompt = _default_asset_prompt_system()
         system_template = saved_settings.get("asset_gen_system_prompt") or default_system_prompt
+        if "ASSET_PROMPT_SYSTEM_V2" not in system_template:
+            system_template = default_system_prompt
 
         prompt_system = system_template.format(style=style, type_layout=type_layout)
+        story_context = _asset_story_context(data, aid)
 
-        prompt_user = f"""资产类型: {type_cn}
+        if is_state_variant:
+            base_name = base_asset.get("name", asset.get("base_asset_id", "")) if base_asset else asset.get("base_asset_id", "")
+            base_notes = base_asset.get("notes", "") if base_asset else ""
+            base_context = _asset_story_context(data, str(asset.get("base_asset_id", "")))
+            state_story_context = story_context or base_context or "无"
+            if asset_type == "character":
+                state_story_context = "仅用于理解状态来源；生成图必须是纯色棚拍资产板，不允许出现剧情场景。"
+            prompt_user = f"""资产类型: {type_cn}状态资产
+状态资产名称: {asset_name}
+基础资产: {asset.get("base_asset_id", "")} {base_name}
+基础资产描述: {base_notes}
+状态名称: {state_name or asset_name}
+状态变化: {state_changes or asset_notes}
+补充描述: {asset_notes}
+故事上下文:
+{state_story_context}
+视觉风格: {style}
+
+请写一条中文 image-to-image prompt。必须明确：参考图是主资产母图，只用于锁定基础身份/脸型/体型比例/结构/场景几何；本次只把“状态变化”加到指定部位。允许改变当前状态需要的服装或装备，例如病号服、泳衣、校服、睡衣、制服、战斗服、礼服、防护服、职业装；但不要换脸、不要改变身高体型比例、不要改变角色核心辨识特征、不要换地点结构或重新设计。禁止描述为“基于上一个状态变体继续变化”。"""
+        else:
+            prompt_user = f"""资产类型: {type_cn}
 资产名称: {asset_name}
 描述: {asset_notes}
+故事上下文:
+{story_context or "无"}
 视觉风格: {style}
 
 请写一条中文 text-to-image prompt:"""
@@ -174,13 +405,71 @@ async def generate_asset_image(pid: str, aid: str, body: dict = {}, db: Session 
         if not image_prompt:
             raise HTTPException(500, "LLM 未返回有效提示词,请重试")
 
-    # 提交生图任务
-    try:
-        result = await image_gen_client.generate_image(
-            prompt=image_prompt,
-            aspect_ratio="16:9",
-            resolution="2k",
+    image_prompt = _soften_image_safety_terms(image_prompt)
+    fixed_negative_rules = (
+        "\n\n固定硬约束：画面绝对无文字、无标签、无标题、无编号、无水印、无签名、无UI、无标尺、无箭头、无说明线、无注释框。"
+        "保持资产参考板版式稳定，构图干净，主体完整清晰，背景不抢戏。"
+        "视觉必须是高端 3D 动画电影质感，PBR 材质，真实三维体积，电影级灯光，全局光照，真实阴影；"
+        "禁止二维、赛璐璐、漫画、手绘、厚涂插画、水彩、油画、平面卡通、Q版、低多边形玩具感。"
+    )
+    if asset_type == "character":
+        if character_uses_robot_layout and "机器人角色版式硬约束" not in image_prompt:
+            image_prompt = (
+                f"{image_prompt.strip()}\n\n"
+                "机器人角色版式硬约束：左侧是头部/传感器/核心部件大特写；右侧是完整前视、侧视、背视三视图。"
+                "所有视图都保留完整机械外壳，不得抹头，不得出现灰色占位圆、空白头部占位符或缺失头部。"
+            )
+        elif "右侧正面身体必须无头" not in image_prompt:
+            image_prompt = (
+                f"{image_prompt.strip()}\n\n"
+                "角色版式硬约束：左侧只允许一张大头肩正脸特写；右侧正面身体必须无头，只显示脖子根部以下的服装和身体比例，"
+                "不得出现第二张小正脸、不得出现正面小头、不得出现正面头发或五官；侧面和背面用于服装轮廓。"
+            )
+        if is_state_variant and "角色状态背景硬约束" not in image_prompt:
+            image_prompt = (
+                f"{image_prompt.strip()}\n\n"
+                "角色状态背景硬约束：必须使用纯色中性棚拍背景，禁止出现剧情场景、建筑、雨夜环境、泵站、楼梯、护栏、井口或控制台。"
+            )
+        if is_state_variant and "母图派生硬约束" not in image_prompt:
+            image_prompt = (
+                f"{image_prompt.strip()}\n\n"
+                "母图派生硬约束：本状态图只能以主资产母图为参考分叉生成，锁定同一脸型、五官、发际线、体型比例、骨架和核心辨识特征；"
+                "不得使用任何其他状态变体作为参考，不得连续多代图生图，不得让清晰度、脸型或比例随状态累积漂移。"
+            )
+    if asset_type == "location" and "场景单图硬约束" not in image_prompt:
+        image_prompt = (
+            f"{image_prompt.strip()}\n\n"
+            "场景单图硬约束：只生成一张完整的 16:9 定场全景图，禁止多视图、禁止拼版、禁止右侧小图条、禁止 inset 缩略图、禁止分镜格、禁止示意图面板。"
         )
+    if "固定硬约束" not in image_prompt:
+        image_prompt = f"{image_prompt.strip()}{fixed_negative_rules}"
+
+    reference_images: list[str] = []
+    if is_state_variant:
+        if not base_asset:
+            raise HTTPException(400, f"状态资产 {aid} 缺少有效 base_asset_id，无法从主资产派生")
+        if base_asset.get("status") != "ready" or not base_asset.get("path"):
+            raise HTTPException(400, f"请先为主资产 {base_asset.get('id')} 生成或上传图片，再生成状态资产 {aid}")
+        ref_uri = _asset_reference_uri(pid, base_asset)
+        if not ref_uri:
+            raise HTTPException(400, f"无法读取主资产 {base_asset.get('id')} 的参考图")
+        reference_images.append(ref_uri)
+
+    # 提交生图任务。状态资产走图生图，确保只从主资产演变，不重新设计。
+    try:
+        if reference_images:
+            result = await image_gen_client.generate_image_to_image(
+                prompt=image_prompt,
+                image_urls=reference_images,
+                aspect_ratio="16:9",
+                resolution="2k",
+            )
+        else:
+            result = await image_gen_client.generate_image(
+                prompt=image_prompt,
+                aspect_ratio="16:9",
+                resolution="2k",
+            )
     except Exception as e:
         raise HTTPException(500, f"图片生成失败: {e}")
 
@@ -224,6 +513,8 @@ async def generate_asset_image(pid: str, aid: str, body: dict = {}, db: Session 
         return final_prompt
 
     asset, prompt_used = _atomic_asset_update(pid, aid, _apply, db)
+    latest_data, _ = _get_episode_data(pid, db)
+    _sync_asset_to_library(pid, latest_data, asset, db)
 
     return {
         "ok": True,

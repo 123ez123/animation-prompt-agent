@@ -20,6 +20,8 @@ projects/<project>/
 - `analysis.duration_method`：表演级估时依据，不能只写“按字数”。
 - `analysis.animatic_validation_items[]`：需要用 scratch dialogue 或 animatic 复核的节拍。
 - `assets[]`：`id`、`type`、`name`、`name_edited`、`status`、`path`、`notes`；`type` 为 `character|location|prop|vehicle`。`name` 可在实时页面修改，`name_edited` 记录是否已人工改名；已上传图片路径不随名称改动，避免引用断裂。
+- 状态资产不是新 `type`，而是主资产的派生版本。字段为 `state_variant: true`、`base_asset_id`、`state_name`、`state_changes`。例如 `C01` 是角色默认状态，`C01_wet` 是同一角色湿身状态；状态资产必须锁定同一身份、比例、基础结构或场地几何，只改变 `state_changes` 指定内容。分段只引用当前可见状态资产，不同时引用主资产和状态资产。
+- 多集项目使用 `series_id` 归档系列资产。已就绪资产会写入 `data/asset_library/<series_id>.json`，字段包含 `library_asset_id`、`reuse_status`、`source_project_id`、`source_episode_id`、`storage`。后续集数分析前先读取同系列资产库；同类型同名资产优先复用已有 `id/path`，不重复生成。新状态仍作为主资产派生，而不是重新创建基础角色。
 - `segments[]`：稳定编号、顺序、时长、完整原文、戏剧目标、起始状态、结束落点、场景、资产引用、拆分依据、时长拆解和导演执行项。
 
 ## 分段核心字段

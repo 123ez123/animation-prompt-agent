@@ -49,6 +49,11 @@ export const markAssetNone = (pid: string, aid: string) =>
   api.post(`/projects/${pid}/assets/${aid}/none`).then((r) => r.data);
 export const generateAssetImage = (pid: string, aid: string, prompt?: string) =>
   api.post(`/projects/${pid}/assets/${aid}/generate`, prompt ? { prompt } : {}).then((r) => r.data);
+export const createStateAsset = (
+  pid: string,
+  aid: string,
+  body: { state_name: string; state_changes: string; name?: string }
+) => api.post(`/projects/${pid}/assets/${aid}/state`, body).then((r) => r.data);
 
 // ── AI ──
 export const analyzeScript = (pid: string) =>

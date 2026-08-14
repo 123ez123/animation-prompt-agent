@@ -16,3 +16,4 @@ frontend/dist/
 frontend/node_modules/
 *.upload
 *.db
+开发者API对接文件库/00_API_KEYS.private.md

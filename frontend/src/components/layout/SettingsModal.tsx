@@ -152,12 +152,12 @@ export default function SettingsModal({ open, onClose }: Props) {
               <Input placeholder="rhart-image-n-g31-flash/text-to-image（最便宜）" />
             </Form.Item>
             <Form.Item label="资产概念图风格" name="asset_gen_style">
-              <Input placeholder="3D 渲染风格" />
+              <Input placeholder="高端 3D 动画电影资产参考图，PBR 材质，电影级布光，真实三维体积，非二维插画" />
             </Form.Item>
             <Form.Item label="资产提示词系统指令" name="asset_gen_system_prompt">
               <Input.TextArea
-                rows={6}
-                placeholder="系统提示词模板…"
+                rows={10}
+                placeholder="ASSET_PROMPT_SYSTEM_V2：固定资产板版式、禁止文字标签、角色左头右身、场景贴合故事空间…"
                 style={{ fontSize: 11, fontFamily: "monospace", lineHeight: 1.6 }}
               />
             </Form.Item>

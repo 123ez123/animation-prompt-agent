@@ -9,6 +9,7 @@ from sqlalchemy.orm import Session
 from ..database import get_db
 from ..models import Document, Project
 from ..schemas import ProjectCreate, ProjectResponse
+from ..services.asset_library import normalize_series_id
 
 router = APIRouter(prefix="/api/projects", tags=["projects"])
 
@@ -45,13 +46,15 @@ def create_project(body: ProjectCreate, db: Session = Depends(get_db)) -> Projec
     )
     db.add(project)
     db.flush()  # 确保 project 写入后才能创建关联的 document
+    series_id = normalize_series_id(body.name)
 
     # 创建初始 episode 文档
     import json
     ep_data = {
-        "project": {"name": body.name, "visual_style": body.visual_style},
+        "project": {"name": body.name, "visual_style": body.visual_style, "series_id": series_id},
         "episode": {
             "episode_id": "EP001",
+            "series_id": series_id,
             "project_name": body.name,
             "theme": "",
             "summary": "",

@@ -17,6 +17,13 @@ from ..database import get_db
 from ..models import Document, Job, Project
 from ..schemas import JobResponse
 from ..services.ai_clients import llm_client
+from ..services.asset_library import (
+    collect_reusable_assets,
+    merge_assets_with_reuse,
+    project_series_id,
+    reusable_assets_summary,
+    save_assets_to_series_library,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -25,6 +32,35 @@ router = APIRouter(prefix="/api", tags=["ai"])
 
 def _pid() -> str:
     return f"job_{secrets.token_hex(6)}"
+
+
+def _normalize_state_asset_bases(assets: list[dict]) -> None:
+    """把状态资产统一归到根主资产，避免 C01_wet_injured -> C01_wet 这种状态套状态。
+
+    这样湿身、受伤、战损等都是从同一个主资产身份派生，状态变化写进
+    state_changes，而不是让图片参考链越串越远。
+    """
+    asset_map = {str(asset.get("id", "")): asset for asset in assets}
+    for asset in assets:
+        base_id = str(asset.get("base_asset_id", "")).strip()
+        if not base_id:
+            continue
+        visited: set[str] = {str(asset.get("id", ""))}
+        root_id = base_id
+        while root_id in asset_map:
+            base = asset_map[root_id]
+            next_base = str(base.get("base_asset_id", "")).strip()
+            if not next_base or next_base in visited:
+                break
+            visited.add(root_id)
+            root_id = next_base
+        if root_id != base_id:
+            previous = asset.get("base_asset_id", "")
+            asset["base_asset_id"] = root_id
+            asset["notes"] = (
+                f"{str(asset.get('notes', '')).strip()} "
+                f"已从状态链 {previous} 归一到主资产 {root_id}，只改变 state_changes 指定状态。"
+            ).strip()
 
 
 # ═══════════════════════════════════════════════════════
@@ -45,13 +81,17 @@ def _asset_to_data_uri(pid: str, asset: dict, max_px: int = 1536) -> str | None:
     asset_path = asset.get("path", "")
     if not asset_path:
         return None
-    prefix = f"/files/{pid}/"
-    if not asset_path.startswith(prefix):
+    if not asset_path.startswith("/files/"):
         return None
+    rest = asset_path[len("/files/"):]
+    parts = rest.split("/", 1)
+    if len(parts) != 2:
+        return None
+    source_pid, relative_path = parts
     # 安全：解析真实路径并确保在项目数据目录内
-    root = (settings.data_dir / "projects" / pid).resolve()
+    root = (settings.data_dir / "projects" / source_pid).resolve()
     try:
-        local_path = (root / asset_path[len(prefix):]).resolve()
+        local_path = (root / relative_path).resolve()
         local_path.relative_to(root)
     except (ValueError, OSError):
         return None
@@ -487,17 +527,60 @@ async def _run_analysis(pid: str, job_id: str, script_text: str):
             job.result = json.dumps({"stage": "analyzing", "message": "正在调用 AI 分析剧本..."}, ensure_ascii=False)
         db.commit()
 
+        # 单段时长上限：与校验器保持一致（Seedance 2.5 → 30s，其余 → 15s）
+        project = db.query(Project).filter_by(id=pid).first()
+        target_model = (project.target_model or "") if project else ""
+        hard_max = 30 if "2.5" in target_model else 15
+
+        doc = db.query(Document).filter_by(project_id=pid, kind="episode").first()
+        current = json.loads(doc.data) if doc else {
+            "project": {},
+            "episode": {},
+            "workflow": {},
+            "analysis": {},
+            "assets": [],
+            "segments": [],
+        }
+        series_id = project_series_id(project, current)
+        reusable_assets = collect_reusable_assets(db, pid, current)
+        reusable_summary = reusable_assets_summary(reusable_assets)
+        reuse_instruction = ""
+        if reusable_summary:
+            reuse_instruction = f"""
+
+已有系列资产库（优先复用，不要重复新建同一角色/场景/道具）：
+{reusable_summary}
+
+复用规则：
+- 剧本中再次出现同一角色、场景、道具或载具时，优先使用已有资产 id。
+- 只有资产库中确实没有对应对象时，才创建新资产。
+- 角色出现新状态（湿身、受伤、换装、病号服、泳衣、校服、睡衣、制服、战斗服、礼服、防护服、职业装、妆容/发型变化、战损等）时，基于已有主资产创建 state_variant 状态资产。
+- 不要因为集数变化、镜头变化或情绪变化，把同一个角色改成新基础资产。"""
+
         # 精简版导演规则（完整版见 legacy/references/directing-rules.md）
-        compact_rules = """导演核心规则：
-- 每段一个 beat_goal（一句话状态变化），禁止"本段主要表现"套话
-- director_fields: emotion_intent/spatial_relationship/camera_must_show(含景别如特写近景中景全景)/performance_scale(夸张或克制)
-- 时长含 dialogue_sec/pause_reaction_sec/action_sec/camera_transition_sec/safety_buffer_sec
-- 资产类型仅限 character/location/prop/vehicle
+        compact_rules = f"""导演核心规则：
+- 原文闭环：segments 的 original_script_text 按 order 拼接后必须与用户剧本逐字完全一致，包括标点、空格、换行；不得概括、改写、删减、补写
+- 拆分从简：同一场景内只要能在 {hard_max} 秒内一次完成，就合成一段，不强行拆成多段；只有确实超过 {hard_max} 秒或一个连续段里出现多个不可合并的戏剧变化才拆分
+- 拆分点只落在自然位置：对白说完、动作完成、反应读完、情绪转折或镜头切换落点；禁止在一句对白说到一半、一个连续动作尚未产生结果处拆分
+- 每段只承载一个可读变化：信息揭示、关系改变、行动受阻、决定形成、情绪转折、空间关系改变之一；beat_goal 必须写成一句状态变化，禁止"本段主要表现"套话
+- starting_state 写本段开始时人物/空间/情绪的可见状态；ending_beat 写本段结束时已经发生的结果，必须能衔接下一段
+- 每个分段的导演阐述（director_description / director_fields）一律留空，不生成
+- 时长估算必须按表演节拍相加：duration = dialogue_sec + pause_reaction_sec + action_sec + camera_transition_sec + safety_buffer_sec；五项合计必须等于 duration，允许 0.25 秒以内误差
+- dialogue_sec 按实际台词、语速、打断、拖音、哭笑估算；pause_reaction_sec 给眼神、理解、犹豫、震惊、笑点和情绪落点；action_sec 给准备、起势、接触、结果、余势；camera_transition_sec 给空间建立、读图、运镜、转场；safety_buffer_sec 只保留少量呼吸和口型余量
+- timing_method 必须说明本段为什么是这个秒数，写出对白/反应/动作/镜头中的至少两项依据；不要写“按字数估算”“简单估算”“根据文本长度”
+- forced_split 仅用于超过 {hard_max} 秒上限、模型难以稳定完成、或自然强落点无法合并；为 true 时 split_reason 必须写具体原因；自然分段则 forced_split=false
+- 资产类型仅限 character/location/prop/vehicle；基础资产先列普通/干净/默认状态
+- 同一角色、地点、道具或载具出现任何会影响画面的可见状态变化时，必须新增状态资产，而不是把多个状态混在同一个资产 notes 里；角色状态包括湿身、血迹、伤口、换装、病号服、泳衣、校服、睡衣、制服、战斗服、礼服、防护服、职业装、囚服、妆容/发型变化、年龄阶段变化、战损；场景/道具状态包括修复、破损、发光、雨夜场景、火灾场景、被破坏道具
+- 状态识别必须根据剧本文字里的可见结果推导：如果剧本写住院/手术/病房且角色会入镜，需拆“病号服/住院状态”；写游泳/泳池/海边下水，需拆“泳衣/湿身状态”；写上学/训练/比赛/婚礼/执行任务等，需判断校服、训练服、比赛服、礼服、制服或防护服是否成为当前可见状态
+- 状态资产仍使用原资产 type，并填写 state_variant=true、base_asset_id=主资产ID、state_name=状态名、state_changes=只变化的服装/发型/妆容/部位/材质/污损/天气/损伤；notes 必须说明“同一身份/脸型/体型比例/基础结构/场地几何，只改变指定状态”
+- 所有状态资产都必须从主资产母图分叉派生，禁止状态套状态；例如 C01_mother -> C01_hospital、C01_mother -> C01_swimsuit、C01_mother -> C01_injured，禁止 C01_wet -> C01_wet_injured 这种连续变体链
+- 分段 asset_ids 只引用当前画面实际状态：普通状态引用主资产，湿身/受伤/战损画面引用对应状态资产，不要同时引用主资产和状态资产造成状态污染
 - original_script_text 必须逐字复制原文，不得修改"""
         messages = [
             {"role": "system", "content": f"""你是专业3D动画导演。分析剧本，输出JSON（不要代码块）。
 {compact_rules}
-格式: {{"overview":"200-500字总阐述","assets":[{{"id":"C01","type":"character","name":"名","notes":"描述"}}],"segments":[{{"segment_id":"S01","order":1,"duration":30,"scene":"场景 内/外 日/夜","original_script_text":"原文逐字","beat_goal":"状态变化","starting_state":"起始","ending_beat":"落点","timing_breakdown":{{"dialogue_sec":0,"pause_reaction_sec":0,"action_sec":0,"camera_transition_sec":0,"safety_buffer_sec":0}},"timing_method":"依据","timing_confidence":"medium","director_fields":{{"emotion_intent":"","spatial_relationship":"","camera_must_show":"","performance_scale":""}},"asset_ids":["C01"],"forced_split":false,"split_reason":""}}]}}"""},
+{reuse_instruction}
+格式: {{"overview":"200-500字总阐述","assets":[{{"id":"C01","type":"character","name":"名","notes":"默认状态描述","state_variant":false,"base_asset_id":"","state_name":"","state_changes":""}},{{"id":"C01_wet","type":"character","name":"名 湿身状态","notes":"同一身份、脸型、体型比例和服装基础结构，只增加湿发、湿衣和水痕","state_variant":true,"base_asset_id":"C01","state_name":"湿身","state_changes":"头发湿贴、衣服吸水变深、皮肤有水珠"}}],"segments":[{{"segment_id":"S01","order":1,"duration":30,"scene":"场景 内/外 日/夜","original_script_text":"原文逐字","beat_goal":"状态变化","starting_state":"起始","ending_beat":"落点","timing_breakdown":{{"dialogue_sec":0,"pause_reaction_sec":0,"action_sec":0,"camera_transition_sec":0,"safety_buffer_sec":0}},"timing_method":"依据","timing_confidence":"medium","director_description":"","director_fields":{{}},"asset_ids":["C01"],"forced_split":false,"split_reason":""}}]}}"""},
             {"role": "user", "content": script_text},
         ]
 
@@ -518,35 +601,60 @@ async def _run_analysis(pid: str, job_id: str, script_text: str):
             result_text = result_text.rsplit("```", 1)[0]
 
         parsed = json.loads(result_text)
+        _normalize_state_asset_bases(parsed.get("assets", []))
 
-        # 用现有校验器检查
-        from ..validators import compose_director_description, preproduction_errors
-        errors = preproduction_errors(parsed, script_text)
-        # 自动合成 director_description
+        # 分段导演阐述留空：强制清空 director_description 与 director_fields
         for seg in parsed.get("segments", []):
-            if not seg.get("director_description") and seg.get("director_fields"):
-                seg["director_description"] = compose_director_description(seg["director_fields"])
+            seg["director_description"] = ""
+            seg["director_fields"] = {}
+
+        merged_assets, reuse_meta = merge_assets_with_reuse(
+            parsed.get("assets", []),
+            parsed.get("segments", []),
+            reusable_assets,
+            series_id,
+        )
+        total_duration = sum(s.get("duration", 0) for s in parsed.get("segments", []))
+        validation_payload = {
+            **current,
+            "project": {
+                **current.get("project", {}),
+                "series_id": series_id,
+            },
+            "episode": {
+                **current.get("episode", {}),
+                "series_id": series_id,
+                "director_overview": parsed.get("overview", ""),
+                "target_model": target_model or current.get("episode", {}).get("target_model", "Seedance 2.0"),
+            },
+            "analysis": {
+                **current.get("analysis", {}),
+                "estimated_total_duration_sec": total_duration,
+                "duration_method": "按各分段 timing_breakdown 五项合计",
+            },
+            "asset_reuse": reuse_meta,
+            "assets": merged_assets,
+            "segments": parsed.get("segments", []),
+        }
+
+        # 用完整 episode 结构校验，避免扁平 AI 返回导致模型版本/总阐述读取错误。
+        from ..validators import preproduction_errors
+        errors = preproduction_errors(validation_payload, script_text)
 
         # 保存结果
-        doc = db.query(Document).filter_by(project_id=pid, kind="episode").first()
         if doc:
-            current = json.loads(doc.data)
-            current["episode"]["director_overview"] = parsed.get("overview", "")
-            current["assets"] = parsed.get("assets", [])
-            current["segments"] = parsed.get("segments", [])
-            current["analysis"]["estimated_total_duration_sec"] = sum(
-                s.get("duration", 0) for s in parsed.get("segments", [])
-            )
-            doc.data = json.dumps(current, ensure_ascii=False)
+            doc.data = json.dumps(validation_payload, ensure_ascii=False)
             doc.version = doc.version + 1
             doc.updated_at = datetime.now().isoformat(timespec="seconds")
+        save_assets_to_series_library(series_id, merged_assets)
 
         job = db.query(Job).filter_by(id=job_id).first()
         if job:
             job.status = "success"
             job.result = json.dumps({"stage": "done",
                                       "overview": parsed.get("overview", ""),
-                                      "asset_count": len(parsed.get("assets", [])),
+                                      "asset_count": len(merged_assets),
+                                      "reused_asset_count": reuse_meta.get("reused_asset_count", 0),
                                       "segment_count": len(parsed.get("segments", [])),
                                       "errors": errors}, ensure_ascii=False)
         db.commit()

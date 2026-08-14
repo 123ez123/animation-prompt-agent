@@ -25,6 +25,7 @@ import {
   uploadAssetImage,
   markAssetNone,
   generateAssetImage,
+  createStateAsset,
 } from "../api/client";
 import { resolveUrl } from "../api/utils";
 import PageHeader from "../components/layout/PageHeader";
@@ -40,6 +41,18 @@ interface AssetItem {
   path?: string;
   notes?: string;
   original_filename?: string;
+  state_variant?: boolean;
+  base_asset_id?: string;
+  state_name?: string;
+  state_changes?: string;
+  series_id?: string;
+  library_asset_id?: string;
+  reuse_status?: "new" | "reused" | string;
+  reused_from_project_id?: string;
+  reused_from_asset_id?: string;
+  source_project_id?: string;
+  source_episode_id?: string;
+  storage?: "local" | "cloud" | string;
 }
 
 const TYPE_CONFIG: Record<string, { label: string; color: string; bg: string }> = {
@@ -111,6 +124,9 @@ export default function AssetManagementPage() {
   const [genLoading, setGenLoading] = useState<Record<string, boolean>>({});
   const [viewAsset, setViewAsset] = useState<AssetItem | null>(null);
   const [editPrompt, setEditPrompt] = useState("");
+  const [stateBaseAsset, setStateBaseAsset] = useState<AssetItem | null>(null);
+  const [stateName, setStateName] = useState("");
+  const [stateChanges, setStateChanges] = useState("");
 
   const openEditor = (asset: AssetItem) => {
     setViewAsset(asset);
@@ -144,11 +160,33 @@ export default function AssetManagementPage() {
     }
   };
 
+  const openStateCreator = (asset: AssetItem) => {
+    setStateBaseAsset(asset);
+    setStateName("");
+    setStateChanges("");
+  };
+
+  const handleCreateStateAsset = async () => {
+    if (!pid || !stateBaseAsset) return;
+    try {
+      const res = await createStateAsset(pid, stateBaseAsset.id, {
+        state_name: stateName,
+        state_changes: stateChanges,
+      });
+      setAssets(res.assets || ((prev: AssetItem[]) => [...prev, res.asset]));
+      setStateBaseAsset(null);
+      message.success("状态资产已创建，可点击“派生生成”生成图片");
+    } catch (e: any) {
+      message.error(e?.response?.data?.detail || e?.message || "创建状态资产失败");
+    }
+  };
+
   const handleSave = async () => {
     if (!pid || !episodeData) return;
     setSaving(true);
     const data = { ...episodeData };
     data.assets = assets.map((a) => ({
+      ...a,
       id: a.id,
       type: a.type,
       name: a.name,
@@ -157,6 +195,18 @@ export default function AssetManagementPage() {
       path: a.path || "",
       notes: a.notes || "",
       original_filename: a.original_filename || "",
+      state_variant: a.state_variant || false,
+      base_asset_id: a.base_asset_id || "",
+      state_name: a.state_name || "",
+      state_changes: a.state_changes || "",
+      series_id: a.series_id || data.project?.series_id || data.episode?.series_id || "",
+      library_asset_id: a.library_asset_id || "",
+      reuse_status: a.reuse_status || "",
+      reused_from_project_id: a.reused_from_project_id || "",
+      reused_from_asset_id: a.reused_from_asset_id || "",
+      source_project_id: a.source_project_id || "",
+      source_episode_id: a.source_episode_id || "",
+      storage: a.storage || "local",
     }));
     setEpisodeData(data);
 
@@ -177,6 +227,7 @@ export default function AssetManagementPage() {
   const overview = episodeData?.episode?.director_overview || "";
   const readyCount = assets.filter((a) => a.status === "ready").length;
   const noneCount = assets.filter((a) => a.status === "none").length;
+  const reusedCount = assets.filter((a) => a.reuse_status === "reused" || a.reused_from_project_id).length;
 
   // ── Asset grid tab ──
   const assetGrid = (
@@ -187,6 +238,10 @@ export default function AssetManagementPage() {
     }}>
       {assets.map((asset) => {
         const cfg = TYPE_CONFIG[asset.type] || { label: asset.type, color: "var(--text-muted)", bg: "transparent" };
+        const isStateAsset = !!(asset.state_variant || asset.base_asset_id);
+        const baseAsset = assets.find((a) => a.id === asset.base_asset_id);
+        const isReusedAsset = asset.reuse_status === "reused" || !!asset.reused_from_project_id;
+        const isReady = asset.status === "ready" && !!asset.path;
         return (
         <Card
           key={asset.id}
@@ -203,6 +258,16 @@ export default function AssetManagementPage() {
               <Tag style={{ fontSize: 10, color: cfg.color, background: cfg.bg, border: "none", margin: 0 }}>
                 {cfg.label}
               </Tag>
+              {isStateAsset && (
+                <Tag color="gold" style={{ fontSize: 10, margin: 0 }}>
+                  状态
+                </Tag>
+              )}
+              {isReusedAsset && (
+                <Tag color="cyan" style={{ fontSize: 10, margin: 0 }}>
+                  已复用
+                </Tag>
+              )}
             </Space>
           }
           style={{
@@ -222,9 +287,27 @@ export default function AssetManagementPage() {
           />
           <Typography.Paragraph
             style={{ color: "var(--text-muted)", marginBottom: 8, fontSize: 11 }}
-            ellipsis={{ rows: 2 }}
+            ellipsis={{ rows: 3 }}
           >
-            {asset.notes || "暂无备注"}
+            {isStateAsset ? (
+              <>
+                <span>基于 {asset.base_asset_id}{baseAsset?.name ? ` · ${baseAsset.name}` : ""}</span>
+                <br />
+                <span>{asset.state_changes || asset.notes || "暂无状态变化说明"}</span>
+              </>
+            ) : (
+              <>
+                {isReusedAsset && (
+                  <>
+                    <span>
+                      复用来源 {asset.source_episode_id || "历史集"}{asset.reused_from_project_id ? ` · ${asset.reused_from_project_id}` : ""}
+                    </span>
+                    <br />
+                  </>
+                )}
+                <span>{asset.notes || "暂无备注"}</span>
+              </>
+            )}
           </Typography.Paragraph>
 
           {/* Image / upload area */}
@@ -312,7 +395,7 @@ export default function AssetManagementPage() {
 
           {/* Action buttons */}
           <Space style={{ justifyContent: "flex-end", width: "100%", marginTop: "auto" }}>
-            <Tooltip title="AI 根据资产名称和描述自动生成概念设计图">
+            <Tooltip title={isReady ? "已有可用资产，会自动跳过普通生成；只有需要更新时才点这里重生成" : isStateAsset ? "AI 会读取主资产图，用图生图派生当前状态" : "AI 根据资产名称和描述自动生成概念设计图"}>
               <Button
                 size="small"
                 type="dashed"
@@ -320,9 +403,14 @@ export default function AssetManagementPage() {
                 loading={genLoading[asset.id]}
                 onClick={() => handleGenerateAsset(asset.id)}
               >
-                {genLoading[asset.id] ? "生成中…" : "AI 生成"}
+                {genLoading[asset.id] ? "生成中…" : isReady ? "重新生成" : isStateAsset ? "派生生成" : "AI 生成"}
               </Button>
             </Tooltip>
+            {!isStateAsset && (
+              <Button size="small" onClick={() => openStateCreator(asset)}>
+                新增状态
+              </Button>
+            )}
             {asset.status === "ready" && (
               <Button size="small" onClick={() => handleMarkNone(asset.id)}>标记无资产</Button>
             )}
@@ -415,7 +503,7 @@ export default function AssetManagementPage() {
       <PageHeader
         icon={<PictureOutlined />}
         title={project?.name + " · 资产管理"}
-        subtitle={`${assets.length} 项资产，${readyCount} 已上传，${noneCount} 已确认无资产`}
+        subtitle={`${assets.length} 项资产，${readyCount} 已就绪，${reusedCount} 已复用，${noneCount} 已确认无资产`}
         breadcrumb={[{ label: "项目列表", path: "/" }, { label: project?.name }]}
         extra={
           <Button type="primary" icon={<CheckCircleOutlined />} onClick={handleSave} loading={saving}>
@@ -532,6 +620,38 @@ export default function AssetManagementPage() {
             </div>
           </div>
         )}
+      </Modal>
+
+      <Modal
+        title={stateBaseAsset ? `从 ${stateBaseAsset.id} ${stateBaseAsset.name} 新增状态` : "新增状态资产"}
+        open={!!stateBaseAsset}
+        onCancel={() => setStateBaseAsset(null)}
+        onOk={handleCreateStateAsset}
+        okText="创建状态资产"
+        cancelText="取消"
+        okButtonProps={{ disabled: !stateName.trim() || !stateChanges.trim() }}
+      >
+        <Space direction="vertical" style={{ width: "100%" }} size={12}>
+          <div>
+            <Typography.Text strong>状态名称</Typography.Text>
+            <Input
+              value={stateName}
+              onChange={(e) => setStateName(e.target.value)}
+              placeholder="例如：湿身、左臂受伤、战损、雨夜"
+              style={{ marginTop: 6 }}
+            />
+          </div>
+          <div>
+            <Typography.Text strong>只改变哪些地方</Typography.Text>
+            <Input.TextArea
+              value={stateChanges}
+              onChange={(e) => setStateChanges(e.target.value)}
+              rows={4}
+              placeholder="例如：头发湿贴、衣服颜色变深并有水痕、脸和手臂有水珠；脸型、身高比例、服装基础款不变。"
+              style={{ marginTop: 6 }}
+            />
+          </div>
+        </Space>
       </Modal>
     </div>
   );

@@ -27,18 +27,19 @@ function AssetNode({ data, selected }: NodeProps) {
 
   const isSound = kind === "sound";
   const showImage = imageUrl && !imgError && !isSound;
+  const waveformBars = [10, 18, 26, 14, 34, 22, 16, 30, 20, 12, 28, 18, 24, 14];
 
   return (
     <div
       style={{
-        width: 170,
+        width: isSound ? 240 : 170,
         background: selected
           ? "linear-gradient(145deg, rgba(25,35,50,0.96), rgba(18,25,35,0.99))"
           : "linear-gradient(145deg, rgba(18,25,35,0.92), rgba(12,18,26,0.97))",
         border: selected
           ? `1.5px solid ${cfg.color}`
           : `1px solid rgba(167,139,250,0.25)`,
-        borderRadius: 10,
+        borderRadius: isSound ? 8 : 10,
         fontSize: 12,
         backdropFilter: "blur(12px)",
         WebkitBackdropFilter: "blur(12px)",
@@ -63,10 +64,10 @@ function AssetNode({ data, selected }: NodeProps) {
         }}
       />
 
-      {/* ── Image / thumbnail area ── */}
+      {/* ── Image / audio preview area ── */}
       <div
         style={{
-          height: 100,
+          height: isSound ? 58 : 100,
           background: "#0a0d12",
           display: "flex",
           alignItems: "center",
@@ -77,13 +78,29 @@ function AssetNode({ data, selected }: NodeProps) {
         }}
       >
         {isSound ? (
-          <div style={{ width: "100%", padding: "8px 10px", textAlign: "center" }}>
-            <AudioOutlined style={{ fontSize: 28, color: cfg.color, marginBottom: 8 }} />
-            {imageUrl ? (
-              <audio controls src={imageUrl} style={{ width: "100%", height: 28 }} />
-            ) : (
-              <span style={{ fontSize: 9, color: "#546072" }}>暂无音频</span>
-            )}
+          <div style={{ width: "100%", padding: "8px 10px 6px", display: "flex", alignItems: "center", gap: 8 }}>
+            <AudioOutlined style={{ fontSize: 20, color: cfg.color, flex: "0 0 auto" }} />
+            <div style={{ flex: 1, minWidth: 0 }}>
+              <div style={{ height: 26, display: "flex", alignItems: "center", gap: 3 }}>
+                {waveformBars.map((h, i) => (
+                  <span
+                    key={i}
+                    style={{
+                      width: 3,
+                      height: h,
+                      borderRadius: 2,
+                      background: imageUrl ? cfg.color : "#263244",
+                      opacity: imageUrl ? 0.8 : 0.45,
+                    }}
+                  />
+                ))}
+              </div>
+              {imageUrl ? (
+                <audio controls src={imageUrl} style={{ width: "100%", height: 22, marginTop: 2 }} />
+              ) : (
+                <span style={{ fontSize: 9, color: "#546072" }}>暂无音频样本</span>
+              )}
+            </div>
           </div>
         ) : showImage ? (
           <img
@@ -121,7 +138,7 @@ function AssetNode({ data, selected }: NodeProps) {
       </div>
 
       {/* ── Label ── */}
-      <div style={{ padding: "6px 10px" }}>
+      <div style={{ padding: isSound ? "5px 10px 6px" : "6px 10px" }}>
         <div
           style={{
             color: "#cbd5e1",

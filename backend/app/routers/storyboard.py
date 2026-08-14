@@ -338,6 +338,20 @@ def _local_file_to_data_uri(pid: str, url: str, allowed_prefix: str = "") -> str
     return f"data:{mime};base64,{base64.b64encode(raw).decode()}"
 
 
+def _strip_auto_reference_text(prompt: str) -> str:
+    """清理旧的自动素材引用，避免残留编号和当前画布连线重新编号冲突。"""
+    cleaned = re.sub(r'^@(?:image|voice|图)\d+[：:].*(?:\n|$)', '', prompt or '', flags=re.MULTILINE)
+    cleaned = re.sub(r'^@资产[：:].*(?:\n|$)', '', cleaned, flags=re.MULTILINE)
+    cleaned = re.sub(
+        r'当前参考素材\s*\n(?:^@(?:image|voice|图)\d+[：:].*(?:\n|$)|^@资产[：:].*(?:\n|$))+',
+        '',
+        cleaned,
+        flags=re.MULTILINE,
+    )
+    cleaned = re.sub(r'^当前参考素材\s*$', '', cleaned, flags=re.MULTILINE)
+    return re.sub(r'\n{3,}', '\n\n', cleaned).strip()
+
+
 def _build_video_content(pid: str, prompt: str, reference_media: list[dict]) -> tuple[list[dict], dict]:
     """构建火山方舟 content[]，并自动给提示词注入 @imageN / @voiceN。"""
     image_count = 0
@@ -372,7 +386,7 @@ def _build_video_content(pid: str, prompt: str, reference_media: list[dict]) -> 
             content.append({"type": "image_url", "image_url": {"url": uri}, "role": "reference_image"})
             stats["images"] += 1
 
-    cleaned = re.sub(r'^@(image|voice)\d+[：:].*(?:\n|$)', '', prompt or "", flags=re.MULTILINE).strip()
+    cleaned = _strip_auto_reference_text(prompt)
     final_prompt = cleaned
     if ref_lines:
         final_prompt = f"{cleaned}\n\n当前参考素材\n" + "\n".join(ref_lines)
@@ -461,20 +475,15 @@ async def _render_image(
         canvas_tag_lines: list[str] = []
         canvas_offset = len(asset_data_uris)  # @imageN 编号从 episode 资产之后开始
         for i, (ref_id, _uri) in enumerate(canvas_data_uris, start=1):
-            ref_info = next((r for r in (reference_images or []) if r.get("url")), {})
+            ref_info = (reference_images or [])[i - 1] if i - 1 < len(reference_images or []) else {}
             role_cn = ref_info.get("role") or "素材参考"
             name = ref_info.get("name") or ref_id
             tag_line = f"@图{i + canvas_offset}：{role_cn} — {name}"
             canvas_tag_lines.append(tag_line)
 
         # ── 4. 清理 prompt + 注入资产 @imageN 标签 ──
-        # 去掉旧的 @imageN 描述行（模型可能已经在提示词里写了），统一替换
-        clean_prompt = re.sub(r'@image\d+[：:]\s*[^\n]*\n?', '', prompt)
-        # 去掉「当前参考素材」区块（会被我们的 asset_tag_lines 替代）
-        clean_prompt = re.sub(
-            r'当前参考素材\s*\n(?:.*\n)*?(?=\n\S|\Z)', '',
-            clean_prompt, flags=re.MULTILINE,
-        )
+        # 去掉旧的自动引用描述行（模型可能已经写过），统一替换为当前连线/资产的真实顺序。
+        clean_prompt = _strip_auto_reference_text(prompt)
         # 去掉纯音频/非视觉段落，避免干扰图片模型
         clean_prompt = re.sub(
             r'声音[：:][^\n]*(?:\n(?!\n|镜头|机位|动作|表演|灯光|气氛|首帧|场面|关键帧|生成规格|构图|@image|正向|硬性)[^\n]*)*',

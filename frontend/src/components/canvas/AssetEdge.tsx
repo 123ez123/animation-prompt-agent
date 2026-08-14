@@ -1,6 +1,7 @@
 import { memo } from "react";
 import {
   BaseEdge,
+  EdgeLabelRenderer,
   getBezierPath,
   type EdgeProps,
 } from "@xyflow/react";
@@ -19,8 +20,11 @@ function AssetEdge({
   targetPosition,
   selected,
   markerEnd,
+  data,
 }: EdgeProps) {
-  const [edgePath] = getBezierPath({
+  const highlighted = Boolean(data?.highlighted);
+  const dimmed = Boolean(data?.dimmed);
+  const [edgePath, labelX, labelY] = getBezierPath({
     sourceX,
     sourceY,
     sourcePosition,
@@ -30,18 +34,44 @@ function AssetEdge({
   });
 
   return (
-    <BaseEdge
-      id={id}
-      path={edgePath}
-      style={{
-        stroke: "#a78bfa",
-        strokeWidth: selected ? 2 : 1.2,
-        strokeDasharray: "6 4",
-        opacity: selected ? 0.85 : 0.55,
-        transition: "stroke-width 0.15s, opacity 0.15s",
-      }}
-      markerEnd={markerEnd}
-    />
+    <>
+      <BaseEdge
+        id={id}
+        path={edgePath}
+        style={{
+          stroke: "#a78bfa",
+          strokeWidth: selected || highlighted ? 2.8 : 1.2,
+          strokeDasharray: "6 4",
+          opacity: dimmed ? 0.16 : selected || highlighted ? 1 : 0.55,
+          filter: highlighted ? "drop-shadow(0 0 5px rgba(196,181,253,0.85))" : undefined,
+          transition: "stroke-width 0.15s, opacity 0.15s",
+        }}
+        markerEnd={markerEnd}
+      />
+      {data?.label && (
+        <EdgeLabelRenderer>
+          <div
+            style={{
+              position: "absolute",
+              transform: `translate(-50%, -50%) translate(${labelX}px, ${labelY}px)`,
+              pointerEvents: "none",
+              padding: "1px 6px",
+              borderRadius: 5,
+              border: "1px solid rgba(167,139,250,0.35)",
+              background: selected || highlighted ? "rgba(35,28,48,0.96)" : "rgba(15,19,25,0.88)",
+              color: "#c4b5fd",
+              opacity: dimmed ? 0.25 : 1,
+              fontSize: 10,
+              fontWeight: 700,
+              boxShadow: "0 2px 8px rgba(0,0,0,0.35)",
+              whiteSpace: "nowrap",
+            }}
+          >
+            {String(data.label)}
+          </div>
+        </EdgeLabelRenderer>
+      )}
+    </>
   );
 }
 

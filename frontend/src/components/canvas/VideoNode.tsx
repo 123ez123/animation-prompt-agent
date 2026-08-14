@@ -1,6 +1,7 @@
-import { memo, useState } from "react";
-import { Handle, Position, type NodeProps } from "@xyflow/react";
-import { PlayCircleOutlined, VideoCameraOutlined } from "@ant-design/icons";
+import { memo, useCallback, useMemo, useRef, useState } from "react";
+import { Handle, Position, useReactFlow, type NodeProps } from "@xyflow/react";
+import { AudioOutlined, EditOutlined, PictureOutlined, PlayCircleOutlined, VideoCameraOutlined } from "@ant-design/icons";
+import { buildVideoReferenceText, collectInputMedia, type InputMedia } from "../../utils/canvasUtils";
 
 interface VideoNodeData {
   segmentId?: string;
@@ -30,8 +31,60 @@ function VideoNode({ data, selected }: NodeProps) {
   } = nodeData;
 
   const [promptExpanded, setPromptExpanded] = useState(false);
+  const [editingPrompt, setEditingPrompt] = useState(false);
+  const [draftPrompt, setDraftPrompt] = useState(savedPrompt);
+  const textareaRef = useRef<HTMLTextAreaElement>(null);
+  const { getNodes, getEdges } = useReactFlow();
   const hasVideo = status === "ready" && !!videoUrl;
   const isGen = status === "generating" || isGenerating;
+  const referenceMedia: InputMedia[] = useMemo(() => {
+    if (!promptExpanded) return [];
+    return collectInputMedia(String((data as any)?._nodeId || segmentId), getNodes(), getEdges());
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [data, segmentId, getNodes, getEdges, promptExpanded]);
+  const referenceText = useMemo(() => buildVideoReferenceText(referenceMedia), [referenceMedia]);
+
+  const firePromptChange = useCallback(
+    (newPrompt: string) => {
+      window.dispatchEvent(
+        new CustomEvent("storyboard-prompt-change", {
+          detail: { nodeId: String((data as any)?._nodeId || segmentId), prompt: newPrompt },
+        }),
+      );
+    },
+    [data, segmentId],
+  );
+
+  const commitEdit = useCallback(() => {
+    setEditingPrompt(false);
+    if (draftPrompt !== savedPrompt) {
+      firePromptChange(draftPrompt);
+    }
+  }, [draftPrompt, savedPrompt, firePromptChange]);
+
+  const insertAtCursor = useCallback((text: string) => {
+    const ta = textareaRef.current;
+    if (!ta) return;
+    const start = ta.selectionStart ?? ta.value.length;
+    const end = ta.selectionEnd ?? ta.value.length;
+    const nextText = ta.value.slice(0, start) + text + ta.value.slice(end);
+    setDraftPrompt(nextText);
+    requestAnimationFrame(() => {
+      ta.focus();
+      const pos = start + text.length;
+      ta.setSelectionRange(pos, pos);
+    });
+  }, []);
+
+  const handleGenerateClick = useCallback(
+    (e: React.MouseEvent) => {
+      e.stopPropagation();
+      const textToUse = editingPrompt ? draftPrompt : savedPrompt;
+      if (editingPrompt) commitEdit();
+      onGenerateVideo?.(String((data as any)?._nodeId || segmentId), textToUse);
+    },
+    [editingPrompt, draftPrompt, savedPrompt, commitEdit, onGenerateVideo, data, segmentId],
+  );
 
   return (
     <div
@@ -214,7 +267,7 @@ function VideoNode({ data, selected }: NodeProps) {
         )}
       </div>
 
-      {/* ── Prompt preview ── */}
+      {/* ── Prompt preview / editor ── */}
       {savedPrompt && (
         <div
           style={{
@@ -226,14 +279,14 @@ function VideoNode({ data, selected }: NodeProps) {
           <div
             onClick={(e) => {
               e.stopPropagation();
-              setPromptExpanded(!promptExpanded);
+              if (!editingPrompt) setPromptExpanded(!promptExpanded);
             }}
             style={{
               display: "flex",
               alignItems: "center",
               gap: 4,
               padding: "4px 10px",
-              cursor: "pointer",
+              cursor: editingPrompt ? "default" : "pointer",
               userSelect: "none",
               color: "#546072",
               fontSize: 10,
@@ -241,8 +294,114 @@ function VideoNode({ data, selected }: NodeProps) {
             }}
           >
             {promptExpanded ? "▾" : "▸"} 🎬 视频提示词
+            <span style={{ flex: 1 }} />
+            {promptExpanded && (
+              <button
+                onClick={(e) => {
+                  e.stopPropagation();
+                  if (editingPrompt) {
+                    commitEdit();
+                  } else {
+                    setDraftPrompt(savedPrompt);
+                    setEditingPrompt(true);
+                  }
+                }}
+                style={{
+                  background: editingPrompt ? "rgba(74,222,128,0.12)" : "transparent",
+                  border: editingPrompt ? "1px solid rgba(74,222,128,0.3)" : "1px solid rgba(167,139,250,0.25)",
+                  borderRadius: 4,
+                  color: editingPrompt ? "#4ade80" : "#a78bfa",
+                  cursor: "pointer",
+                  fontSize: 9,
+                  padding: "1px 6px",
+                }}
+              >
+                <EditOutlined style={{ marginRight: 2 }} />
+                {editingPrompt ? "完成" : "编辑"}
+              </button>
+            )}
+            <span style={{ color: "#3a4557", fontSize: 9 }}>
+              {(editingPrompt ? draftPrompt : savedPrompt).length}字
+            </span>
           </div>
-          {promptExpanded && (
+          {editingPrompt && promptExpanded ? (
+            <div style={{ padding: "2px 10px 8px" }}>
+              <textarea
+                ref={textareaRef}
+                autoFocus
+                value={draftPrompt}
+                onChange={(e) => setDraftPrompt(e.target.value)}
+                onClick={(e) => e.stopPropagation()}
+                onMouseDown={(e) => e.stopPropagation()}
+                onBlur={() => {
+                  if (draftPrompt !== savedPrompt && draftPrompt.trim()) {
+                    firePromptChange(draftPrompt);
+                  }
+                  setEditingPrompt(false);
+                }}
+                onKeyDown={(e) => {
+                  if (e.key === "Escape") {
+                    setDraftPrompt(savedPrompt);
+                    setEditingPrompt(false);
+                  }
+                }}
+                placeholder="输入视频提示词，可点击下方 @image / @voice 引用上游资产..."
+                style={{
+                  width: "100%",
+                  minHeight: 92,
+                  maxHeight: 220,
+                  resize: "vertical",
+                  background: "rgba(0,0,0,0.35)",
+                  border: "1px solid rgba(167,139,250,0.28)",
+                  borderRadius: 6,
+                  color: "#d8d1f7",
+                  fontSize: 11,
+                  lineHeight: 1.55,
+                  padding: "6px 8px",
+                  outline: "none",
+                  fontFamily: "inherit",
+                  overflowY: "auto",
+                }}
+              />
+              {referenceMedia.length > 0 && (
+                <div style={{ marginTop: 5, display: "flex", flexWrap: "wrap", gap: 4 }}>
+                  {referenceMedia.map((item) => {
+                    const index = referenceMedia
+                      .slice(0, referenceMedia.indexOf(item) + 1)
+                      .filter((m) => m.mediaType === item.mediaType).length;
+                    const token = item.mediaType === "audio" ? `@voice${index}` : `@image${index}`;
+                    return (
+                      <button
+                        key={item.nodeId}
+                        onClick={(e) => {
+                          e.stopPropagation();
+                          insertAtCursor(`${token} `);
+                        }}
+                        title={`${item.role || "参考素材"} — ${item.name || item.nodeId}`}
+                        style={{
+                          background: item.mediaType === "audio" ? "rgba(45,212,191,0.10)" : "rgba(167,139,250,0.10)",
+                          border: item.mediaType === "audio" ? "1px solid rgba(45,212,191,0.24)" : "1px solid rgba(167,139,250,0.25)",
+                          borderRadius: 4,
+                          color: item.mediaType === "audio" ? "#5eead4" : "#c4b5fd",
+                          cursor: "pointer",
+                          padding: "1px 6px",
+                          fontSize: 9,
+                          whiteSpace: "nowrap",
+                        }}
+                      >
+                        {item.mediaType === "audio" ? <AudioOutlined /> : <PictureOutlined />} {token} {item.name?.slice(0, 8) || item.nodeId.slice(0, 6)}
+                      </button>
+                    );
+                  })}
+                </div>
+              )}
+              {referenceText && (
+                <div style={{ marginTop: 5, color: "#6b7280", fontSize: 9, lineHeight: 1.45, whiteSpace: "pre-wrap" }}>
+                  生成时会自动附加：{"\n"}{referenceText}
+                </div>
+              )}
+            </div>
+          ) : promptExpanded && (
             <div
               style={{
                 padding: "2px 10px 8px",
@@ -297,10 +456,7 @@ function VideoNode({ data, selected }: NodeProps) {
         <span>🎥 视频节点</span>
         <button
           disabled={isGen || !savedPrompt}
-          onClick={(e) => {
-            e.stopPropagation();
-            onGenerateVideo?.(String((data as any)?._nodeId || segmentId), savedPrompt);
-          }}
+          onClick={handleGenerateClick}
           style={{
             border: "1px solid rgba(167,139,250,0.35)",
             background: isGen ? "rgba(167,139,250,0.12)" : "rgba(167,139,250,0.08)",

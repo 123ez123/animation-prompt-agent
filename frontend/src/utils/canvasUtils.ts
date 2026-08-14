@@ -62,7 +62,7 @@ export function extractNodeImage(node: Node | undefined): string | null {
   const d = node.data as Record<string, any>;
 
   if (node.type === "storyboardNode") return d?.imageUrl || null;
-  if (node.type === "assetNode") return d?.imageUrl || null;
+  if (node.type === "assetNode") return d?.kind === "sound" ? null : d?.imageUrl || null;
   if (node.type === "exportImageNode") return d?.imageUrl || null;
   // video / textAnnotation → 不作为图片参考
   return null;
@@ -160,11 +160,18 @@ export function buildVideoReferenceText(media: InputMedia[]): string {
     .join("\n");
 }
 
-export function prepareVideoPromptForRender(prompt: string, inputMedia: InputMedia[]): string {
-  const cleaned = (prompt || "")
-    .replace(/^@image\d+[：:].*(?:\n|$)/gm, "")
-    .replace(/^@voice\d+[：:].*(?:\n|$)/gm, "")
+export function stripAutoReferenceText(prompt: string): string {
+  return (prompt || "")
+    .replace(/^@(图|image|voice)\d+[：:].*(?:\n|$)/gm, "")
+    .replace(/^@资产[：:].*(?:\n|$)/gm, "")
+    .replace(/当前参考素材\s*\n(?:^@(图|image|voice)\d+[：:].*(?:\n|$)|^@资产[：:].*(?:\n|$))+/gm, "")
+    .replace(/^当前参考素材\s*$/gm, "")
+    .replace(/\n{3,}/g, "\n\n")
     .trim();
+}
+
+export function prepareVideoPromptForRender(prompt: string, inputMedia: InputMedia[]): string {
+  const cleaned = stripAutoReferenceText(prompt || "");
   const refs = buildVideoReferenceText(inputMedia);
   return [cleaned, refs ? `当前参考素材\n${refs}` : ""].filter(Boolean).join("\n\n");
 }
@@ -228,7 +235,7 @@ export interface PreparedRender {
   referenceImages: InputImage[];
 }
 
-/** 为渲染做准备：清理旧 @图N 行 → 拼接新鲜 Ace 块 → 收集参考图。 */
+/** 为渲染做准备：清理旧自动引用 → 拼接当前连线生成的新鲜 Ace 块 → 收集参考图。 */
 export function preparePromptForRender(
   prompt: string,
   inputImages: InputImage[],
@@ -236,8 +243,7 @@ export function preparePromptForRender(
 ): PreparedRender {
   const imgs = inputImages.slice(0, 14); // Runninghub API 最多 14 张参考图
   const base = resolveRefs(prompt, imagePool);
-  // 去掉旧的 @图N 行
-  const cleaned = base.replace(/^@图\d+[：:].*(?:\n|$)/gm, "").trim();
+  const cleaned = stripAutoReferenceText(base);
   const ace = buildAceText(imgs);
   return {
     prompt: [cleaned, ace].filter(Boolean).join("\n\n"),
@@ -385,6 +391,27 @@ const CONNECT_MENU_META: Record<NodeKind, { label: string; icon: string; desc: s
 
 export function getConnectMenuMeta(kind: NodeKind) {
   return CONNECT_MENU_META[kind];
+}
+
+export function canConnectNodes(sourceNode: Node | undefined, targetNode: Node | undefined): boolean {
+  if (!sourceNode || !targetNode || sourceNode.id === targetNode.id) return false;
+  const sourceData = sourceNode.data as Record<string, any>;
+  if (sourceNode.type === "assetNode" && sourceData?.kind === "sound") {
+    return targetNode.type === "videoNode";
+  }
+  if (sourceNode.type === "assetNode") {
+    return targetNode.type === "storyboardNode" || targetNode.type === "videoNode";
+  }
+  if (sourceNode.type === "storyboardNode") {
+    return targetNode.type === "storyboardNode" || targetNode.type === "videoNode";
+  }
+  if (sourceNode.type === "exportImageNode") {
+    return targetNode.type === "storyboardNode" || targetNode.type === "videoNode";
+  }
+  if (targetNode.type === "exportImageNode") return true;
+  if (sourceNode.type === "textAnnotationNode") return targetNode.type === "videoNode";
+  if (sourceNode.type === "videoNode") return targetNode.type !== "assetNode";
+  return false;
 }
 
 /** 根据源/目标节点类型推断连线类型。 */

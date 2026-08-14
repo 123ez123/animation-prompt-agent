@@ -277,7 +277,7 @@ def test_voice_preview_text_is_normalized_to_audition_length() -> None:
 def test_video_content_injects_image_and_voice_references() -> None:
     content, stats = _build_video_content(
         "p",
-        "女孩走进房间。",
+        "女孩走进房间。\n@image1：旧角色\n@voice1：旧音色\n@图2：旧构图\n@资产：旧资产\n\n当前参考素材\n@image1：旧角色",
         [
             {"url": "data:image/png;base64,AAA", "media_type": "image", "role": "角色参考", "name": "林夏"},
             {"url": "data:audio/mpeg;base64,AAA", "media_type": "audio", "role": "角色音色参考", "name": "林夏音色"},
@@ -287,6 +287,10 @@ def test_video_content_injects_image_and_voice_references() -> None:
     assert content[0]["type"] == "text"
     assert "@image1" in content[0]["text"]
     assert "@voice1" in content[0]["text"]
+    assert "旧角色" not in content[0]["text"]
+    assert "旧音色" not in content[0]["text"]
+    assert "旧构图" not in content[0]["text"]
+    assert "旧资产" not in content[0]["text"]
     assert content[1]["type"] == "image_url"
     assert content[1]["role"] == "reference_image"
     assert content[2]["type"] == "audio_url"

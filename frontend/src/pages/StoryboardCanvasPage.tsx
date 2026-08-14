@@ -73,6 +73,7 @@ import {
   resolveRefs,
   tokenizeRefs,
   createNode as createCanvasNode,
+  canConnectNodes,
   inferEdgeType,
   getMarkerEnd,
   CONNECTABLE_KINDS,
@@ -111,6 +112,14 @@ interface HistoryEntry {
   nodes: Node[];
   edges: Edge[];
 }
+
+interface CanvasViewport {
+  x: number;
+  y: number;
+  zoom: number;
+}
+
+const viewportCache = new Map<string, CanvasViewport>();
 
 // ── Column layout ──────────────────────────────────────
 
@@ -221,19 +230,21 @@ function dagreLayout(
 
     const assets = segAssets.get(f.segmentId) || [];
     assets.forEach((a) => {
-      edges.push({
-        id: `ae-${a.id}-${f.segmentId}`,
-        source: `asset-${a.id}`,
-        target: f.segmentId,
-        type: "assetEdge",
-        style: { strokeDasharray: "6 4" },
-        markerEnd: {
-          type: MarkerType.ArrowClosed,
-          color: "#a78bfa",
-          width: 14,
-          height: 14,
-        },
-      });
+      if (a.kind !== "sound") {
+        edges.push({
+          id: `ae-${a.id}-${f.segmentId}`,
+          source: `asset-${a.id}`,
+          target: f.segmentId,
+          type: "assetEdge",
+          style: { strokeDasharray: "6 4" },
+          markerEnd: {
+            type: MarkerType.ArrowClosed,
+            color: "#a78bfa",
+            width: 14,
+            height: 14,
+          },
+        });
+      }
       edges.push({
         id: `ave-${a.id}-video-${f.segmentId}`,
         source: `asset-${a.id}`,
@@ -272,7 +283,9 @@ function debouncedSave(
   nodes: Node[],
   edges: Edge[],
   timerRef: React.MutableRefObject<ReturnType<typeof setTimeout> | null>,
+  viewport?: CanvasViewport | null,
 ) {
+  if (viewport) viewportCache.set(pid, viewport);
   window.dispatchEvent(new CustomEvent("canvas-save-status", { detail: "dirty" }));
   if (timerRef.current) clearTimeout(timerRef.current);
   timerRef.current = setTimeout(async () => {
@@ -334,6 +347,7 @@ function debouncedSave(
           style: e.style,
           markerEnd: e.markerEnd,
         })),
+        viewport: viewport || viewportCache.get(pid),
       };
       await saveStoryboard(pid, payload);
       window.dispatchEvent(new CustomEvent("canvas-save-status", { detail: "saved" }));
@@ -341,6 +355,108 @@ function debouncedSave(
       window.dispatchEvent(new CustomEvent("canvas-save-status", { detail: "failed" }));
     }
   }, 2000);
+}
+
+function segmentOrderKey(node: Node): string {
+  const sid = String((node.data as any)?.segmentId || node.id);
+  const match = sid.match(/\d+/);
+  return `${match ? String(match[0]).padStart(6, "0") : "999999"}-${sid}`;
+}
+
+function arrangeNodesInProductionColumns(nodes: Node[]): Node[] {
+  const storyboards = nodes
+    .filter((n) => n.type === "storyboardNode")
+    .sort((a, b) => segmentOrderKey(a).localeCompare(segmentOrderKey(b)));
+  const storyboardY = new Map<string, number>();
+  storyboards.forEach((n, index) => {
+    storyboardY.set(String((n.data as any)?.segmentId || n.id), index * 340);
+  });
+
+  const assetRow: Record<string, number> = {};
+  const sideRow: Record<string, number> = {};
+  const assetX: Record<string, number> = {
+    sound: 0,
+    location: 230,
+    character: 460,
+    prop: 690,
+    vehicle: 690,
+    other: 690,
+  };
+
+  return nodes.map((node) => {
+    const data = node.data as any;
+    if (node.type === "assetNode") {
+      const kind = String(data?.kind || "other");
+      const column = assetX[kind] ?? assetX.other;
+      const rowKey = String(column);
+      const row = assetRow[rowKey] ?? 0;
+      assetRow[rowKey] = row + 1;
+      return { ...node, position: { x: column, y: row * 180 } };
+    }
+    if (node.type === "storyboardNode") {
+      const sid = String(data?.segmentId || node.id);
+      return { ...node, position: { x: 1040, y: storyboardY.get(sid) ?? 0 } };
+    }
+    if (node.type === "videoNode") {
+      const sid = String(data?.segmentId || node.id.replace(/^video-/, ""));
+      return { ...node, position: { x: 1400, y: storyboardY.get(sid) ?? 0 } };
+    }
+    const sideKey = node.type || "other";
+    const row = sideRow[sideKey] ?? 0;
+    sideRow[sideKey] = row + 1;
+    return { ...node, position: { x: 1740, y: row * 260 } };
+  });
+}
+
+function edgeReferenceLabel(edge: Edge, nodes: Node[], edges: Edge[]): string {
+  const source = nodes.find((n) => n.id === edge.source);
+  const target = nodes.find((n) => n.id === edge.target);
+  if (!source || !target) return "";
+
+  if (edge.type === "assetEdge") {
+    const incoming = edges
+      .filter((e) => e.target === edge.target && e.type === "assetEdge")
+      .map((e) => nodes.find((n) => n.id === e.source))
+      .filter(Boolean) as Node[];
+    const visualIncoming = incoming.filter((n) => !((n.data as any)?.kind === "sound"));
+    const audioIncoming = incoming.filter((n) => (n.data as any)?.kind === "sound");
+    if ((source.data as any)?.kind === "sound") {
+      const idx = Math.max(0, audioIncoming.findIndex((n) => n.id === source.id)) + 1;
+      return `@voice${idx}`;
+    }
+    const idx = Math.max(0, visualIncoming.findIndex((n) => n.id === source.id)) + 1;
+    return target.type === "videoNode" ? `@image${idx}` : `@图${idx}`;
+  }
+
+  if (source.type === "storyboardNode" && target.type === "videoNode") return "构图";
+  if (source.type === "storyboardNode" && target.type === "storyboardNode") return "下一段";
+  return "";
+}
+
+function enrichEdgesWithReferenceLabels(edges: Edge[], nodes: Node[]): Edge[] {
+  const selectedNodeIds = new Set(nodes.filter((node) => node.selected).map((node) => node.id));
+  return edges.map((edge) => {
+    const label = edgeReferenceLabel(edge, nodes, edges);
+    const highlighted = selectedNodeIds.has(edge.source) || selectedNodeIds.has(edge.target);
+    return {
+      ...edge,
+      data: {
+        ...(edge.data || {}),
+        ...(label ? { label } : {}),
+        highlighted,
+        dimmed: selectedNodeIds.size > 0 && !highlighted,
+      },
+    };
+  });
+}
+
+function inferDroppedAssetKind(fileName: string): string {
+  const name = fileName.toLowerCase();
+  if (/角色|人物|character|char|person|face|body/.test(name)) return "character";
+  if (/场景|地点|背景|location|scene|room|street|hospital|school|home|bg/.test(name)) return "location";
+  if (/道具|物品|prop|item|object|weapon|bag|phone/.test(name)) return "prop";
+  if (/载具|车|vehicle|car|ship|plane|bike/.test(name)) return "vehicle";
+  return "other";
 }
 
 // ── Insert-node popover ──
@@ -452,12 +568,15 @@ function ConnectMenuPopover({
 }) {
   const sourceNode = nodes.find((n) => n.id === sourceNodeId);
   const kinds: NodeKind[] = sourceNode
-    ? (CONNECTABLE_KINDS[sourceNode.type as string] || ["storyboard", "asset", "video", "text"])
+    ? ((sourceNode.type === "assetNode" && (sourceNode.data as any)?.kind === "sound")
+        ? ["video"]
+        : (CONNECTABLE_KINDS[sourceNode.type as string] || ["storyboard", "asset", "video", "text"]))
     : ["storyboard", "asset", "video", "text"];
 
   const addOne = (kind: NodeKind) => {
     if (!sourceNode) return;
     const newNode = createCanvasNode(kind, { x: flowX, y: flowY }, sourceNode);
+    if (!canConnectNodes(sourceNode, newNode)) return;
     const edgeType = inferEdgeType(sourceNode, newNode);
     const marker = getMarkerEnd(edgeType);
     const newEdge: Edge = {
@@ -589,6 +708,8 @@ interface InnerCanvasProps {
   // Save debounce timer ref (shared between page & InnerCanvas)
   saveTimerRef: React.MutableRefObject<ReturnType<typeof setTimeout> | null>;
   nodesVersion: number;
+  savedViewport?: CanvasViewport;
+  onViewportChange: (viewport: CanvasViewport) => void;
 }
 
 function InnerCanvas({
@@ -613,6 +734,8 @@ function InnerCanvas({
   batchDone,
   saveTimerRef,
   nodesVersion,
+  savedViewport,
+  onViewportChange,
 }: InnerCanvasProps) {
   const [nodes, setNodes, onNodesChangeRaw] = useNodesState(initialNodes);
   const [edges, setEdges, onEdgesChangeRaw] = useEdgesState(initialEdges);
@@ -627,6 +750,7 @@ function InnerCanvas({
   // ── Canvas lock ──
   const [isLocked, setIsLocked] = useState(false);
   const [panMode, setPanMode] = useState(false);
+  const initialViewportRef = useRef<CanvasViewport | undefined>(savedViewport);
 
   useEffect(() => {
     const handler = (event: Event) => {
@@ -796,6 +920,10 @@ function InnerCanvas({
         if (existingEdges.has(key)) continue;
         const srcNode = nodes.find((n) => n.id === sourceId);
         if (!srcNode) continue;
+        if (!canConnectNodes(srcNode, targetNode)) {
+          message.warning("声音资产只能连接到视频节点");
+          continue;
+        }
         const edgeType = inferEdgeType(srcNode, targetNode);
         const marker = getMarkerEnd(edgeType);
         newEdges.push({
@@ -1071,6 +1199,10 @@ function InnerCanvas({
       }),
     [nodes, onRender, onGenerateVideo, renderingJobs, handleImageClick],
   );
+  const edgesWithLabels = useMemo(
+    () => enrichEdgesWithReferenceLabels(edges, nodes),
+    [edges, nodes],
+  );
 
   // ── Context menu items ──
   const ctxMenuItems = useMemo(() => {
@@ -1251,9 +1383,9 @@ function InnerCanvas({
   const handleDrop = useCallback(
     async (event: React.DragEvent) => {
       event.preventDefault();
-      const files = Array.from(event.dataTransfer.files).filter(
-        (f) => f.type.startsWith("image/"),
-      );
+      const allFiles = Array.from(event.dataTransfer.files);
+      const files = allFiles.filter((f) => f.type.startsWith("image/"));
+      const skippedCount = allFiles.length - files.length;
       if (files.length === 0) return;
 
       const dropPos = screenToFlowPosition({ x: event.clientX, y: event.clientY });
@@ -1262,11 +1394,11 @@ function InnerCanvas({
 
       message.loading({ content: `正在上传 ${files.length} 个文件...`, key: "drop-upload", duration: 0 });
 
-      const results: Array<{ name: string; url: string }> = [];
+      const results: Array<{ name: string; url: string; kind: string }> = [];
       for (const file of files) {
         try {
           const res = await uploadCanvasImage(pid!, file);
-          results.push({ name: file.name, url: res.url });
+          results.push({ name: file.name, url: res.url, kind: inferDroppedAssetKind(file.name) });
         } catch {
           message.error(`${file.name} 上传失败`);
         }
@@ -1281,20 +1413,20 @@ function InnerCanvas({
         const assetId = `drop-${Date.now()}-${i}`;
         const nodeId = `asset-${assetId}`;
         newNodes.push({
-          id: nodeId,
-          type: "assetNode",
+              id: nodeId,
+              type: "assetNode",
           position: {
             x: canvasX + i * (ASSET_W + 16) - ASSET_W / 2,
             y: canvasY - ASSET_H / 2,
           },
           draggable: true,
           data: {
-            assetId,
-            name: r.name.replace(/\.[^.]+$/, "").slice(0, 20),
-            kind: "other",
-            imageUrl: r.url,
-          },
-        });
+                assetId,
+                name: r.name.replace(/\.[^.]+$/, "").slice(0, 20),
+                kind: r.kind,
+                imageUrl: r.url,
+              },
+            });
       });
 
       setNodes((nds) => {
@@ -1303,7 +1435,9 @@ function InnerCanvas({
         if (pid) debouncedSave(pid, updated, edges, saveTimerRef);
         return updated;
       });
-      message.success(`已添加 ${results.length} 个资源节点（已保存到项目目录）`);
+      message.success(
+        `已添加 ${results.length} 个图片素材节点${skippedCount ? `，跳过 ${skippedCount} 个非图片文件` : ""}。可选中节点后在右侧修改类型。`,
+      );
     },
     [pid, edges, onLayoutChange, saveTimerRef, setNodes],
   );
@@ -1312,6 +1446,16 @@ function InnerCanvas({
     event.preventDefault();
     event.dataTransfer.dropEffect = "copy";
   }, []);
+
+  const handleAutoArrange = useCallback(() => {
+    const arranged = arrangeNodesInProductionColumns(nodes);
+    setNodes(arranged);
+    onLayoutChange(arranged, edges);
+    snapshotHistory(arranged, edges);
+    if (pid) debouncedSave(pid, arranged, edges, saveTimerRef);
+    window.setTimeout(() => fitView({ padding: 0.15, duration: 400 }), 0);
+    message.success("已按生产列整理画布");
+  }, [nodes, edges, setNodes, onLayoutChange, snapshotHistory, pid, saveTimerRef, fitView]);
 
   // ── Keyboard shortcuts ──
   const onKeyDown = useCallback(
@@ -1415,7 +1559,7 @@ function InnerCanvas({
     <div style={{ width: "100%", height: "100%", position: "relative" }} onKeyDown={onKeyDown} tabIndex={0}>
       <ReactFlow
         nodes={nodesWithCallbacks}
-        edges={edges}
+        edges={edgesWithLabels}
         onNodesChange={onNodesChange}
         onEdgesChange={onEdgesChange}
         onNodesDelete={handleNodesDelete}
@@ -1427,7 +1571,8 @@ function InnerCanvas({
         defaultEdgeOptions={defaultEdgeOptions}
         snapToGrid
         snapGrid={[20, 20]}
-        fitView
+        defaultViewport={initialViewportRef.current || { x: 0, y: 0, zoom: 0.8 }}
+        fitView={!initialViewportRef.current}
         fitViewOptions={{ padding: 0.15 }}
         deleteKeyCode={isLocked ? null : ["Backspace", "Delete"]}
         multiSelectionKeyCode="Shift"
@@ -1445,6 +1590,15 @@ function InnerCanvas({
         onEdgeContextMenu={handleEdgeContextMenu}
         onDrop={handleDrop}
         onDragOver={handleDragOver}
+        onMoveEnd={(_, viewport) => {
+          const nextViewport = {
+            x: viewport.x,
+            y: viewport.y,
+            zoom: viewport.zoom,
+          };
+          onViewportChange(nextViewport);
+          if (pid) debouncedSave(pid, nodes, edges, saveTimerRef, nextViewport);
+        }}
         onlyRenderVisibleElements
         onDoubleClick={(event: React.MouseEvent) => {
           if (panMode) return;
@@ -1662,7 +1816,22 @@ function InnerCanvas({
                   size="small"
                   value={selectedData.kind || "other"}
                   style={{ width: "100%" }}
-                  onChange={(kind) => updateNodeData(selectedNode.id, { kind })}
+                  onChange={(kind) => {
+                    updateNodeData(selectedNode.id, { kind });
+                    if (kind === "sound") {
+                      const nextEdges = edges.filter((edge) => {
+                        if (edge.source !== selectedNode.id) return true;
+                        const target = nodes.find((node) => node.id === edge.target);
+                        return target?.type === "videoNode";
+                      });
+                      if (nextEdges.length !== edges.length) {
+                        setEdges(nextEdges);
+                        onLayoutChange(nodes, nextEdges);
+                        if (pid) debouncedSave(pid, nodes, nextEdges, saveTimerRef);
+                        message.info("声音资产只保留到视频节点的连线");
+                      }
+                    }
+                  }}
                   options={[
                     { value: "character", label: "角色" },
                     { value: "location", label: "场景" },
@@ -2065,6 +2234,24 @@ function InnerCanvas({
         {/* Separator */}
         <div style={{ width: 1, height: 18, background: "#1e293b", margin: "0 2px" }} />
 
+        {/* Auto arrange */}
+        <Tooltip title="按生产列整理节点">
+          <button
+            onClick={handleAutoArrange}
+            style={{
+              width: 30, height: 30, borderRadius: 6, border: "none",
+              background: "transparent", color: "#93a0b2", cursor: "pointer",
+              display: "flex", alignItems: "center", justifyContent: "center",
+              fontSize: 13, transition: "all 0.15s",
+            }}
+          >
+            <FileImageOutlined />
+          </button>
+        </Tooltip>
+
+        {/* Separator */}
+        <div style={{ width: 1, height: 18, background: "#1e293b", margin: "0 2px" }} />
+
         {/* Copy */}
         <Tooltip title="复制选中 Ctrl+C">
           <button
@@ -2404,6 +2591,7 @@ export default function StoryboardCanvasPage() {
 
   const [canvasNodes, setCanvasNodes] = useState<Node[]>([]);
   const [canvasEdges, setCanvasEdges] = useState<Edge[]>([]);
+  const [savedViewport, setSavedViewport] = useState<CanvasViewport | undefined>();
 
   // ── Debounced save timer ref ──
   const saveTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
@@ -2471,6 +2659,15 @@ export default function StoryboardCanvasPage() {
         getStoryboard(pid),
       ]);
       setProject(proj);
+      const loadedViewport = sbData.viewport && typeof sbData.viewport.zoom === "number"
+        ? {
+            x: Number(sbData.viewport.x || 0),
+            y: Number(sbData.viewport.y || 0),
+            zoom: Number(sbData.viewport.zoom || 1),
+          }
+        : undefined;
+      setSavedViewport(loadedViewport);
+      if (loadedViewport) viewportCache.set(pid, loadedViewport);
 
       const segments = epDoc.data?.segments || [];
       const prompts = promptDoc.data?.prompts || [];
@@ -2672,18 +2869,24 @@ export default function StoryboardCanvasPage() {
           }
         }
         // Restore saved edges, add missing segment + asset edges
-        edgesToSet = (sbData.edges || []).map((e: any) => ({
-          id: e.id,
-          source: e.source,
-          target: e.target,
-          type: e.type || "gradient",
-          animated: e.animated ?? true,
-          style: e.style || { stroke: "#70a7ff", strokeWidth: 2 },
-          markerEnd: e.markerEnd || {
-            type: MarkerType.ArrowClosed,
-            color: e.type === "assetEdge" ? "#a78bfa" : "#70a7ff",
-          },
-        }));
+        edgesToSet = (sbData.edges || [])
+          .map((e: any) => ({
+            id: e.id,
+            source: e.source,
+            target: e.target,
+            type: e.type || "gradient",
+            animated: e.animated ?? true,
+            style: e.style || { stroke: "#70a7ff", strokeWidth: 2 },
+            markerEnd: e.markerEnd || {
+              type: MarkerType.ArrowClosed,
+              color: e.type === "assetEdge" ? "#a78bfa" : "#70a7ff",
+            },
+          }))
+          .filter((e: Edge) => {
+            const source = nodesToSet.find((n) => n.id === e.source);
+            const target = nodesToSet.find((n) => n.id === e.target);
+            return canConnectNodes(source, target);
+          });
         // Add missing segment→segment edges
         const segNodes = nodesToSet.filter((n) => n.type === "storyboardNode");
         if (segNodes.length > 1) {
@@ -2716,7 +2919,7 @@ export default function StoryboardCanvasPage() {
         for (const [segId, assets] of segAssets) {
           for (const a of assets) {
             const key = `asset-${a.id}->${segId}`;
-            if (!existingAssetEdges.has(key)) {
+            if (a.kind !== "sound" && !existingAssetEdges.has(key)) {
               edgesToSet.push({
                 id: `ae-${a.id}-${segId}`,
                 source: `asset-${a.id}`,
@@ -3249,6 +3452,7 @@ export default function StoryboardCanvasPage() {
           style: e.style,
           markerEnd: e.markerEnd,
         })),
+        viewport: savedViewport || viewportCache.get(pid),
       };
       await saveStoryboard(pid, payload);
       window.dispatchEvent(new CustomEvent("canvas-save-status", { detail: "saved" }));
@@ -3327,6 +3531,8 @@ export default function StoryboardCanvasPage() {
                 batchDone={batchDone}
                 saveTimerRef={saveTimerRef}
                 nodesVersion={nodesVersion}
+                savedViewport={savedViewport}
+                onViewportChange={setSavedViewport}
               />
             </ReactFlowProvider>
           </div>

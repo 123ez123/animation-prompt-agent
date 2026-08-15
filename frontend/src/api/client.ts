@@ -88,6 +88,8 @@ export const markAssetNone = (pid: string, aid: string) =>
   api.post(`/projects/${pid}/assets/${aid}/none`).then((r) => r.data);
 export const generateAssetImage = (pid: string, aid: string, prompt?: string) =>
   api.post(`/projects/${pid}/assets/${aid}/generate`, prompt ? { prompt } : {}).then((r) => r.data);
+export const generateAssetImageJob = (pid: string, aid: string, prompt?: string) =>
+  api.post(`/projects/${pid}/assets/${aid}/generate-job`, prompt ? { prompt } : {}).then((r) => r.data);
 export const createStateAsset = (
   pid: string,
   aid: string,

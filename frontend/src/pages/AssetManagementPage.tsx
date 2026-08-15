@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useState } from "react";
+import { useCallback, useEffect, useRef, useState } from "react";
 import { useParams } from "react-router-dom";
 import {
   Typography,
@@ -26,7 +26,8 @@ import {
   uploadAssetImage,
   markAssetNone,
   generateAssetVoiceDesign,
-  generateAssetImage,
+  generateAssetImageJob,
+  getJob,
   createStateAsset,
 } from "../api/client";
 import { resolveUrl } from "../api/utils";
@@ -68,6 +69,10 @@ interface AssetItem {
   voice_design_prompt?: string;
   gen_prompt?: string;
   gen_history?: Array<{ path?: string; prompt?: string; created_at?: string }>;
+  generation_status?: "generating" | "ready" | "failed" | string;
+  generation_error?: string;
+  renderJobId?: string;
+  generation_started_at?: string;
 }
 
 const TYPE_CONFIG: Record<string, { label: string; color: string; bg: string }> = {
@@ -89,6 +94,10 @@ const SOURCE_LABELS: Record<string, string> = {
 function formatResolution(dim?: { width: number; height: number }) {
   if (!dim?.width || !dim?.height) return "读取中";
   return `${dim.width}×${dim.height}`;
+}
+
+function isAssetImageGenerating(asset?: AssetItem | null) {
+  return !!asset && asset.type !== "sound" && asset.generation_status === "generating" && !!asset.renderJobId;
 }
 
 export default function AssetManagementPage() {
@@ -159,6 +168,7 @@ export default function AssetManagementPage() {
 
   const [genLoading, setGenLoading] = useState<Record<string, boolean>>({});
   const [voiceLoading, setVoiceLoading] = useState<Record<string, boolean>>({});
+  const assetJobTimers = useRef<Record<string, ReturnType<typeof setInterval>>>({});
   const [viewAsset, setViewAsset] = useState<AssetItem | null>(null);
   const [previewAsset, setPreviewAsset] = useState<AssetItem | null>(null);
   const [versionAsset, setVersionAsset] = useState<AssetItem | null>(null);
@@ -220,31 +230,85 @@ export default function AssetManagementPage() {
     message.success("已切换版本，记得点击保存修改");
   };
 
+  const stopAssetJobPoll = useCallback((aid: string) => {
+    const timer = assetJobTimers.current[aid];
+    if (timer) clearInterval(timer);
+    delete assetJobTimers.current[aid];
+  }, []);
+
+  const mergeAssetState = useCallback((aid: string, patch: Partial<AssetItem>) => {
+    setAssets((prev) => prev.map((a) => (a.id === aid ? { ...a, ...patch } : a)));
+    setViewAsset((prev) => (prev?.id === aid ? { ...prev, ...patch } : prev));
+    setVersionAsset((prev) => (prev?.id === aid ? { ...prev, ...patch } : prev));
+  }, []);
+
+  const pollAssetJob = useCallback((aid: string, jobId: string) => {
+    if (!pid || !jobId || assetJobTimers.current[aid]) return;
+
+    const pollOnce = async () => {
+      try {
+        const job = await getJob(jobId);
+        if (job.status === "success") {
+          stopAssetJobPoll(aid);
+          const nextAsset = job.result?.asset;
+          if (nextAsset) {
+            mergeAssetState(aid, nextAsset);
+            if (nextAsset.gen_prompt) setEditPrompt(nextAsset.gen_prompt);
+          } else {
+            mergeAssetState(aid, { generation_status: "ready", generation_error: "", renderJobId: "" });
+            load();
+          }
+          setGenLoading((prev) => ({ ...prev, [aid]: false }));
+          message.success(`${aid} AI 概念图已生成`);
+        } else if (job.status === "failed") {
+          stopAssetJobPoll(aid);
+          const errorText = job.error || "生成失败，请检查 API 配置或余额";
+          mergeAssetState(aid, { generation_status: "failed", generation_error: errorText, renderJobId: "" });
+          setGenLoading((prev) => ({ ...prev, [aid]: false }));
+          if (!showApiErrorModal(errorText, "image", "生成失败")) {
+            message.error(errorText);
+          }
+        }
+      } catch {
+        // 查询偶发失败不立刻打断任务，下一轮继续查。
+      }
+    };
+
+    assetJobTimers.current[aid] = setInterval(pollOnce, 3000);
+    pollOnce();
+  }, [load, mergeAssetState, message, pid, stopAssetJobPoll]);
+
+  useEffect(() => {
+    assets.forEach((asset) => {
+      if (isAssetImageGenerating(asset)) {
+        setGenLoading((prev) => ({ ...prev, [asset.id]: true }));
+        pollAssetJob(asset.id, asset.renderJobId!);
+      }
+    });
+  }, [assets, pollAssetJob]);
+
+  useEffect(() => {
+    return () => {
+      Object.values(assetJobTimers.current).forEach((timer) => clearInterval(timer));
+      assetJobTimers.current = {};
+    };
+  }, []);
+
   const handleGenerateAsset = async (aid: string, prompt?: string) => {
     setGenLoading((prev) => ({ ...prev, [aid]: true }));
     try {
-      const res = await generateAssetImage(pid!, aid, prompt);
-
-      // 用函数式 setState — 基于最新状态更新，避免并发竞态
-      setAssets((prev) => prev.map((a) => (a.id === aid ? { ...a, ...res.asset } : a)));
-
-      // refresh viewAsset if modal is open for this asset
-      setViewAsset((prev) => {
-        if (prev?.id === aid) {
-          const merged = { ...prev, ...res.asset };
-          setEditPrompt((res.asset as any).gen_prompt || "");
-          return merged;
-        }
-        return prev;
-      });
-
-      message.success(`${aid} AI 概念图已生成`);
+      const res = await generateAssetImageJob(pid!, aid, prompt);
+      if (res.asset) mergeAssetState(aid, res.asset);
+      if (res.job_id) {
+        pollAssetJob(aid, res.job_id);
+        message.success(`${aid} 已提交生成，离开页面后进度也会保留`);
+      }
     } catch (e: any) {
       const detail = e?.response?.data?.detail || e?.message || "生成失败";
+      mergeAssetState(aid, { generation_status: "failed", generation_error: String(detail), renderJobId: "" });
       if (!showApiErrorModal(e, "image", "生成失败")) {
         message.error(typeof detail === "string" ? detail : "生成失败，请重试");
       }
-    } finally {
       setGenLoading((prev) => ({ ...prev, [aid]: false }));
     }
   };
@@ -349,6 +413,10 @@ export default function AssetManagementPage() {
       voice_design_prompt: a.voice_design_prompt || "",
       gen_prompt: a.gen_prompt || "",
       gen_history: a.gen_history || [],
+      generation_status: a.generation_status || "",
+      generation_error: a.generation_error || "",
+      renderJobId: a.renderJobId || "",
+      generation_started_at: a.generation_started_at || "",
     }));
     setEpisodeData(data);
 
@@ -383,9 +451,10 @@ export default function AssetManagementPage() {
         const isStateAsset = !!(asset.state_variant || asset.base_asset_id);
         const baseAsset = assets.find((a) => a.id === asset.base_asset_id);
         const isReusedAsset = asset.reuse_status === "reused" || !!asset.reused_from_project_id;
-        const isReady = asset.status === "ready" && !!asset.path;
-        const isSoundAsset = asset.type === "sound";
-        const linkedCharacter = assets.find((a) => a.id === asset.character_asset_id);
+	        const isReady = asset.status === "ready" && !!asset.path;
+	        const isSoundAsset = asset.type === "sound";
+	        const isGenerating = isAssetImageGenerating(asset) || !!genLoading[asset.id];
+	        const linkedCharacter = assets.find((a) => a.id === asset.character_asset_id);
         return (
         <Card
           key={asset.id}
@@ -485,10 +554,11 @@ export default function AssetManagementPage() {
             alignItems: "center",
             justifyContent: "center",
             marginBottom: 8,
-            minHeight: 130,
-            borderRadius: "var(--radius-sm)",
-            overflow: "hidden",
-          }}>
+	            minHeight: 130,
+	            borderRadius: "var(--radius-sm)",
+	            overflow: "hidden",
+	            position: "relative",
+	          }}>
             {(asset.status === "ready" && asset.path && isSoundAsset) ? (
               <div style={{
                 width: "100%",
@@ -625,10 +695,39 @@ export default function AssetManagementPage() {
                   <p style={{ color: "var(--text-secondary)", fontSize: 11, margin: 0 }}>
                     {isSoundAsset ? "导入 MiniMax 下载的音色样本" : "拖入图片或点击上传"}
                   </p>
-                </Dragger>
-              </div>
-            )}
-          </div>
+	                </Dragger>
+	              </div>
+	            )}
+	            {isGenerating && !isSoundAsset && (
+	              <div
+	                style={{
+	                  position: "absolute",
+	                  inset: 0,
+	                  zIndex: 8,
+	                  display: "flex",
+	                  flexDirection: "column",
+	                  alignItems: "center",
+	                  justifyContent: "center",
+	                  gap: 8,
+	                  padding: 14,
+	                  textAlign: "center",
+	                  color: "var(--text-primary)",
+	                  background: "rgba(255, 255, 255, 0.16)",
+	                  backdropFilter: "blur(12px) saturate(135%)",
+	                  WebkitBackdropFilter: "blur(12px) saturate(135%)",
+	                  border: "1px solid rgba(255,255,255,0.24)",
+	                }}
+	              >
+	                <Spin size="small" />
+	                <Typography.Text strong style={{ fontSize: 12, color: "var(--text-primary)" }}>
+	                  资产图片生成中
+	                </Typography.Text>
+	                <Typography.Text style={{ fontSize: 11, color: "var(--text-secondary)" }}>
+	                  可离开页面，回来后状态会继续保留
+	                </Typography.Text>
+	              </div>
+	            )}
+	          </div>
 
           {/* Action buttons */}
           <Space style={{ justifyContent: "flex-end", width: "100%", marginTop: "auto" }}>
@@ -661,12 +760,13 @@ export default function AssetManagementPage() {
                 <Button
                   size="small"
                   type="dashed"
-                  icon={<RobotOutlined />}
-                  loading={genLoading[asset.id]}
-                  onClick={() => handleGenerateAsset(asset.id)}
-                >
-                  {genLoading[asset.id] ? "生成中…" : isReady ? "重新生成" : isStateAsset ? "派生生成" : "AI 生成"}
-                </Button>
+	                  icon={<RobotOutlined />}
+	                  loading={isGenerating}
+	                  disabled={isGenerating}
+	                  onClick={() => handleGenerateAsset(asset.id)}
+	                >
+	                  {isGenerating ? "生成中…" : isReady ? "重新生成" : isStateAsset ? "派生生成" : "AI 生成"}
+	                </Button>
               </Tooltip>
             )}
             {!isStateAsset && !isSoundAsset && (
@@ -833,18 +933,42 @@ export default function AssetManagementPage() {
                       }}
                     />
                   </Tooltip>
-                </div>
-              ) : (
-                <div style={{
-                  width: "100%", height: 300, borderRadius: 8,
+	                </div>
+	              ) : (
+	                <div style={{
+	                  width: "100%", height: 300, borderRadius: 8,
                   background: "var(--bg-input)", display: "flex",
                   alignItems: "center", justifyContent: "center",
                   border: "1px dashed var(--border-default)",
                 }}>
-                  <PictureOutlined style={{ fontSize: 48, color: "var(--text-muted)" }} />
-                </div>
-              )}
-            </div>
+	                  <PictureOutlined style={{ fontSize: 48, color: "var(--text-muted)" }} />
+	                </div>
+	              )}
+	              {(isAssetImageGenerating(viewAsset) || !!genLoading[viewAsset.id]) && (
+	                <div
+	                  style={{
+	                    position: "absolute",
+	                    inset: 0,
+	                    zIndex: 5,
+	                    display: "flex",
+	                    flexDirection: "column",
+	                    alignItems: "center",
+	                    justifyContent: "center",
+	                    gap: 8,
+	                    borderRadius: 8,
+	                    background: "rgba(255,255,255,0.18)",
+	                    backdropFilter: "blur(14px) saturate(135%)",
+	                    WebkitBackdropFilter: "blur(14px) saturate(135%)",
+	                  }}
+	                >
+	                  <Spin />
+	                  <Typography.Text strong>资产图片生成中</Typography.Text>
+	                  <Typography.Text style={{ color: "var(--text-secondary)", fontSize: 12 }}>
+	                    可切换页面，回来后这里会继续显示
+	                  </Typography.Text>
+	                </div>
+	              )}
+	            </div>
 
             {/* 右侧：提示词编辑 + 操作 */}
             <div style={{ flex: 1, display: "flex", flexDirection: "column", gap: 12 }}>
@@ -860,14 +984,15 @@ export default function AssetManagementPage() {
                 style={{ fontSize: 12, lineHeight: 1.7 }}
               />
               <Space>
-                <Button
-                  type="primary"
-                  icon={<RobotOutlined />}
-                  loading={genLoading[viewAsset.id]}
-                  onClick={() => handleGenerateAsset(viewAsset.id, editPrompt || undefined)}
-                >
-                  {editPrompt ? "用此提示词生成" : "AI 自动生成"}
-                </Button>
+	                <Button
+	                  type="primary"
+	                  icon={<RobotOutlined />}
+	                  loading={isAssetImageGenerating(viewAsset) || !!genLoading[viewAsset.id]}
+	                  disabled={isAssetImageGenerating(viewAsset) || !!genLoading[viewAsset.id]}
+	                  onClick={() => handleGenerateAsset(viewAsset.id, editPrompt || undefined)}
+	                >
+	                  {isAssetImageGenerating(viewAsset) || !!genLoading[viewAsset.id] ? "生成中…" : editPrompt ? "用此提示词生成" : "AI 自动生成"}
+	                </Button>
                 {viewAsset.path && (
                   <Button
                     icon={<HistoryOutlined />}

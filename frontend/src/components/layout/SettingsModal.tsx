@@ -36,14 +36,14 @@ const PANEL_STYLE: CSSProperties = {
 
 const IMAGE_MODEL_PRESETS = [
   {
-    label: "RunningHub 全能图片 V2（当前默认）",
+    label: "RunningHub 全能图片 V2",
     value: "rhart-v2",
     textEndpoint: "rhart-image-n-g31-flash/text-to-image",
     imageEndpoint: "rhart-image-n-g31-flash/image-to-image",
     hint: "便宜通用，适合大量资产草图和构图测试。",
   },
   {
-    label: "OpenAI GPT Image 2.0 经济版",
+    label: "OpenAI GPT Image 2.0 经济版（当前默认）",
     value: "gpt-image-2-economy",
     textEndpoint: "rhart-image-g-2/text-to-image",
     imageEndpoint: "rhart-image-g-2/image-to-image",

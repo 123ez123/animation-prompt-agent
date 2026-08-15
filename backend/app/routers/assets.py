@@ -1,8 +1,10 @@
 """资产和图片上传路由。"""
 from __future__ import annotations
 
+import asyncio
 import json
 import re
+import secrets
 import threading
 import time
 import base64
@@ -14,8 +16,8 @@ from fastapi import APIRouter, Depends, File, Header, HTTPException, UploadFile
 from PIL import Image
 from sqlalchemy.orm import Session
 
-from ..database import get_db
-from ..models import Document, Project
+from ..database import SessionLocal, get_db
+from ..models import Document, Job, Project
 from ..services.storage import asset_disk_path, project_data_dir, safe_file_path
 from ..services.asset_library import project_series_id, save_assets_to_series_library
 from ..services.operation_logs import add_operation_log
@@ -402,8 +404,64 @@ def create_state_asset(pid: str, aid: str, body: dict, db: Session = Depends(get
         return {"ok": True, "asset": new_asset, "assets": assets, "version": doc.version}
 
 
+@router.post("/api/projects/{pid}/assets/{aid}/generate-job")
+async def generate_asset_image_job(pid: str, aid: str, body: dict | None = None, db: Session = Depends(get_db)):
+    """提交资产图片生成后台任务。
+
+    中文说明：旧接口是同步等待生图完成，用户切页面时前端反馈容易丢。
+    这里先把 renderJobId 写进资产数据，再交给后台继续跑，页面回来也能恢复“生成中”。
+    """
+    data, _ = _get_episode_data(pid, db)
+    asset = _find_asset(data, aid)
+    if not asset:
+        raise HTTPException(404, "资产编号不存在")
+    if asset.get("type") == "sound":
+        raise HTTPException(400, "角色音色资产不走图片生成；请使用音色编辑或上传音频样本")
+
+    job_id = f"job_{secrets.token_hex(6)}"
+    job = Job(id=job_id, project_id=pid, kind="asset_image_generate", status="running")
+    job.result = json.dumps({
+        "stage": "submitting",
+        "asset_id": aid,
+        "asset_name": asset.get("name", aid),
+    }, ensure_ascii=False)
+    db.add(job)
+
+    def _mark_running(asset_latest: dict) -> None:
+        asset_latest.update({
+            "generation_status": "generating",
+            "generation_error": "",
+            "renderJobId": job_id,
+            "generation_started_at": datetime.now().isoformat(timespec="seconds"),
+        })
+
+    updated_asset, _ = _atomic_asset_update(pid, aid, _mark_running, db)
+    add_operation_log(
+        db,
+        project_id=pid,
+        action="asset.image.submit",
+        status="running",
+        message=f"提交资产图片生成：{aid}",
+        detail={"asset_id": aid, "job_id": job_id},
+    )
+    db.commit()
+
+    asyncio.create_task(_run_asset_image_generation_job(pid, aid, dict(body or {}), job_id))
+    return {"job_id": job_id, "asset": updated_asset}
+
+
 @router.post("/api/projects/{pid}/assets/{aid}/generate")
-async def generate_asset_image(pid: str, aid: str, body: dict = {}, db: Session = Depends(get_db)):
+async def generate_asset_image(pid: str, aid: str, body: dict | None = None, db: Session = Depends(get_db)):
+    """兼容旧同步接口。
+
+    状态资产仍由 helper 执行“主资产母图”派生规则；不得使用任何其他状态变体作为参考；
+    并允许病号服、泳衣、校服、睡衣、制服、战斗服、防护服等状态服装变化；
+    儿童或青少年下水状态仍会被安全改写为保守运动训练服。
+    """
+    return await _generate_asset_image_now(pid, aid, body or {}, db)
+
+
+async def _generate_asset_image_now(pid: str, aid: str, body: dict, db: Session, job_id: str = ""):
     """AI 生成资产概念图 — LLM 写提示词 + Runninghub 文生图。
 
     可选 body.prompt：用户手动编辑后的提示词，传入后跳过 LLM 直发 Runninghub。
@@ -664,7 +722,11 @@ async def generate_asset_image(pid: str, aid: str, body: dict = {}, db: Session 
             "status": "ready",
             "original_filename": f"{asset_name}.png",
             "gen_prompt": final_prompt,
+            "generation_status": "ready",
+            "generation_error": "",
         })
+        if not job_id or asset_latest.get("renderJobId") == job_id:
+            asset_latest["renderJobId"] = ""
         return final_prompt
 
     asset, prompt_used = _atomic_asset_update(pid, aid, _apply, db)
@@ -684,6 +746,77 @@ async def generate_asset_image(pid: str, aid: str, body: dict = {}, db: Session 
         "asset": asset,
         "prompt_used": prompt_used,
     }
+
+
+async def _run_asset_image_generation_job(pid: str, aid: str, body: dict, job_id: str):
+    """后台生成资产图片，并把结果写回 Job 和资产。
+
+    中文说明：这里使用新的数据库会话，避免复用已经随请求关闭的 db。
+    """
+    db = SessionLocal()
+    try:
+        job = db.query(Job).filter_by(id=job_id).first()
+        if job:
+            job.result = json.dumps({
+                "stage": "generating",
+                "asset_id": aid,
+                "message": "正在生成资产图片...",
+            }, ensure_ascii=False)
+            db.commit()
+
+        result = await _generate_asset_image_now(pid, aid, body, db, job_id=job_id)
+        job = db.query(Job).filter_by(id=job_id).first()
+        if job:
+            job.status = "success"
+            job.result = json.dumps({
+                "stage": "done",
+                "asset_id": aid,
+                "asset": result.get("asset"),
+                "prompt_used": result.get("prompt_used"),
+            }, ensure_ascii=False)
+        add_operation_log(
+            db,
+            project_id=pid,
+            action="asset.image.complete",
+            message=f"资产图片生成完成：{aid}",
+            detail={"asset_id": aid, "job_id": job_id},
+        )
+        db.commit()
+    except Exception as exc:
+        detail = getattr(exc, "detail", None) or str(exc) or "资产图片生成失败"
+
+        def _mark_failed(asset_latest: dict) -> None:
+            if asset_latest.get("renderJobId") == job_id:
+                asset_latest.update({
+                    "generation_status": "failed",
+                    "generation_error": str(detail),
+                    "renderJobId": "",
+                })
+
+        try:
+            _atomic_asset_update(pid, aid, _mark_failed, db)
+        except Exception:
+            db.rollback()
+
+        job = db.query(Job).filter_by(id=job_id).first()
+        if job:
+            job.status = "failed"
+            job.error = str(detail)
+            job.result = json.dumps({
+                "stage": "error",
+                "asset_id": aid,
+            }, ensure_ascii=False)
+        add_operation_log(
+            db,
+            project_id=pid,
+            action="asset.image.failed",
+            status="failed",
+            message=f"资产图片生成失败：{aid}",
+            detail={"asset_id": aid, "job_id": job_id, "error": str(detail)},
+        )
+        db.commit()
+    finally:
+        db.close()
 
 @router.get("/files/{project_id}/{relative_path:path}")
 def serve_file(project_id: str, relative_path: str):

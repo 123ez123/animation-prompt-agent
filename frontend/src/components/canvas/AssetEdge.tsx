@@ -24,6 +24,8 @@ function AssetEdge({
 }: EdgeProps) {
   const highlighted = Boolean(data?.highlighted);
   const dimmed = Boolean(data?.dimmed);
+  const label = data?.label ? String(data.label) : "";
+  const showLabel = Boolean(label && (selected || highlighted));
   const [edgePath, labelX, labelY] = getBezierPath({
     sourceX,
     sourceY,
@@ -48,7 +50,7 @@ function AssetEdge({
         }}
         markerEnd={markerEnd}
       />
-      {data?.label && (
+      {showLabel && (
         <EdgeLabelRenderer>
           <div
             style={{
@@ -67,7 +69,7 @@ function AssetEdge({
               whiteSpace: "nowrap",
             }}
           >
-            {String(data.label)}
+            {label}
           </div>
         </EdgeLabelRenderer>
       )}

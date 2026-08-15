@@ -43,6 +43,8 @@ def test_state_rules_include_costume_and_mother_image_terms() -> None:
     assert "禁止状态套状态" in ai_source
     assert "主资产母图" in asset_source
     assert "不得使用任何其他状态变体作为参考" in asset_source
+    assert "保守运动训练服" in asset_source
+    assert "不要强调皮肤和身体曲线" in ai_source
     assert "声音资产不支持新增状态" in state_source
     assert "provider" in upload_source
     assert "source_app" in upload_source

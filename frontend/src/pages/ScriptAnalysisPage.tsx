@@ -20,6 +20,7 @@ import {
 } from "../api/client";
 import { useJobStore } from "../store/jobStore";
 import PageHeader from "../components/layout/PageHeader";
+import { getApiErrorMessage, showApiErrorModal } from "../utils/apiErrorModal";
 
 export default function ScriptAnalysisPage() {
   const { pid } = useParams<{ pid: string }>();
@@ -70,7 +71,9 @@ export default function ScriptAnalysisPage() {
       message.success("AI 分析完成！");
       load();
     } else if (activeJob.status === "failed" && activeJob.kind === "analyze") {
-      message.error(`分析失败: ${activeJob.error || "未知错误"}`);
+      if (!showApiErrorModal(activeJob.error || "未知错误", "llm", "分析失败")) {
+        message.error(`分析失败: ${activeJob.error || "未知错误"}`);
+      }
     }
   }, [activeJob.status]);
 
@@ -80,7 +83,9 @@ export default function ScriptAnalysisPage() {
       const res = await analyzeScript(pid);
       startTracking(res.job_id, "analyze");
     } catch (e: any) {
-      message.error(e?.response?.data?.detail || "启动分析失败");
+      if (!showApiErrorModal(e, "llm", "启动分析失败")) {
+        message.error(getApiErrorMessage(e) || "启动分析失败");
+      }
     }
   };
 

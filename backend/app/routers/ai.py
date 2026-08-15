@@ -26,6 +26,7 @@ from ..services.asset_library import (
     reusable_assets_summary,
     save_assets_to_series_library,
 )
+from ..services.operation_logs import add_operation_log
 
 logger = logging.getLogger(__name__)
 
@@ -176,7 +177,7 @@ def _ensure_context_state_assets(parsed: dict) -> None:
 
     state_rules = [
         ("hospital", re.compile(r"病号服|住院服|病房|住院|医院|病床|手术"), "病号服状态", "换成病号服/住院服，保留同一身份、脸型、体型比例和核心辨识特征"),
-        ("swim", re.compile(r"泳衣|泳装|泳池|游泳|下水|湿身"), "泳衣湿身状态", "换成泳衣或下水服装，加入湿发、水滴和皮肤水珠，保留同一身份、脸型和体型比例"),
+        ("swim", re.compile(r"泳衣|泳装|泳池|游泳|下水|湿身"), "泳池训练状态", "换成保守运动训练服或下水训练服，加入湿发、衣物水痕和发梢水滴，保留同一身份、脸型和体型比例；不要强调皮肤和身体曲线"),
     ]
 
     existing = {
@@ -632,6 +633,14 @@ async def analyze_script(pid: str, db: Session = Depends(get_db)):
     doc = db.query(Document).filter_by(project_id=pid, kind="episode").first()
     if doc:
         doc.version = doc.version + 1
+    add_operation_log(
+        db,
+        project_id=pid,
+        action="ai.analyze.submit",
+        status="running",
+        message="提交剧本分析任务",
+        detail={"job_id": job.id},
+    )
     db.commit()
 
     # 后台执行分析
@@ -648,6 +657,14 @@ async def generate_prompts(pid: str, db: Session = Depends(get_db)):
 
     job = Job(id=_pid(), project_id=pid, kind="generate_prompts", status="running")
     db.add(job)
+    add_operation_log(
+        db,
+        project_id=pid,
+        action="ai.prompts.submit",
+        status="running",
+        message="提交视频提示词生成任务",
+        detail={"job_id": job.id},
+    )
     db.commit()
 
     episode_data = json.loads(doc.data)
@@ -747,6 +764,13 @@ async def regenerate_single_prompt(pid: str, body: dict, db: Session = Depends(g
         prompt_doc.data = json.dumps(prompts_data, ensure_ascii=False)
         prompt_doc.version = prompt_doc.version + 1
         prompt_doc.updated_at = datetime.now().isoformat(timespec="seconds")
+        add_operation_log(
+            db,
+            project_id=pid,
+            action="ai.prompt.regenerate",
+            message=f"重新生成提示词：{segment_id}",
+            detail={"segment_id": segment_id, "fallback_text_only": fallback_text_only},
+        )
         db.commit()
 
     return {

@@ -7,6 +7,7 @@ import {
   Empty,
   Space,
   message,
+  Modal,
   Tooltip,
   Dropdown,
   Input,
@@ -65,6 +66,7 @@ import {
   uploadCanvasImage,
 } from "../api/client";
 import { resolveUrl } from "../api/utils";
+import ExpandableTextArea from "../components/common/ExpandableTextArea";
 import {
   collectInputImages,
   collectInputMedia,
@@ -95,6 +97,7 @@ import ExportImageNode from "../components/canvas/ExportImageNode";
 import GradientEdge from "../components/canvas/GradientEdge";
 import AssetEdge from "../components/canvas/AssetEdge";
 import ImageViewer from "../components/canvas/ImageViewer";
+import { getApiErrorMessage, showApiErrorModal } from "../utils/apiErrorModal";
 
 // ── Types ──────────────────────────────────────────────
 
@@ -105,7 +108,47 @@ interface FrameData {
   preview: string;
   imageUrl?: string;
   status?: string;
+  versions?: CanvasMediaVersion[];
+  currentVersionId?: string;
+  approvedVersionId?: string;
   order: number;
+}
+
+type CanvasMediaVersion = {
+  id: string;
+  kind: "image" | "video";
+  url: string;
+  prompt?: string;
+  model?: string;
+  jobId?: string;
+  provider?: string;
+  arkTaskId?: string;
+  duration?: number;
+  resolution?: string;
+  createdAt: number;
+  status: "ready";
+};
+
+const MAX_NODE_VERSIONS = 20;
+
+function appendCanvasVersion(
+  data: Record<string, any>,
+  version: CanvasMediaVersion,
+  currentField: "imageUrl" | "videoUrl",
+  makeCurrent = true,
+) {
+  // imageUrl/videoUrl 仍然保留为“当前展示版本”，避免影响旧逻辑和已有节点。
+  const existing = Array.isArray(data.versions) ? data.versions : [];
+  const deduped = existing.filter((item: any) => item?.id !== version.id);
+  const next: Record<string, any> = {
+    ...data,
+    versions: [...deduped, version].slice(-MAX_NODE_VERSIONS),
+  };
+  if (makeCurrent) {
+    next[currentField] = version.url;
+    next.currentVersionId = version.id;
+  }
+  return next;
 }
 
 interface HistoryEntry {
@@ -195,6 +238,9 @@ function dagreLayout(
         preview: f.preview,
         imageUrl: f.imageUrl || "",
         status: f.status || "none",
+        versions: f.versions,
+        currentVersionId: f.currentVersionId,
+        approvedVersionId: f.approvedVersionId,
         assetChips: (segAssets.get(f.segmentId) || []).map((a) => ({
           id: a.id,
           name: a.name,
@@ -278,6 +324,90 @@ function dagreLayout(
 
 // ── Save debounce ─────────────────────────────────────
 
+function serializeCanvasPayload(nodes: Node[], edges: Edge[], viewport?: CanvasViewport | null) {
+  return {
+    nodes: nodes.map((n: any) => {
+      const nodeType = n.type || "storyboardNode";
+      if (nodeType === "assetNode") {
+        return {
+          id: n.id, type: nodeType, position: n.position,
+          data: { assetId: n.data?.assetId, name: n.data?.name, kind: n.data?.kind, imageUrl: n.data?.imageUrl },
+        };
+      }
+      if (nodeType === "textAnnotationNode") {
+        return {
+          id: n.id, type: nodeType, position: n.position,
+          data: { text: n.data?.text, _nodeId: n.data?._nodeId || n.id },
+        };
+      }
+      if (nodeType === "videoNode") {
+        return {
+          id: n.id, type: nodeType, position: n.position,
+          data: {
+            segmentId: n.data?.segmentId, scene: n.data?.scene, duration: n.data?.duration,
+            prompt: n.data?.prompt, videoUrl: n.data?.videoUrl, status: n.data?.status,
+            renderJobId: n.data?.renderJobId, arkTaskId: n.data?.arkTaskId,
+            versions: n.data?.versions, currentVersionId: n.data?.currentVersionId,
+            approvedVersionId: n.data?.approvedVersionId,
+          },
+        };
+      }
+      if (nodeType === "exportImageNode") {
+        return {
+          id: n.id, type: nodeType, position: n.position,
+          data: {
+            sourceNodeId: n.data?.sourceNodeId, sourcePrompt: n.data?.sourcePrompt,
+            model: n.data?.model, imageUrl: n.data?.imageUrl, status: n.data?.status,
+          },
+        };
+      }
+      const { text: serializedPreview, pool: updatedPool } = tokenizeRefs(
+        n.data?.preview || "",
+        n.data?.imagePool || [],
+      );
+      return {
+        id: n.id, type: nodeType, position: n.position,
+        data: {
+          segmentId: n.data?.segmentId, scene: n.data?.scene,
+          duration: n.data?.duration, preview: serializedPreview,
+          prompt: serializedPreview, imageUrl: n.data?.imageUrl,
+          status: n.data?.status, assetChips: n.data?.assetChips,
+          renderJobId: n.data?.renderJobId, imagePool: updatedPool,
+          versions: n.data?.versions, currentVersionId: n.data?.currentVersionId,
+          approvedVersionId: n.data?.approvedVersionId,
+        },
+      };
+    }),
+    edges: edges.map((e) => ({
+      id: e.id,
+      source: e.source,
+      target: e.target,
+      type: e.type || "gradient",
+      animated: e.animated,
+      style: e.style,
+      markerEnd: e.markerEnd,
+    })),
+    viewport: viewport || undefined,
+  };
+}
+
+async function saveCanvasNow(
+  pid: string,
+  nodes: Node[],
+  edges: Edge[],
+  timerRef: React.MutableRefObject<ReturnType<typeof setTimeout> | null>,
+  viewport?: CanvasViewport | null,
+) {
+  if (timerRef.current) {
+    clearTimeout(timerRef.current);
+    timerRef.current = null;
+  }
+  if (viewport) viewportCache.set(pid, viewport);
+  window.dispatchEvent(new CustomEvent("canvas-save-status", { detail: "saving" }));
+  await saveStoryboard(pid, serializeCanvasPayload(nodes, edges, viewport || viewportCache.get(pid)));
+  window.dispatchEvent(new CustomEvent("canvas-save-status", { detail: "saved" }));
+}
+
 function debouncedSave(
   pid: string,
   nodes: Node[],
@@ -291,70 +421,13 @@ function debouncedSave(
   timerRef.current = setTimeout(async () => {
     try {
       window.dispatchEvent(new CustomEvent("canvas-save-status", { detail: "saving" }));
-      const payload = {
-        nodes: nodes.map((n: any) => {
-          const nodeType = n.type || "storyboardNode";
-          // Pick data fields based on node type
-          if (nodeType === "assetNode") {
-            return {
-              id: n.id, type: nodeType, position: n.position,
-              data: { assetId: n.data?.assetId, name: n.data?.name, kind: n.data?.kind, imageUrl: n.data?.imageUrl },
-            };
-          }
-          if (nodeType === "textAnnotationNode") {
-            return {
-              id: n.id, type: nodeType, position: n.position,
-              data: { text: n.data?.text, _nodeId: n.data?._nodeId || n.id },
-            };
-          }
-          if (nodeType === "videoNode") {
-            return {
-              id: n.id, type: nodeType, position: n.position,
-              data: { segmentId: n.data?.segmentId, scene: n.data?.scene, duration: n.data?.duration, prompt: n.data?.prompt, videoUrl: n.data?.videoUrl, status: n.data?.status, renderJobId: n.data?.renderJobId, arkTaskId: n.data?.arkTaskId },
-            };
-          }
-          if (nodeType === "exportImageNode") {
-            return {
-              id: n.id, type: nodeType, position: n.position,
-              data: {
-                sourceNodeId: n.data?.sourceNodeId, sourcePrompt: n.data?.sourcePrompt,
-                model: n.data?.model, imageUrl: n.data?.imageUrl, status: n.data?.status,
-              },
-            };
-          }
-          // storyboardNode (default)
-          const { text: serializedPreview, pool: updatedPool } = tokenizeRefs(
-            n.data?.preview || "",
-            n.data?.imagePool || [],
-          );
-          return {
-            id: n.id, type: nodeType, position: n.position,
-            data: {
-              segmentId: n.data?.segmentId, scene: n.data?.scene,
-              duration: n.data?.duration, preview: serializedPreview,
-              prompt: serializedPreview, imageUrl: n.data?.imageUrl,
-              status: n.data?.status, assetChips: n.data?.assetChips,
-              renderJobId: n.data?.renderJobId, imagePool: updatedPool,
-            },
-          };
-        }),
-        edges: edges.map((e) => ({
-          id: e.id,
-          source: e.source,
-          target: e.target,
-          type: e.type || "gradient",
-          animated: e.animated,
-          style: e.style,
-          markerEnd: e.markerEnd,
-        })),
-        viewport: viewport || viewportCache.get(pid),
-      };
+      const payload = serializeCanvasPayload(nodes, edges, viewport || viewportCache.get(pid));
       await saveStoryboard(pid, payload);
       window.dispatchEvent(new CustomEvent("canvas-save-status", { detail: "saved" }));
     } catch {
       window.dispatchEvent(new CustomEvent("canvas-save-status", { detail: "failed" }));
     }
-  }, 2000);
+  }, 800);
 }
 
 function segmentOrderKey(node: Node): string {
@@ -1114,6 +1187,34 @@ function InnerCanvas({
     return () => window.removeEventListener("storyboard-prompt-change", handler);
   }, [updateNodeDataStable]);
 
+  useEffect(() => {
+    const handler = (event: Event) => {
+      const detail = (event as CustomEvent).detail || {};
+      const version = detail.version as CanvasMediaVersion | undefined;
+      if (!detail.nodeId || !version?.url) return;
+      const currentField = version.kind === "video" ? "videoUrl" : "imageUrl";
+      updateNodeDataStable(detail.nodeId, {
+        [currentField]: version.url,
+        currentVersionId: version.id,
+        status: "ready",
+      });
+      message.success("已切换到选中的版本");
+    };
+    window.addEventListener("canvas-version-select", handler);
+    return () => window.removeEventListener("canvas-version-select", handler);
+  }, [updateNodeDataStable]);
+
+  useEffect(() => {
+    const handler = (event: Event) => {
+      const detail = (event as CustomEvent).detail || {};
+      if (!detail.nodeId || !detail.versionId) return;
+      updateNodeDataStable(detail.nodeId, { approvedVersionId: detail.versionId });
+      message.success("已确认当前版本");
+    };
+    window.addEventListener("canvas-version-approve", handler);
+    return () => window.removeEventListener("canvas-version-approve", handler);
+  }, [updateNodeDataStable]);
+
   // ── Alt+drag duplicate ──
   const altCloneRef = useRef<Node | null>(null);
   const handleNodeDragStart = useCallback(
@@ -1550,6 +1651,8 @@ function InnerCanvas({
   // ── Inspector TextArea local state (debounced to avoid per-keystroke sync) ──
   const [inspectorPromptDraft, setInspectorPromptDraft] = useState<string | null>(null);
   const inspectorDebounceRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const selectedStoryboardPrompt =
+    inspectorPromptDraft ?? (selectedData.preview || selectedData.prompt || "");
   // Reset draft when selection changes
   useEffect(() => {
     setInspectorPromptDraft(null);
@@ -1770,9 +1873,10 @@ function InnerCanvas({
               </div>
               <div>
                 <div style={{ color: "#93a0b2", fontSize: 11, marginBottom: 4 }}>视频提示词</div>
-                <Input.TextArea
-                  value={inspectorPromptDraft ?? (selectedData.preview || selectedData.prompt || "")}
+                <ExpandableTextArea
+                  value={selectedStoryboardPrompt}
                   autoSize={{ minRows: 6, maxRows: 12 }}
+                  expandTitle="放大编辑构图提示词"
                   onChange={(e) => {
                     setInspectorPromptDraft(e.target.value);
                     // Debounce sync to node data (avoids per-keystroke full state update)
@@ -1780,6 +1884,11 @@ function InnerCanvas({
                     inspectorDebounceRef.current = setTimeout(() => {
                       updateNodeData(selectedNode!.id, { preview: e.target.value, prompt: e.target.value });
                     }, 300);
+                  }}
+                  onCommit={(value) => {
+                    if (inspectorDebounceRef.current) clearTimeout(inspectorDebounceRef.current);
+                    setInspectorPromptDraft(value);
+                    updateNodeData(selectedNode.id, { preview: value, prompt: value });
                   }}
                 />
               </div>
@@ -1792,8 +1901,14 @@ function InnerCanvas({
                 type="primary"
                 icon={<PictureOutlined />}
                 loading={renderingJobs.has(selectedNode.id)}
-                disabled={!(selectedData.preview || selectedData.prompt)}
-                onClick={() => onRender(selectedNode.id, selectedData.preview || selectedData.prompt || "")}
+                disabled={!selectedStoryboardPrompt}
+                onClick={() => {
+                  if (inspectorDebounceRef.current) clearTimeout(inspectorDebounceRef.current);
+                  if (selectedStoryboardPrompt !== (selectedData.preview || selectedData.prompt || "")) {
+                    updateNodeData(selectedNode.id, { preview: selectedStoryboardPrompt, prompt: selectedStoryboardPrompt });
+                  }
+                  onRender(selectedNode.id, selectedStoryboardPrompt);
+                }}
               >
                 {selectedData.imageUrl ? "重新生成构图" : "生成构图"}
               </Button>
@@ -1844,9 +1959,10 @@ function InnerCanvas({
               </div>
               <div>
                 <div style={{ color: "#93a0b2", fontSize: 11, marginBottom: 4 }}>图片 URL</div>
-                <Input.TextArea
+                <ExpandableTextArea
                   value={selectedData.imageUrl || ""}
                   autoSize={{ minRows: 2, maxRows: 4 }}
+                  expandTitle="放大编辑图片 URL"
                   onChange={(e) => updateNodeData(selectedNode.id, { imageUrl: e.target.value })}
                 />
               </div>
@@ -1856,9 +1972,10 @@ function InnerCanvas({
           {selectedNode.type === "textAnnotationNode" && (
             <div>
               <div style={{ color: "#93a0b2", fontSize: 11, marginBottom: 4 }}>批注内容</div>
-              <Input.TextArea
+              <ExpandableTextArea
                 value={selectedData.text || ""}
                 autoSize={{ minRows: 8, maxRows: 16 }}
+                expandTitle="放大编辑批注内容"
                 onChange={(e) => updateNodeData(selectedNode.id, { text: e.target.value })}
               />
             </div>
@@ -1887,9 +2004,10 @@ function InnerCanvas({
               </div>
               <div>
                 <div style={{ color: "#93a0b2", fontSize: 11, marginBottom: 4 }}>视频提示词</div>
-                <Input.TextArea
+                <ExpandableTextArea
                   value={selectedData.prompt || ""}
                   autoSize={{ minRows: 6, maxRows: 12 }}
+                  expandTitle="放大编辑视频提示词"
                   onChange={(e) => updateNodeData(selectedNode.id, { prompt: e.target.value })}
                 />
               </div>
@@ -1909,9 +2027,10 @@ function InnerCanvas({
               </Button>
               <div>
                 <div style={{ color: "#93a0b2", fontSize: 11, marginBottom: 4 }}>视频 URL</div>
-                <Input.TextArea
+                <ExpandableTextArea
                   value={selectedData.videoUrl || ""}
                   autoSize={{ minRows: 2, maxRows: 4 }}
+                  expandTitle="放大编辑视频 URL"
                   onChange={(e) => updateNodeData(selectedNode.id, { videoUrl: e.target.value })}
                 />
               </div>
@@ -1923,7 +2042,7 @@ function InnerCanvas({
               <div style={{ color: "#93a0b2", fontSize: 11 }}>来源节点</div>
               <Input size="small" value={selectedData.sourceNodeId || ""} readOnly />
               <div style={{ color: "#93a0b2", fontSize: 11 }}>图片 URL</div>
-              <Input.TextArea value={selectedData.imageUrl || ""} autoSize={{ minRows: 2, maxRows: 4 }} readOnly />
+              <ExpandableTextArea value={selectedData.imageUrl || ""} autoSize={{ minRows: 2, maxRows: 4 }} readOnly expandTitle="放大查看图片 URL" />
             </Space>
           )}
         </div>
@@ -2583,11 +2702,15 @@ export default function StoryboardCanvasPage() {
   const [renderingJobs, setRenderingJobs] = useState<Set<string>>(new Set());
   const [saving, setSaving] = useState(false);
   const [nodesVersion, setNodesVersion] = useState(0);
+  const [headerHovered, setHeaderHovered] = useState(false);
 
   // Batch render state
   const [batchRendering, setBatchRendering] = useState(false);
   const [batchTotal, setBatchTotal] = useState(0);
   const [batchDone, setBatchDone] = useState(0);
+  const [batchVideoRendering, setBatchVideoRendering] = useState(false);
+  const [batchVideoTotal, setBatchVideoTotal] = useState(0);
+  const [batchVideoDone, setBatchVideoDone] = useState(0);
 
   const [canvasNodes, setCanvasNodes] = useState<Node[]>([]);
   const [canvasEdges, setCanvasEdges] = useState<Edge[]>([]);
@@ -2688,6 +2811,9 @@ export default function StoryboardCanvasPage() {
         preview: pmap[seg.segment_id] || seg.director_description || "",
         imageUrl: savedNodeMap[seg.segment_id]?.data?.imageUrl || "",
         status: savedNodeMap[seg.segment_id]?.data?.status || "none",
+        versions: savedNodeMap[seg.segment_id]?.data?.versions,
+        currentVersionId: savedNodeMap[seg.segment_id]?.data?.currentVersionId,
+        approvedVersionId: savedNodeMap[seg.segment_id]?.data?.approvedVersionId,
         order: i,
       }));
 
@@ -2778,6 +2904,9 @@ export default function StoryboardCanvasPage() {
                 status: n.data?.status || "none",
                 renderJobId: n.data?.renderJobId || null,
                 arkTaskId: n.data?.arkTaskId || "",
+                versions: n.data?.versions,
+                currentVersionId: n.data?.currentVersionId,
+                approvedVersionId: n.data?.approvedVersionId,
               },
             };
           }
@@ -2815,6 +2944,9 @@ export default function StoryboardCanvasPage() {
               status: n.data?.status || "none",
               renderJobId: n.data?.renderJobId,
               imagePool,
+              versions: n.data?.versions,
+              currentVersionId: n.data?.currentVersionId,
+              approvedVersionId: n.data?.approvedVersionId,
               assetChips: (segAssets.get(sid) || []).map((a) => ({
                 id: a.id, name: a.name, kind: a.kind,
               })),
@@ -2836,6 +2968,9 @@ export default function StoryboardCanvasPage() {
                 preview: f.preview,
                 imageUrl: f.imageUrl || "",
                 status: f.status || "none",
+                versions: f.versions,
+                currentVersionId: f.currentVersionId,
+                approvedVersionId: f.approvedVersionId,
                 assetChips: (segAssets.get(f.segmentId) || []).map((a) => ({
                   id: a.id, name: a.name, kind: a.kind,
                 })),
@@ -2947,15 +3082,18 @@ export default function StoryboardCanvasPage() {
       setNodesVersion((v) => v + 1); // sync InnerCanvas on initial load
 
       // ── Resume any in-progress render jobs ──
-      const activeJobs: Array<{ segId: string; jobId: string }> = [];
+      const activeJobs: Array<{ nodeId: string; jobId: string; kind: "storyboard" | "video" }> = [];
       for (const n of nodesToSet) {
         if (n.type === "storyboardNode" && (n.data as any)?.renderJobId) {
-          activeJobs.push({ segId: n.id, jobId: (n.data as any).renderJobId });
+          activeJobs.push({ nodeId: n.id, jobId: (n.data as any).renderJobId, kind: "storyboard" });
+        }
+        if (n.type === "videoNode" && (n.data as any)?.renderJobId) {
+          activeJobs.push({ nodeId: n.id, jobId: (n.data as any).renderJobId, kind: "video" });
         }
       }
       if (activeJobs.length > 0) {
-        setRenderingJobs(new Set(activeJobs.map((j) => j.segId)));
-        for (const { segId, jobId } of activeJobs) {
+        setRenderingJobs(new Set(activeJobs.map((j) => j.nodeId)));
+        for (const { nodeId, jobId, kind } of activeJobs) {
           const pollTimer = setInterval(async () => {
             try {
               const job = await getJob(jobId);
@@ -2963,17 +3101,36 @@ export default function StoryboardCanvasPage() {
                 clearInterval(pollTimer);
                 setRenderingJobs((prev) => {
                   const next = new Set(prev);
-                  next.delete(segId);
+                  next.delete(nodeId);
                   return next;
                 });
                 if (job.status === "success") {
                   const sbData = await getStoryboard(pid);
-                  const nodeData = sbData.nodes?.find((n: any) => n.id === segId);
-                  if (nodeData?.data?.imageUrl) {
+                  const nodeData = sbData.nodes?.find((n: any) => n.id === nodeId);
+                  if (kind === "storyboard" && nodeData?.data?.imageUrl) {
                     setCanvasNodes((nds) =>
                       nds.map((n: any) =>
-                        n.id === segId
+                        n.id === nodeId
                           ? { ...n, data: { ...n.data, imageUrl: nodeData.data.imageUrl, status: "ready", isRendering: false, renderJobId: null } }
+                              : n,
+                          ),
+                        );
+                    setNodesVersion((v) => v + 1);
+                  } else if (kind === "video" && nodeData?.data?.videoUrl) {
+                    setCanvasNodes((nds) =>
+                      nds.map((n: any) =>
+                        n.id === nodeId
+                          ? {
+                              ...n,
+                              data: {
+                                ...n.data,
+                                videoUrl: nodeData.data.videoUrl,
+                                status: "ready",
+                                isGenerating: false,
+                                renderJobId: null,
+                                arkTaskId: nodeData.data.arkTaskId || n.data?.arkTaskId,
+                              },
+                            }
                           : n,
                       ),
                     );
@@ -2982,14 +3139,25 @@ export default function StoryboardCanvasPage() {
                 } else {
                   setCanvasNodes((nds) =>
                     nds.map((n: any) =>
-                      n.id === segId ? { ...n, data: { ...n.data, isRendering: false, renderJobId: null } } : n,
+                      n.id === nodeId
+                        ? {
+                            ...n,
+                            data: {
+                              ...n.data,
+                              status: kind === "video" ? "failed" : n.data?.status,
+                              isRendering: false,
+                              isGenerating: false,
+                              renderJobId: null,
+                            },
+                          }
+                        : n,
                     ),
                   );
                 }
               }
             } catch {
               clearInterval(pollTimer);
-              setRenderingJobs((prev) => { const next = new Set(prev); next.delete(segId); return next; });
+              setRenderingJobs((prev) => { const next = new Set(prev); next.delete(nodeId); return next; });
             }
           }, 3000);
         }
@@ -3066,7 +3234,9 @@ export default function StoryboardCanvasPage() {
               ? { ...n, data: { ...n.data, renderJobId: jobId } }
               : n,
           );
-          debouncedSave(pid, updated, currentEdges, saveTimerRef);
+          saveCanvasNow(pid, updated, currentEdges, saveTimerRef).catch(() => {
+            message.warning("任务已提交，但进度保存失败；请不要立刻关闭页面");
+          });
           return updated;
         });
 
@@ -3099,6 +3269,9 @@ export default function StoryboardCanvasPage() {
                               status: "ready",
                               isRendering: false,
                               renderJobId: null,
+                              versions: nodeData.data.versions || n.data?.versions,
+                              currentVersionId: nodeData.data.currentVersionId || n.data?.currentVersionId,
+                              approvedVersionId: nodeData.data.approvedVersionId || n.data?.approvedVersionId,
                             },
                           }
                         : n,
@@ -3107,16 +3280,16 @@ export default function StoryboardCanvasPage() {
                   setNodesVersion((v) => v + 1);
                 }
               } else {
-                message.error(
-                  `${segmentId} 生成失败: ${job.error || "未知错误"}`,
-                );
+                if (!showApiErrorModal(job.error || "未知错误", "image", `${segmentId} 生成失败`)) {
+                  message.error(`${segmentId} 生成失败: ${job.error || "未知错误"}`);
+                }
                 setCanvasNodes((nds) =>
                   nds.map((n: any) =>
                     n.id === segmentId
                       ? { ...n, data: { ...n.data, isRendering: false, renderJobId: null } }
-                      : n,
-                  ),
-                );
+                              : n,
+                          ),
+                        );
               }
               return true; // done
             }
@@ -3142,8 +3315,10 @@ export default function StoryboardCanvasPage() {
           const done = await poll();
           if (done) clearInterval(pollTimer);
         }, 3000);
-      } catch {
-        message.error("提交生成任务失败");
+      } catch (e: any) {
+        if (!showApiErrorModal(e, "image", "提交生成任务失败")) {
+          message.error(getApiErrorMessage(e) || "提交生成任务失败");
+        }
         setRenderingJobs((prev) => {
           const next = new Set(prev);
           next.delete(segmentId);
@@ -3208,7 +3383,9 @@ export default function StoryboardCanvasPage() {
           const updated = nds.map((n: any) =>
             n.id === nodeId ? { ...n, data: { ...n.data, renderJobId: jobId } } : n,
           );
-          debouncedSave(pid, updated, currentEdges, saveTimerRef);
+          saveCanvasNow(pid, updated, currentEdges, saveTimerRef).catch(() => {
+            message.warning("视频任务已提交，但进度保存失败；请不要立刻关闭页面");
+          });
           return updated;
         });
 
@@ -3229,7 +3406,31 @@ export default function StoryboardCanvasPage() {
               setCanvasNodes((nds) => {
                 const updated = nds.map((n: any) =>
                   n.id === nodeId
-                    ? { ...n, data: { ...n.data, videoUrl, status: "ready", isGenerating: false, renderJobId: null } }
+                    ? {
+                        ...n,
+                        data: {
+                          ...appendCanvasVersion(
+                            n.data,
+                            {
+                              id: `${jobId}-video`,
+                              kind: "video",
+                              url: videoUrl,
+                              prompt: finalPrompt,
+                              jobId,
+                              provider: "volcengine",
+                              createdAt: Math.floor(Date.now() / 1000),
+                              status: "ready",
+                              duration,
+                              resolution: "480p",
+                            },
+                            "videoUrl",
+                            !n.data?.renderJobId || n.data.renderJobId === jobId,
+                          ),
+                          status: "ready",
+                          isGenerating: false,
+                          renderJobId: null,
+                        },
+                      }
                     : n,
                 );
                 debouncedSave(pid, updated, currentEdges, saveTimerRef);
@@ -3242,7 +3443,9 @@ export default function StoryboardCanvasPage() {
                   n.id === nodeId ? { ...n, data: { ...n.data, status: "failed", renderJobId: null } } : n,
                 ),
               );
-              message.error(job.error || "视频生成失败");
+              if (!showApiErrorModal(job.error || "视频生成失败", "video", "视频生成失败")) {
+                message.error(job.error || "视频生成失败");
+              }
             }
           } catch (e: any) {
             clearInterval(pollTimer);
@@ -3265,7 +3468,9 @@ export default function StoryboardCanvasPage() {
             n.id === nodeId ? { ...n, data: { ...n.data, status: "failed" } } : n,
           ),
         );
-        message.error(e?.response?.data?.detail || e?.message || "视频生成失败");
+        if (!showApiErrorModal(e, "video", "视频生成失败")) {
+          message.error(getApiErrorMessage(e) || "视频生成失败");
+        }
       }
     },
     [pid, saveTimerRef],
@@ -3344,6 +3549,10 @@ export default function StoryboardCanvasPage() {
                                     imageUrl: nodeData.data.imageUrl,
                                     status: "ready",
                                     isRendering: false,
+                                    renderJobId: null,
+                                    versions: nodeData.data.versions || n.data?.versions,
+                                    currentVersionId: nodeData.data.currentVersionId || n.data?.currentVersionId,
+                                    approvedVersionId: nodeData.data.approvedVersionId || n.data?.approvedVersionId,
                                   },
                                 }
                               : n,
@@ -3351,6 +3560,8 @@ export default function StoryboardCanvasPage() {
                         );
                         setNodesVersion((v) => v + 1);
                       }
+                    } else {
+                      showApiErrorModal(job.error || "图片生成失败", "image", "图片生成失败");
                     }
                     resolve();
                   }
@@ -3371,11 +3582,202 @@ export default function StoryboardCanvasPage() {
       );
 
       message.success(`批量生成完成: ${completed}/${renderList.length} 张构图图`);
-    } catch {
-      message.error("批量生成请求失败");
+    } catch (e: any) {
+      if (!showApiErrorModal(e, "image", "批量生成请求失败")) {
+        message.error(getApiErrorMessage(e) || "批量生成请求失败");
+      }
     }
     setBatchRendering(false);
   }, [pid, frames, batchRendering]);
+
+  const runBatchVideoRender = useCallback(async () => {
+    if (!pid || batchVideoRendering) return;
+
+    const currentNodes = canvasNodesRef.current;
+    const currentEdges = canvasEdgesRef.current;
+    const videoNodes = currentNodes.filter((n) => n.type === "videoNode");
+    const candidates = videoNodes
+      .map((node) => {
+        const data = (node.data || {}) as any;
+        const prompt = String(data.prompt || "").trim();
+        const media = collectInputMedia(node.id, currentNodes, currentEdges);
+        const hasVisualRef = media.some((item) => item.mediaType === "image");
+        return { node, data, prompt, media, hasVisualRef };
+      })
+      .filter((item) => item.prompt && item.media.length > 0 && item.hasVisualRef);
+
+    if (candidates.length === 0) {
+      message.warning("没有可批量生成的视频节点：需要提示词，并且至少连接一张构图图或视觉资产");
+      return;
+    }
+
+    const todo = candidates.filter((item) => !item.data.videoUrl);
+    const renderList = todo.length > 0 ? todo : candidates;
+
+    setBatchVideoRendering(true);
+    setBatchVideoTotal(renderList.length);
+    setBatchVideoDone(0);
+    setRenderingJobs((prev) => {
+      const next = new Set(prev);
+      for (const item of renderList) next.add(item.node.id);
+      return next;
+    });
+
+    let completed = 0;
+    try {
+      const submitted = await Promise.all(
+        renderList.map(async (item) => {
+          const segmentId = String(item.data.segmentId || "");
+          const matchedFrame = frames.find((f) => f.segmentId === segmentId || f.segmentId === item.node.id);
+          const duration = Number(item.data.duration || matchedFrame?.duration || 5) || 5;
+          const finalPrompt = prepareVideoPromptForRender(item.prompt, item.media);
+          const res = await renderVideo(
+            pid,
+            item.node.id,
+            finalPrompt,
+            item.media.map((mediaItem) => ({
+              url: mediaItem.url,
+              role: mediaItem.role,
+              name: mediaItem.name,
+              media_type: mediaItem.mediaType,
+            })),
+            { duration, resolution: "480p" },
+          );
+          return { nodeId: item.node.id, jobId: String(res.job_id), finalPrompt };
+        }),
+      );
+
+      setCanvasNodes((nds) => {
+        const updated = nds.map((n: any) => {
+          const submittedJob = submitted.find((job) => job.nodeId === n.id);
+          return submittedJob
+            ? { ...n, data: { ...n.data, status: "generating", prompt: submittedJob.finalPrompt, renderJobId: submittedJob.jobId } }
+            : n;
+        });
+        saveCanvasNow(pid, updated, currentEdges, saveTimerRef).catch(() => {
+          message.warning("批量视频任务已提交，但进度保存失败；请不要立刻关闭页面");
+        });
+        return updated;
+      });
+
+      await Promise.all(
+        submitted.map(
+          (item) =>
+            new Promise<void>((resolve) => {
+              const pollTimer = setInterval(async () => {
+                try {
+                  const job = await getJob(item.jobId);
+                  if (job.status !== "success" && job.status !== "failed") return;
+                  clearInterval(pollTimer);
+                  completed++;
+                  setBatchVideoDone(completed);
+                  setRenderingJobs((prev) => {
+                    const next = new Set(prev);
+                    next.delete(item.nodeId);
+                    return next;
+                  });
+
+                  if (job.status === "success") {
+                    const result = typeof job.result === "string" ? JSON.parse(job.result || "{}") : (job.result || {});
+                    const videoUrl = result.video_url || "";
+                    setCanvasNodes((nds) => {
+                      const updated = nds.map((n: any) =>
+                        n.id === item.nodeId
+                          ? {
+                              ...n,
+                              data: {
+                                ...appendCanvasVersion(
+                                  n.data,
+                                  {
+                                    id: `${item.jobId}-video`,
+                                    kind: "video",
+                                    url: videoUrl,
+                                    prompt: item.finalPrompt,
+                                    jobId: item.jobId,
+                                    provider: "volcengine",
+                                    createdAt: Math.floor(Date.now() / 1000),
+                                    status: "ready",
+                                    resolution: "480p",
+                                  },
+                                  "videoUrl",
+                                  !n.data?.renderJobId || n.data.renderJobId === item.jobId,
+                                ),
+                                status: "ready",
+                                isGenerating: false,
+                                renderJobId: null,
+                              },
+                            }
+                          : n,
+                      );
+                      debouncedSave(pid, updated, currentEdges, saveTimerRef);
+                      return updated;
+                    });
+                  } else {
+                    setCanvasNodes((nds) =>
+                      nds.map((n: any) =>
+                        n.id === item.nodeId ? { ...n, data: { ...n.data, status: "failed", renderJobId: null } } : n,
+                      ),
+                    );
+                    showApiErrorModal(job.error || "视频生成失败", "video", "视频生成失败");
+                  }
+                  resolve();
+                } catch {
+                  clearInterval(pollTimer);
+                  completed++;
+                  setBatchVideoDone(completed);
+                  setRenderingJobs((prev) => {
+                    const next = new Set(prev);
+                    next.delete(item.nodeId);
+                    return next;
+                  });
+                  resolve();
+                }
+              }, 6000);
+            }),
+        ),
+      );
+
+      message.success(`批量视频完成: ${completed}/${renderList.length} 个视频`);
+    } catch (e: any) {
+      if (!showApiErrorModal(e, "video", "批量视频生成失败")) {
+        message.error(getApiErrorMessage(e) || "批量视频生成失败");
+      }
+      setRenderingJobs((prev) => {
+        const next = new Set(prev);
+        for (const item of renderList) next.delete(item.node.id);
+        return next;
+      });
+    } finally {
+      setBatchVideoRendering(false);
+    }
+  }, [pid, batchVideoRendering, frames, saveTimerRef]);
+
+  const handleBatchVideoRender = useCallback(() => {
+    if (!pid || batchVideoRendering) return;
+    const currentNodes = canvasNodesRef.current;
+    const currentEdges = canvasEdgesRef.current;
+    const candidates = currentNodes
+      .filter((node) => node.type === "videoNode")
+      .filter((node) => {
+        const data = (node.data || {}) as any;
+        const media = collectInputMedia(node.id, currentNodes, currentEdges);
+        return String(data.prompt || "").trim() && media.some((item) => item.mediaType === "image");
+      });
+
+    if (candidates.length === 0) {
+      message.warning("没有可批量生成的视频节点：需要提示词，并且至少连接一张构图图或视觉资产");
+      return;
+    }
+
+    Modal.confirm({
+      title: "确认批量生成视频？",
+      content: `将批量提交 ${candidates.length} 个可用视频节点。视频生成会调用火山方舟接口并消耗算力/额度，确认后才会开始。`,
+      okText: "确认生成视频",
+      cancelText: "取消",
+      okButtonProps: { danger: true },
+      onOk: runBatchVideoRender,
+    });
+  }, [pid, batchVideoRendering, runBatchVideoRender]);
 
   // ── Layout change callback ─────────────────────────
   // ONLY syncs canvasNodes/canvasEdges. History is pushed at specific
@@ -3428,7 +3830,7 @@ export default function StoryboardCanvasPage() {
         }
         if (nodeType === "videoNode") {
           return { id: n.id, type: nodeType, position: n.position,
-            data: { segmentId: n.data?.segmentId, scene: n.data?.scene, duration: n.data?.duration, prompt: n.data?.prompt, videoUrl: n.data?.videoUrl, status: n.data?.status, renderJobId: n.data?.renderJobId, arkTaskId: n.data?.arkTaskId } };
+            data: { segmentId: n.data?.segmentId, scene: n.data?.scene, duration: n.data?.duration, prompt: n.data?.prompt, videoUrl: n.data?.videoUrl, status: n.data?.status, renderJobId: n.data?.renderJobId, arkTaskId: n.data?.arkTaskId, versions: n.data?.versions, currentVersionId: n.data?.currentVersionId, approvedVersionId: n.data?.approvedVersionId } };
         }
         if (nodeType === "exportImageNode") {
           return { id: n.id, type: nodeType, position: n.position,
@@ -3439,7 +3841,7 @@ export default function StoryboardCanvasPage() {
           n.data?.preview || "", n.data?.imagePool || [],
         );
         return { id: n.id, type: nodeType, position: n.position,
-          data: { segmentId: n.data?.segmentId, scene: n.data?.scene, duration: n.data?.duration, preview: serializedPreview, prompt: serializedPreview, imageUrl: n.data?.imageUrl, status: n.data?.status, assetChips: n.data?.assetChips, renderJobId: n.data?.renderJobId, imagePool: updatedPool } };
+          data: { segmentId: n.data?.segmentId, scene: n.data?.scene, duration: n.data?.duration, preview: serializedPreview, prompt: serializedPreview, imageUrl: n.data?.imageUrl, status: n.data?.status, assetChips: n.data?.assetChips, renderJobId: n.data?.renderJobId, imagePool: updatedPool, versions: n.data?.versions, currentVersionId: n.data?.currentVersionId, approvedVersionId: n.data?.approvedVersionId } };
       };
       const payload = {
         nodes: canvasNodes.map(saveMapper),
@@ -3539,34 +3941,60 @@ export default function StoryboardCanvasPage() {
 
           {/* ── Floating header overlay ── */}
           <div
+            onMouseEnter={() => setHeaderHovered(true)}
+            onMouseLeave={() => setHeaderHovered(false)}
             style={{
               position: "absolute",
-              top: 12,
-              left: 24,
-              right: 24,
+              top: headerHovered ? 12 : 8,
+              left: headerHovered ? 24 : "50%",
+              right: headerHovered ? 24 : "auto",
               zIndex: 10,
               display: "flex",
               justifyContent: "space-between",
               alignItems: "center",
-              padding: "8px 16px",
-              background: "rgba(15,19,25,0.88)",
+              gap: 12,
+              width: headerHovered ? "auto" : "fit-content",
+              maxWidth: headerHovered ? undefined : "min(520px, calc(100vw - 96px))",
+              padding: headerHovered ? "8px 16px" : "3px 10px",
+              background: headerHovered ? "rgba(15,19,25,0.88)" : "rgba(15,19,25,0.58)",
               backdropFilter: "blur(16px)",
               WebkitBackdropFilter: "blur(16px)",
-              borderRadius: 10,
-              border: "1px solid rgba(30,41,59,0.6)",
-              boxShadow: "0 4px 20px rgba(0,0,0,0.4)",
+              borderRadius: headerHovered ? 10 : 999,
+              border: headerHovered ? "1px solid rgba(30,41,59,0.6)" : "1px solid rgba(112,167,255,0.18)",
+              boxShadow: headerHovered ? "0 4px 20px rgba(0,0,0,0.4)" : "0 2px 10px rgba(0,0,0,0.22)",
               pointerEvents: "auto",
+              transform: headerHovered ? "none" : "translateX(-50%)",
+              transition: "all 0.16s ease",
             }}
           >
-            <div>
-              <Typography.Title level={4} style={{ color: "#ecf0f5", margin: 0, fontSize: 15 }}>
-                {project?.name} · 分镜画面
-              </Typography.Title>
-              <Typography.Text style={{ color: "var(--text-muted)", fontSize: 11 }}>
-                {frames.length} 个镜头 · {totalDuration}s
-              </Typography.Text>
+            <div style={{ minWidth: 0 }}>
+              {headerHovered ? (
+                <>
+                  <Typography.Title level={4} style={{ color: "#ecf0f5", margin: 0, fontSize: 15 }}>
+                    {project?.name} · 画布生成
+                  </Typography.Title>
+                  <Typography.Text style={{ color: "var(--text-muted)", fontSize: 11 }}>
+                    {frames.length} 个镜头 · {totalDuration}s
+                  </Typography.Text>
+                </>
+              ) : (
+                <Typography.Text
+                  title={`${project?.name || ""} · 画布生成`}
+                  style={{
+                    display: "block",
+                    color: "#8bb4f8",
+                    fontSize: 11,
+                    maxWidth: "100%",
+                    overflow: "hidden",
+                    textOverflow: "ellipsis",
+                    whiteSpace: "nowrap",
+                  }}
+                >
+                  画布生成 · {frames.length} 镜头 · {totalDuration}s
+                </Typography.Text>
+              )}
             </div>
-            <Space size="small">
+            {headerHovered && <Space size="small">
               <Tooltip title="撤销 Ctrl+Z">
                 <Button size="small" type="text" icon={<UndoOutlined />} onClick={handleUndo} disabled={!canUndo} />
               </Tooltip>
@@ -3580,7 +4008,7 @@ export default function StoryboardCanvasPage() {
                 适应
               </Button>
               <Button size="small" icon={<SaveOutlined />} onClick={handleSaveLayout} loading={saving}>
-                保存
+                保存画布
               </Button>
               <Button
                 size="small"
@@ -3593,9 +4021,22 @@ export default function StoryboardCanvasPage() {
                   fontWeight: 600,
                 }}
               >
-                ⚡ 批量
+                批量出图
               </Button>
-            </Space>
+              <Button
+                size="small"
+                onClick={handleBatchVideoRender}
+                loading={batchVideoRendering}
+                style={{
+                  background: batchVideoRendering ? "rgba(167,139,250,0.12)" : "rgba(167,139,250,0.08)",
+                  border: "1px solid rgba(167,139,250,0.35)",
+                  color: batchVideoRendering ? "#a78bfa" : "#c4b5fd",
+                  fontWeight: 600,
+                }}
+              >
+                {batchVideoRendering ? `${batchVideoDone}/${batchVideoTotal}` : "批量视频"}
+              </Button>
+            </Space>}
           </div>
         </>
       )}

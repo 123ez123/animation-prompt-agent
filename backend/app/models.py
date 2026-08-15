@@ -20,6 +20,8 @@ class Project(Base):
     target_model = Column(String, default="Seedance 2.0")
     script_text = Column(Text, default="")
     created_at = Column(String, default=lambda: datetime.now().isoformat(timespec="seconds"))
+    # 软删除标记：空字符串表示正常项目；有时间表示已进入回收状态。
+    deleted_at = Column(String, default="")
 
 
 class Document(Base):
@@ -53,4 +55,16 @@ class ChatMessage(Base):
     project_id = Column(String, ForeignKey("projects.id", ondelete="CASCADE"), nullable=False, index=True)
     role = Column(String, nullable=False)  # 'user' | 'assistant'
     content = Column(Text, nullable=False)
+    created_at = Column(String, default=lambda: datetime.now().isoformat(timespec="seconds"))
+
+
+class OperationLog(Base):
+    __tablename__ = "operation_logs"
+
+    id = Column(Integer, primary_key=True, autoincrement=True)
+    project_id = Column(String, ForeignKey("projects.id", ondelete="SET NULL"), nullable=True, index=True)
+    action = Column(String, nullable=False)
+    status = Column(String, default="success")  # success | failed | warning | running
+    message = Column(String, default="")
+    detail = Column(Text, default="")           # JSON string，记录少量上下文，不放 API Key
     created_at = Column(String, default=lambda: datetime.now().isoformat(timespec="seconds"))

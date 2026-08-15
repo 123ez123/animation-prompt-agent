@@ -5,11 +5,13 @@ import json
 from datetime import datetime
 
 from fastapi import APIRouter, Depends, HTTPException, Query
+from sqlalchemy import or_
 from sqlalchemy.orm import Session
 
 from ..database import get_db
 from ..models import Document, Project
 from ..schemas import DocumentResponse, DocumentSave
+from ..services.operation_logs import add_operation_log
 
 router = APIRouter(prefix="/api/projects/{pid}/documents", tags=["documents"])
 
@@ -52,10 +54,21 @@ def save_document(pid: str, body: DocumentSave, db: Session = Depends(get_db)):
         doc = Document(project_id=pid, kind=body.kind, data=data_str, version=1)
         db.add(doc)
 
+    add_operation_log(
+        db,
+        project_id=pid,
+        action="document.save",
+        message=f"保存文档：{body.kind}",
+        detail={"kind": body.kind, "next_version": doc.version},
+    )
     db.commit()
     return {"ok": True, "version": doc.version}
 
 
 def _check_project(pid: str, db: Session):
-    if not db.query(Project).filter_by(id=pid).first():
+    exists = db.query(Project).filter(
+        Project.id == pid,
+        or_(Project.deleted_at == "", Project.deleted_at.is_(None)),
+    ).first()
+    if not exists:
         raise HTTPException(404, "项目不存在")

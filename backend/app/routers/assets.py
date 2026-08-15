@@ -18,6 +18,7 @@ from ..database import get_db
 from ..models import Document, Project
 from ..services.storage import asset_disk_path, project_data_dir, safe_file_path
 from ..services.asset_library import project_series_id, save_assets_to_series_library
+from ..services.operation_logs import add_operation_log
 from ..validators import ALLOWED_AUDIO_EXTENSIONS, ALLOWED_IMAGE_EXTENSIONS
 
 router = APIRouter(tags=["assets"])
@@ -121,6 +122,11 @@ def _soften_image_safety_terms(prompt: str) -> str:
         "少量血": "少量红色擦痕",
         "伤口": "擦伤痕迹",
         "被划伤": "出现擦伤痕迹",
+        "泳衣": "保守运动训练服",
+        "泳装": "保守运动训练服",
+        "皮肤水珠": "衣物水痕和发梢水滴",
+        "皮肤有水珠": "衣物有水痕、头发有水滴",
+        "身体曲线": "服装轮廓",
     }
     softened = prompt
     for src, dst in replacements.items():
@@ -217,6 +223,14 @@ async def upload_asset_file(
     asset, _ = _atomic_asset_update(pid, aid, update_uploaded_asset, db)
     latest_data, _ = _get_episode_data(pid, db)
     _sync_asset_to_library(pid, latest_data, asset, db)
+    add_operation_log(
+        db,
+        project_id=pid,
+        action="asset.upload",
+        message=f"上传资产：{aid}",
+        detail={"asset_id": aid, "asset_type": asset_type, "filename": original},
+    )
+    db.commit()
 
     return {"ok": True, "asset": asset}
 
@@ -241,6 +255,8 @@ def mark_asset_none(pid: str, aid: str, db: Session = Depends(get_db)):
     )
     latest_data, _ = _get_episode_data(pid, db)
     _sync_asset_to_library(pid, latest_data, asset, db)
+    add_operation_log(db, project_id=pid, action="asset.none", message=f"标记无资产：{aid}", detail={"asset_id": aid})
+    db.commit()
     return {"ok": True, "asset": asset}
 
 
@@ -307,6 +323,14 @@ async def generate_voice_design_sample(pid: str, aid: str, body: dict = {}, db: 
     asset, _ = _atomic_asset_update(pid, aid, update_voice_asset, db)
     latest_data, _ = _get_episode_data(pid, db)
     _sync_asset_to_library(pid, latest_data, asset, db)
+    add_operation_log(
+        db,
+        project_id=pid,
+        action="asset.voice.generate",
+        message=f"生成音色样本：{aid}",
+        detail={"asset_id": aid, "voice_id": voice_id, "duration_rule": "3-5s by preview text"},
+    )
+    db.commit()
     return {"ok": True, "asset": asset, "voice_id": voice_id}
 
 
@@ -367,6 +391,13 @@ def create_state_asset(pid: str, aid: str, body: dict, db: Session = Depends(get
         doc.data = json.dumps(data, ensure_ascii=False)
         doc.version = doc.version + 1
         doc.updated_at = datetime.now().isoformat(timespec="seconds")
+        add_operation_log(
+            db,
+            project_id=pid,
+            action="asset.state.create",
+            message=f"新增状态资产：{new_id}",
+            detail={"asset_id": new_id, "base_asset_id": aid, "state_name": state_name},
+        )
         db.commit()
         return {"ok": True, "asset": new_asset, "assets": assets, "version": doc.version}
 
@@ -496,7 +527,7 @@ async def generate_asset_image(pid: str, aid: str, body: dict = {}, db: Session 
 {state_story_context}
 视觉风格: {style}
 
-请写一条中文 image-to-image prompt。必须明确：参考图是主资产母图，只用于锁定基础身份/脸型/体型比例/结构/场景几何；本次只把“状态变化”加到指定部位。允许改变当前状态需要的服装或装备，例如病号服、泳衣、校服、睡衣、制服、战斗服、礼服、防护服、职业装；但不要换脸、不要改变身高体型比例、不要改变角色核心辨识特征、不要换地点结构或重新设计。禁止描述为“基于上一个状态变体继续变化”。"""
+请写一条中文 image-to-image prompt。必须明确：参考图是主资产母图，只用于锁定基础身份/脸型/体型比例/结构/场景几何；本次只把“状态变化”加到指定部位。允许改变当前状态需要的服装或装备，例如病号服、泳衣/下水训练服、校服、睡衣、制服、战斗服、礼服、防护服、职业装；但如果角色可能是儿童或青少年，泳池/游泳/下水状态必须写成保守运动训练服或下水训练服，只描述湿发、衣物水痕、发梢水滴，不强调皮肤、裸露、身体曲线或性感。不要换脸、不要改变身高体型比例、不要改变角色核心辨识特征、不要换地点结构或重新设计。禁止描述为“基于上一个状态变体继续变化”。"""
         else:
             prompt_user = f"""资产类型: {type_cn}
 资产名称: {asset_name}
@@ -639,6 +670,14 @@ async def generate_asset_image(pid: str, aid: str, body: dict = {}, db: Session 
     asset, prompt_used = _atomic_asset_update(pid, aid, _apply, db)
     latest_data, _ = _get_episode_data(pid, db)
     _sync_asset_to_library(pid, latest_data, asset, db)
+    add_operation_log(
+        db,
+        project_id=pid,
+        action="asset.image.generate",
+        message=f"生成资产图片：{aid}",
+        detail={"asset_id": aid, "asset_type": asset_type, "mode": "image-to-image" if reference_images else "text-to-image", "task_id": result.get("task_id")},
+    )
+    db.commit()
 
     return {
         "ok": True,

@@ -16,6 +16,10 @@ class ProjectCreate(BaseModel):
     script: str = ""
 
 
+class ProjectUpdate(BaseModel):
+    name: str | None = None
+
+
 class ProjectResponse(BaseModel):
     id: str
     name: str
@@ -23,6 +27,8 @@ class ProjectResponse(BaseModel):
     target_model: str
     script_text: str
     created_at: str
+    thumbnail_url: str = ""
+    deleted_at: str = ""
 
 
 # ── 文档 ──
@@ -71,3 +77,13 @@ class ChatAction(BaseModel):
 class ChatResponse(BaseModel):
     reply: str
     applied: list[dict[str, Any]] = []
+
+
+class OperationLogResponse(BaseModel):
+    id: int
+    project_id: str | None = None
+    action: str
+    status: str
+    message: str
+    detail: dict[str, Any] = Field(default_factory=dict)
+    created_at: str

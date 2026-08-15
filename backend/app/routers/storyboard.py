@@ -17,6 +17,7 @@ from ..config import settings
 from ..database import get_db
 from ..models import Document, Job, Project
 from ..services.ai_clients import ark_video_client, image_gen_client
+from ..services.operation_logs import add_operation_log
 from ..services.storage import project_data_dir, storyboard_dir
 
 router = APIRouter(prefix="/api/projects/{pid}/storyboard", tags=["storyboard"])
@@ -24,6 +25,7 @@ router = APIRouter(prefix="/api/projects/{pid}/storyboard", tags=["storyboard"])
 # ── 并发安全：每个 project 一把 storyboard 写入锁 ──
 _storyboard_locks: dict[str, threading.Lock] = {}
 _storyboard_locks_guard = threading.Lock()
+MAX_NODE_VERSIONS = 20
 
 
 def _get_storyboard_lock(pid: str) -> threading.Lock:
@@ -32,6 +34,23 @@ def _get_storyboard_lock(pid: str) -> threading.Lock:
         if pid not in _storyboard_locks:
             _storyboard_locks[pid] = threading.Lock()
         return _storyboard_locks[pid]
+
+
+def _append_node_version(data: dict, version: dict, current_field: str, current_url: str):
+    """追加生成版本，同时保留 imageUrl/videoUrl 作为当前版本指针。
+
+    这样旧前端仍然可以直接读 imageUrl/videoUrl，新前端可以从 versions 找历史结果。
+    """
+    versions = data.get("versions")
+    if not isinstance(versions, list):
+        versions = []
+    version_id = str(version.get("id") or "")
+    versions = [item for item in versions if not isinstance(item, dict) or item.get("id") != version_id]
+    versions.append(version)
+    data["versions"] = versions[-MAX_NODE_VERSIONS:]
+    if data.get("renderJobId") in (None, "", version.get("jobId")):
+        data["currentVersionId"] = version.get("id")
+        data[current_field] = current_url
 
 
 @router.get("")
@@ -52,6 +71,13 @@ def save_storyboard(pid: str, body: dict, db: Session = Depends(get_db)):
     else:
         doc = Document(project_id=pid, kind="storyboard", data=data_str, version=1)
         db.add(doc)
+    add_operation_log(
+        db,
+        project_id=pid,
+        action="storyboard.save",
+        message="保存画布",
+        detail={"nodes": len(body.get("nodes", [])), "edges": len(body.get("edges", []))},
+    )
     db.commit()
     version = doc.version if doc else 1
     return {"ok": True, "version": version}
@@ -115,6 +141,14 @@ async def render_storyboard(pid: str, body: dict, db: Session = Depends(get_db))
         "mode": mode,
     }, ensure_ascii=False)
     db.add(job)
+    add_operation_log(
+        db,
+        project_id=pid,
+        action="storyboard.render.submit",
+        status="running",
+        message=f"提交构图生成：{segment_id}",
+        detail={"segment_id": segment_id, "job_id": job_id, "reference_count": ref_count, "mode": mode},
+    )
     db.commit()
 
     asyncio.create_task(_render_image(
@@ -191,6 +225,14 @@ async def batch_render_storyboard(pid: str, body: dict, db: Session = Depends(ge
             "mode": mode,
         }, ensure_ascii=False)
         db.add(job)
+        add_operation_log(
+            db,
+            project_id=pid,
+            action="storyboard.render.submit",
+            status="running",
+            message=f"提交构图生成：{segment_id}",
+            detail={"segment_id": segment_id, "job_id": job_id, "reference_count": len(seg_asset_paths) + len(reference_images), "mode": mode},
+        )
         db.commit()
 
         asyncio.create_task(_render_image(
@@ -234,6 +276,14 @@ async def render_video_node(pid: str, body: dict, db: Session = Depends(get_db))
         "reference_media": ref_stats,
     }, ensure_ascii=False)
     db.add(job)
+    add_operation_log(
+        db,
+        project_id=pid,
+        action="video.render.submit",
+        status="running",
+        message=f"提交视频生成：{node_id}",
+        detail={"node_id": node_id, "job_id": job_id, "duration": duration, "resolution": resolution, "model": model or ark_video_client.default_model},
+    )
     db.commit()
 
     asyncio.create_task(_render_video(
@@ -592,9 +642,19 @@ Style: 3D anime cinematic keyframe, 16:9 widescreen, cinematic lighting, rich co
                         found = False
                         for node in storyboard.get("nodes", []):
                             if node.get("id") == segment_id:
-                                node.setdefault("data", {})["imageUrl"] = image_url_full
-                                node["data"]["status"] = "ready"
-                                node["data"]["promptUsed"] = image_prompt[:200]
+                                data = node.setdefault("data", {})
+                                _append_node_version(data, {
+                                    "id": f"{job_id}-image",
+                                    "kind": "image",
+                                    "url": image_url_full,
+                                    "prompt": image_prompt,
+                                    "jobId": job_id,
+                                    "provider": "runninghub",
+                                    "createdAt": int(time.time()),
+                                    "status": "ready",
+                                }, "imageUrl", image_url_full)
+                                data["status"] = "ready"
+                                data["promptUsed"] = image_prompt[:200]
                                 found = True
                                 break
 
@@ -608,6 +668,17 @@ Style: 3D anime cinematic keyframe, 16:9 widescreen, cinematic lighting, rich co
                                     "imageUrl": image_url_full,
                                     "status": "ready",
                                     "promptUsed": image_prompt[:200],
+                                    "currentVersionId": f"{job_id}-image",
+                                    "versions": [{
+                                        "id": f"{job_id}-image",
+                                        "kind": "image",
+                                        "url": image_url_full,
+                                        "prompt": image_prompt,
+                                        "jobId": job_id,
+                                        "provider": "runninghub",
+                                        "createdAt": int(time.time()),
+                                        "status": "ready",
+                                    }],
                                 },
                             })
 
@@ -720,7 +791,19 @@ async def _render_video(
             for node in storyboard.get("nodes", []):
                 if node.get("id") == node_id:
                     data = node.setdefault("data", {})
-                    data["videoUrl"] = saved_url
+                    _append_node_version(data, {
+                        "id": f"{job_id}-video",
+                        "kind": "video",
+                        "url": saved_url,
+                        "prompt": final_prompt,
+                        "jobId": job_id,
+                        "provider": "volcengine",
+                        "arkTaskId": ark_task_id,
+                        "duration": duration,
+                        "resolution": resolution,
+                        "createdAt": int(time.time()),
+                        "status": "ready",
+                    }, "videoUrl", saved_url)
                     data["status"] = "ready"
                     data["renderJobId"] = None
                     data["arkTaskId"] = ark_task_id
@@ -736,6 +819,20 @@ async def _render_video(
                         "videoUrl": saved_url,
                         "status": "ready",
                         "arkTaskId": ark_task_id,
+                        "currentVersionId": f"{job_id}-video",
+                        "versions": [{
+                            "id": f"{job_id}-video",
+                            "kind": "video",
+                            "url": saved_url,
+                            "prompt": final_prompt,
+                            "jobId": job_id,
+                            "provider": "volcengine",
+                            "arkTaskId": ark_task_id,
+                            "duration": duration,
+                            "resolution": resolution,
+                            "createdAt": int(time.time()),
+                            "status": "ready",
+                        }],
                     },
                 })
             if doc_locked:

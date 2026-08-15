@@ -16,7 +16,7 @@ import {
   Modal,
   Divider,
 } from "antd";
-import { AudioOutlined, DownloadOutlined, InboxOutlined, PictureOutlined, CheckCircleOutlined, CloseCircleOutlined, RobotOutlined, ZoomInOutlined } from "@ant-design/icons";
+import { AudioOutlined, DownloadOutlined, EditOutlined, FullscreenOutlined, HistoryOutlined, InboxOutlined, PictureOutlined, CheckCircleOutlined, CloseCircleOutlined, RobotOutlined } from "@ant-design/icons";
 import {
   getProject,
   getDocument,
@@ -31,6 +31,8 @@ import {
 } from "../api/client";
 import { resolveUrl } from "../api/utils";
 import PageHeader from "../components/layout/PageHeader";
+import ExpandableTextArea from "../components/common/ExpandableTextArea";
+import { getApiErrorMessage, showApiErrorModal } from "../utils/apiErrorModal";
 
 const { Dragger } = Upload;
 
@@ -64,6 +66,8 @@ interface AssetItem {
   import_method?: string;
   provider_voice_id?: string;
   voice_design_prompt?: string;
+  gen_prompt?: string;
+  gen_history?: Array<{ path?: string; prompt?: string; created_at?: string }>;
 }
 
 const TYPE_CONFIG: Record<string, { label: string; color: string; bg: string }> = {
@@ -81,6 +85,11 @@ const SOURCE_LABELS: Record<string, string> = {
   minimax_api: "MiniMax 音色设计 API",
   manual: "手动上传",
 };
+
+function formatResolution(dim?: { width: number; height: number }) {
+  if (!dim?.width || !dim?.height) return "读取中";
+  return `${dim.width}×${dim.height}`;
+}
 
 export default function AssetManagementPage() {
   const { pid } = useParams<{ pid: string }>();
@@ -151,6 +160,10 @@ export default function AssetManagementPage() {
   const [genLoading, setGenLoading] = useState<Record<string, boolean>>({});
   const [voiceLoading, setVoiceLoading] = useState<Record<string, boolean>>({});
   const [viewAsset, setViewAsset] = useState<AssetItem | null>(null);
+  const [previewAsset, setPreviewAsset] = useState<AssetItem | null>(null);
+  const [versionAsset, setVersionAsset] = useState<AssetItem | null>(null);
+  const [imageDims, setImageDims] = useState<Record<string, { width: number; height: number }>>({});
+  const [hoveredImageId, setHoveredImageId] = useState("");
   const [editPrompt, setEditPrompt] = useState("");
   const [voiceEditAsset, setVoiceEditAsset] = useState<AssetItem | null>(null);
   const [voicePrompt, setVoicePrompt] = useState("");
@@ -162,6 +175,49 @@ export default function AssetManagementPage() {
   const openEditor = (asset: AssetItem) => {
     setViewAsset(asset);
     setEditPrompt((asset as any).gen_prompt || "");
+  };
+
+  const openImagePreview = (asset: AssetItem) => {
+    if (!asset.path) return;
+    setPreviewAsset(asset);
+  };
+
+  const rememberImageSize = (assetId: string, img: HTMLImageElement) => {
+    const width = img.naturalWidth || 0;
+    const height = img.naturalHeight || 0;
+    if (!width || !height) return;
+    setImageDims((prev) => {
+      const old = prev[assetId];
+      if (old?.width === width && old?.height === height) return prev;
+      return { ...prev, [assetId]: { width, height } };
+    });
+  };
+
+  const openVersionManager = (asset: AssetItem) => {
+    setVersionAsset(asset);
+  };
+
+  const useAssetVersion = (asset: AssetItem, version: { path?: string; prompt?: string }) => {
+    if (!version.path) return;
+    const currentEntry = asset.path || asset.gen_prompt
+      ? { path: asset.path || "", prompt: asset.gen_prompt || "" }
+      : null;
+    const nextHistory = [
+      ...(currentEntry ? [currentEntry] : []),
+      ...(asset.gen_history || []).filter((item) => item.path !== version.path),
+    ].slice(0, 20);
+    const updated = {
+      ...asset,
+      path: version.path,
+      status: "ready",
+      gen_prompt: version.prompt || asset.gen_prompt || "",
+      gen_history: nextHistory,
+    };
+    setAssets((prev) => prev.map((item) => (item.id === asset.id ? updated : item)));
+    setViewAsset((prev) => (prev?.id === asset.id ? updated : prev));
+    setVersionAsset(updated);
+    setEditPrompt(updated.gen_prompt || "");
+    message.success("已切换版本，记得点击保存修改");
   };
 
   const handleGenerateAsset = async (aid: string, prompt?: string) => {
@@ -185,7 +241,9 @@ export default function AssetManagementPage() {
       message.success(`${aid} AI 概念图已生成`);
     } catch (e: any) {
       const detail = e?.response?.data?.detail || e?.message || "生成失败";
-      message.error(typeof detail === "string" ? detail : "生成失败，请重试");
+      if (!showApiErrorModal(e, "image", "生成失败")) {
+        message.error(typeof detail === "string" ? detail : "生成失败，请重试");
+      }
     } finally {
       setGenLoading((prev) => ({ ...prev, [aid]: false }));
     }
@@ -217,7 +275,9 @@ export default function AssetManagementPage() {
       setVoicePreviewText((res.asset?.sample_text || previewText) as string);
       message.success(`${asset.id} MiniMax 音色样本已生成并写入资产库`);
     } catch (e: any) {
-      message.error(e?.response?.data?.detail || e?.message || "MiniMax 音色生成失败");
+      if (!showApiErrorModal(e, "voice", "MiniMax 音色生成失败")) {
+        message.error(getApiErrorMessage(e) || "MiniMax 音色生成失败");
+      }
     } finally {
       setVoiceLoading((prev) => ({ ...prev, [asset.id]: false }));
     }
@@ -246,7 +306,9 @@ export default function AssetManagementPage() {
       setStateBaseAsset(null);
       message.success("状态资产已创建，可点击“派生生成”生成图片");
     } catch (e: any) {
-      message.error(e?.response?.data?.detail || e?.message || "创建状态资产失败");
+      if (!showApiErrorModal(e, "image", "创建状态资产失败")) {
+        message.error(getApiErrorMessage(e) || "创建状态资产失败");
+      }
     }
   };
 
@@ -285,6 +347,8 @@ export default function AssetManagementPage() {
       import_method: a.import_method || "",
       provider_voice_id: a.provider_voice_id || "",
       voice_design_prompt: a.voice_design_prompt || "",
+      gen_prompt: a.gen_prompt || "",
+      gen_history: a.gen_history || [],
     }));
     setEpisodeData(data);
 
@@ -439,7 +503,11 @@ export default function AssetManagementPage() {
                 <Tag color="green" style={{ marginTop: 8 }}>音频已上传</Tag>
               </div>
             ) : (asset.status === "ready" && asset.path) ? (
-              <div style={{ textAlign: "center", width: "100%", position: "relative" }}>
+              <div
+                style={{ textAlign: "center", width: "100%", position: "relative" }}
+                onMouseEnter={() => setHoveredImageId(asset.id)}
+                onMouseLeave={() => setHoveredImageId("")}
+              >
                 <img
                   src={resolveUrl(asset.path, pid!)}
                   alt={asset.name}
@@ -451,6 +519,8 @@ export default function AssetManagementPage() {
                     transition: "transform var(--transition-fast)",
                     cursor: "pointer",
                   }}
+                  onClick={(e) => { e.stopPropagation(); openImagePreview(asset); }}
+                  onLoad={(e) => rememberImageSize(asset.id, e.currentTarget)}
                   onMouseEnter={(e) => { e.currentTarget.style.transform = "scale(1.03)"; }}
                   onMouseLeave={(e) => { e.currentTarget.style.transform = "scale(1)"; }}
                   onError={(e) => {
@@ -460,20 +530,66 @@ export default function AssetManagementPage() {
                   }}
                 />
                 <div
-                  onClick={(e) => { e.stopPropagation(); openEditor(asset); }}
                   style={{
-                    position: "absolute", top: 6, right: 6,
-                    width: 28, height: 28, borderRadius: 6,
-                    background: "rgba(0,0,0,0.55)", backdropFilter: "blur(4px)",
-                    display: "flex", alignItems: "center", justifyContent: "center",
-                    cursor: "pointer", zIndex: 2, opacity: 0.75,
-                    transition: "opacity 0.15s",
+                    position: "absolute",
+                    top: 6,
+                    left: 6,
+                    zIndex: 3,
+                    padding: "3px 7px",
+                    borderRadius: 6,
+                    background: "rgba(0,0,0,0.62)",
+                    color: "#fff",
+                    fontSize: 11,
+                    fontVariantNumeric: "tabular-nums",
+                    opacity: hoveredImageId === asset.id ? 1 : 0,
+                    pointerEvents: "none",
+                    transition: "opacity 140ms ease",
+                    backdropFilter: "blur(4px)",
                   }}
-                  onMouseEnter={(e) => { e.currentTarget.style.opacity = "1"; }}
-                  onMouseLeave={(e) => { e.currentTarget.style.opacity = "0.75"; }}
                 >
-                  <ZoomInOutlined style={{ color: "#fff", fontSize: 14 }} />
+                  {formatResolution(imageDims[asset.id])}
                 </div>
+                <Space size={6} style={{ position: "absolute", top: 6, right: 6, zIndex: 2 }}>
+                  <Tooltip title="查看版本">
+                    <Button
+                      size="small"
+                      type="text"
+                      icon={<HistoryOutlined />}
+                      onClick={(e) => { e.stopPropagation(); openVersionManager(asset); }}
+                      style={{
+                        width: 28, height: 28, borderRadius: 6,
+                        background: "rgba(0,0,0,0.55)", color: "#fff",
+                        backdropFilter: "blur(4px)",
+                      }}
+                    />
+                  </Tooltip>
+                  <Tooltip title="编辑资产提示词">
+                    <Button
+                      size="small"
+                      type="text"
+                      icon={<EditOutlined />}
+                      onClick={(e) => { e.stopPropagation(); openEditor(asset); }}
+                      style={{
+                        width: 28, height: 28, borderRadius: 6,
+                        background: "rgba(0,0,0,0.55)", color: "#fff",
+                        backdropFilter: "blur(4px)",
+                      }}
+                    />
+                  </Tooltip>
+                  <Tooltip title="全屏查看图片">
+                    <Button
+                      size="small"
+                      type="text"
+                      icon={<FullscreenOutlined />}
+                      onClick={(e) => { e.stopPropagation(); openImagePreview(asset); }}
+                      style={{
+                        width: 28, height: 28, borderRadius: 6,
+                        background: "rgba(0,0,0,0.55)", color: "#fff",
+                        backdropFilter: "blur(4px)",
+                      }}
+                    />
+                  </Tooltip>
+                </Space>
                 <div className="img-fallback" style={{ display: "none", padding: "8px 4px" }}>
                   <Tag color="warning" style={{ fontSize: 10 }}>图片加载失败</Tag>
                 </div>
@@ -649,8 +765,8 @@ export default function AssetManagementPage() {
     <div className="page-enter" style={{ maxWidth: 1200, margin: "0 auto" }}>
       <PageHeader
         icon={<PictureOutlined />}
-        title={project?.name + " · 资产管理"}
-        subtitle={`${assets.length} 项资产，${readyCount} 已就绪，${reusedCount} 已复用，${noneCount} 已确认无资产`}
+        title={project?.name + " · 前期设定"}
+        subtitle={`导演阐述与资产清单 · ${assets.length} 项资产，${readyCount} 已就绪，${reusedCount} 已复用，${noneCount} 已确认无资产`}
         breadcrumb={[{ label: "项目列表", path: "/" }, { label: project?.name }]}
         extra={
           <Button type="primary" icon={<CheckCircleOutlined />} onClick={handleSave} loading={saving}>
@@ -680,26 +796,44 @@ export default function AssetManagementPage() {
       <Modal
         title={viewAsset ? `${viewAsset.id} ${viewAsset.name}` : ""}
         open={!!viewAsset}
-        onCancel={() => setViewAsset(null)}
-        width={900}
+        onCancel={() => {
+          setViewAsset(null);
+        }}
+        width="min(1320px, 94vw)"
         footer={null}
         destroyOnClose
-        styles={{ body: { padding: "16px 24px" } }}
+        styles={{ body: { padding: "18px 24px" } }}
       >
         {viewAsset && (
-          <div style={{ display: "flex", gap: 20 }}>
+          <div style={{ display: "grid", gridTemplateColumns: "minmax(0, 2fr) minmax(360px, 1fr)", gap: 22 }}>
             {/* 左侧：大图 */}
-            <div style={{ flex: "0 0 60%", position: "relative" }}>
+            <div style={{ minWidth: 0, position: "relative" }}>
               {viewAsset.path ? (
-                <img
-                  src={resolveUrl(viewAsset.path, pid!)}
-                  alt={viewAsset.name}
-                  style={{
-                    width: "100%", borderRadius: 8,
-                    background: "#0a0d12", objectFit: "contain",
-                    maxHeight: 450,
-                  }}
-                />
+                <div style={{ position: "relative" }}>
+                  <img
+                    src={resolveUrl(viewAsset.path, pid!)}
+                    alt={viewAsset.name}
+                    style={{
+                      width: "100%", borderRadius: 8,
+                      background: "#0a0d12", objectFit: "contain",
+                      maxHeight: "72vh",
+                    }}
+                  />
+                  <Tooltip title="全屏查看图片">
+                    <Button
+                      size="small"
+                      type="text"
+                      icon={<FullscreenOutlined />}
+                      onClick={() => openImagePreview(viewAsset)}
+                      style={{
+                        position: "absolute", top: 8, right: 8,
+                        width: 32, height: 32, borderRadius: 6,
+                        background: "rgba(0,0,0,0.58)", color: "#fff",
+                        backdropFilter: "blur(4px)",
+                      }}
+                    />
+                  </Tooltip>
+                </div>
               ) : (
                 <div style={{
                   width: "100%", height: 300, borderRadius: 8,
@@ -717,10 +851,11 @@ export default function AssetManagementPage() {
               <Typography.Text strong style={{ color: "var(--text-primary)" }}>
                 提示词
               </Typography.Text>
-              <Input.TextArea
+              <ExpandableTextArea
                 value={editPrompt}
                 onChange={(e) => setEditPrompt(e.target.value)}
-                rows={8}
+                rows={10}
+                expandTitle="放大编辑资产提示词"
                 placeholder="输入提示词，留空则 AI 自动生成..."
                 style={{ fontSize: 12, lineHeight: 1.7 }}
               />
@@ -733,6 +868,14 @@ export default function AssetManagementPage() {
                 >
                   {editPrompt ? "用此提示词生成" : "AI 自动生成"}
                 </Button>
+                {viewAsset.path && (
+                  <Button
+                    icon={<HistoryOutlined />}
+                    onClick={() => openVersionManager(viewAsset)}
+                  >
+                    版本
+                  </Button>
+                )}
               </Space>
 
               {/* 历史记录 */}
@@ -765,6 +908,120 @@ export default function AssetManagementPage() {
                 </>
               )}
             </div>
+          </div>
+        )}
+      </Modal>
+
+      <Modal
+        title={previewAsset ? `${previewAsset.id} ${previewAsset.name} · 全屏查看` : "全屏查看"}
+        open={!!previewAsset}
+        onCancel={() => setPreviewAsset(null)}
+        footer={null}
+        width="100vw"
+        centered
+        styles={{
+          content: { background: "#05070a", padding: 0 },
+          header: { background: "#05070a", padding: "14px 20px", margin: 0 },
+          body: {
+            minHeight: "calc(100vh - 58px)",
+            display: "flex",
+            alignItems: "center",
+            justifyContent: "center",
+            padding: 18,
+          },
+        }}
+      >
+        {previewAsset?.path && (
+          <img
+            src={resolveUrl(previewAsset.path, pid!)}
+            alt={previewAsset.name}
+            style={{
+              maxWidth: "calc(100vw - 48px)",
+              maxHeight: "calc(100vh - 104px)",
+              objectFit: "contain",
+              borderRadius: 8,
+              background: "#05070a",
+            }}
+          />
+        )}
+      </Modal>
+
+      <Modal
+        title={versionAsset ? `${versionAsset.id} ${versionAsset.name} · 版本管理` : "版本管理"}
+        open={!!versionAsset}
+        onCancel={() => setVersionAsset(null)}
+        footer={null}
+        width={820}
+        destroyOnClose
+      >
+        {versionAsset && (
+          <div style={{ display: "grid", gap: 10, maxHeight: "72vh", overflow: "auto" }}>
+            {[
+              ...(versionAsset.path ? [{ path: versionAsset.path, prompt: versionAsset.gen_prompt || "", current: true }] : []),
+              ...(versionAsset.gen_history || []).map((item) => ({ ...item, current: false })),
+            ].length === 0 ? (
+              <Empty description="还没有版本记录" />
+            ) : (
+              [
+                ...(versionAsset.path ? [{ path: versionAsset.path, prompt: versionAsset.gen_prompt || "", current: true }] : []),
+                ...(versionAsset.gen_history || []).map((item) => ({ ...item, current: false })),
+              ].map((item, index) => (
+                <div
+                  key={`${item.path || "empty"}-${index}`}
+                  style={{
+                    display: "grid",
+                    gridTemplateColumns: "180px 1fr auto",
+                    gap: 12,
+                    alignItems: "center",
+                    border: item.current ? "1px solid #70a7ff" : "1px solid var(--border-default)",
+                    borderRadius: 8,
+                    padding: 10,
+                    background: item.current ? "rgba(112,167,255,0.08)" : "var(--bg-card)",
+                  }}
+                >
+                  {item.path ? (
+                    <img
+                      src={resolveUrl(item.path, pid!)}
+                      alt={`版本 ${index + 1}`}
+                      style={{ width: 180, aspectRatio: "16 / 9", objectFit: "cover", borderRadius: 6, background: "#05070a" }}
+                    />
+                  ) : (
+                    <div style={{ width: 180, aspectRatio: "16 / 9", borderRadius: 6, background: "var(--bg-input)" }} />
+                  )}
+                  <div style={{ minWidth: 0 }}>
+                    <Space size={6} style={{ marginBottom: 4 }}>
+                      <Typography.Text strong style={{ color: "var(--text-primary)" }}>
+                        {item.current ? "当前版本" : `历史版本 ${index}`}
+                      </Typography.Text>
+                      {item.current && <Tag color="blue">正在使用</Tag>}
+                    </Space>
+                    <Typography.Paragraph
+                      style={{ color: "var(--text-muted)", fontSize: 12, lineHeight: 1.55, margin: 0 }}
+                      ellipsis={{ rows: 3 }}
+                    >
+                      {item.prompt || "没有记录提示词"}
+                    </Typography.Paragraph>
+                  </div>
+                  <Space direction="vertical" size={6}>
+                    <Button
+                      size="small"
+                      onClick={() => item.path && setPreviewAsset({ ...versionAsset, path: item.path })}
+                      disabled={!item.path}
+                    >
+                      查看
+                    </Button>
+                    <Button
+                      size="small"
+                      type={item.current ? "primary" : "default"}
+                      disabled={item.current || !item.path}
+                      onClick={() => useAssetVersion(versionAsset, item)}
+                    >
+                      {item.current ? "当前" : "使用"}
+                    </Button>
+                  </Space>
+                </div>
+              ))
+            )}
           </div>
         )}
       </Modal>
@@ -810,22 +1067,24 @@ export default function AssetManagementPage() {
             )}
             <div>
               <Typography.Text strong>音色提示词</Typography.Text>
-              <Input.TextArea
+              <ExpandableTextArea
                 value={voicePrompt}
                 onChange={(e) => setVoicePrompt(e.target.value)}
                 rows={5}
+                expandTitle="放大编辑音色提示词"
                 placeholder="例如：7岁中国男孩，声音清亮自然，有一点好奇和紧张，不要卡通化，普通话。"
                 style={{ marginTop: 6, lineHeight: 1.7 }}
               />
             </div>
             <div>
               <Typography.Text strong>试听文本</Typography.Text>
-              <Input.TextArea
+              <ExpandableTextArea
                 value={voicePreviewText}
                 onChange={(e) => setVoicePreviewText(e.target.value)}
                 rows={3}
                 maxLength={500}
                 showCount
+                expandTitle="放大编辑试听文本"
                 placeholder="内容不重要，主要用于听音色；系统会自动控制在约 3-5 秒。"
                 style={{ marginTop: 6, lineHeight: 1.7 }}
               />
@@ -860,10 +1119,11 @@ export default function AssetManagementPage() {
           </div>
           <div>
             <Typography.Text strong>只改变哪些地方</Typography.Text>
-            <Input.TextArea
+            <ExpandableTextArea
               value={stateChanges}
               onChange={(e) => setStateChanges(e.target.value)}
               rows={4}
+              expandTitle="放大编辑状态变化说明"
               placeholder="例如：头发湿贴、衣服颜色变深并有水痕、脸和手臂有水珠；脸型、身高比例、服装基础款不变。"
               style={{ marginTop: 6 }}
             />

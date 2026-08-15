@@ -18,6 +18,21 @@ def _set_wal(dbapi_connection, _connection_record):
 SessionLocal = sessionmaker(bind=engine, autoflush=False, autocommit=False)
 
 
+def ensure_schema_migrations() -> None:
+    """补齐轻量字段迁移。
+
+    项目目前没有 Alembic 迁移系统，所以这里用非常保守的 SQLite ALTER TABLE。
+    只添加缺失字段，不改已有数据，避免影响现有项目。
+    """
+    with engine.begin() as conn:
+        project_columns = {
+            row[1]
+            for row in conn.exec_driver_sql("PRAGMA table_info(projects)").fetchall()
+        }
+        if "deleted_at" not in project_columns:
+            conn.exec_driver_sql("ALTER TABLE projects ADD COLUMN deleted_at VARCHAR DEFAULT ''")
+
+
 def get_db() -> Session:
     db = SessionLocal()
     try:

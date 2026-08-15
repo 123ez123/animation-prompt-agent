@@ -1,6 +1,8 @@
 import { create } from "zustand";
 import { getJob } from "../api/client";
 
+const JOB_STORAGE_KEY = "animation_prompt_agent_active_job";
+
 export interface JobState {
   jobId: string | null;
   kind: string | null;
@@ -25,8 +27,37 @@ interface JobStore {
   setActive: (state: Partial<JobState>) => void;
 }
 
+function loadStoredJob(): JobState {
+  try {
+    const raw = window.localStorage.getItem(JOB_STORAGE_KEY);
+    if (!raw) return { jobId: null, kind: null, status: null, result: null, error: null };
+    const parsed = JSON.parse(raw);
+    return {
+      jobId: parsed.jobId || null,
+      kind: parsed.kind || null,
+      status: parsed.status || null,
+      result: parsed.result || null,
+      error: parsed.error || null,
+    };
+  } catch {
+    return { jobId: null, kind: null, status: null, result: null, error: null };
+  }
+}
+
+function saveStoredJob(state: JobState) {
+  try {
+    if (!state.jobId) {
+      window.localStorage.removeItem(JOB_STORAGE_KEY);
+      return;
+    }
+    window.localStorage.setItem(JOB_STORAGE_KEY, JSON.stringify(state));
+  } catch {
+    // 本地存储不可用时不影响任务本身，页面内状态仍然可用。
+  }
+}
+
 export const useJobStore = create<JobStore>((set, get) => ({
-  active: { jobId: null, kind: null, status: null, result: null, error: null },
+  active: loadStoredJob(),
   _timer: null,
 
   startTracking: (jobId: string, kind: string) => {
@@ -34,9 +65,9 @@ export const useJobStore = create<JobStore>((set, get) => ({
     const old = get()._timer;
     if (old) clearInterval(old);
 
-    set({
-      active: { jobId, kind, status: "running", result: null, error: null },
-    });
+    const active = { jobId, kind, status: "running" as const, result: null, error: null };
+    saveStoredJob(active);
+    set({ active });
 
     // 立即轮询一次
     get().refreshStatus();
@@ -70,16 +101,27 @@ export const useJobStore = create<JobStore>((set, get) => ({
 
     try {
       const job = await getJob(active.jobId);
-      set({
-        active: {
-          ...active,
-          status: job.status,
-          result: job.result,
-          error: job.error,
-        },
-      });
+      const nextActive = {
+        ...active,
+        status: job.status as JobState["status"],
+        result: job.result,
+        error: job.error,
+      };
+      saveStoredJob(nextActive);
+      set({ active: nextActive });
       if (job.status === "success" || job.status === "failed") {
         get().stopTracking();
+      } else if (!get()._timer) {
+        const timer = setInterval(() => {
+          const { active } = get();
+          if (!active.jobId || active.status === "success" || active.status === "failed") {
+            clearInterval(timer);
+            set({ _timer: null });
+            return;
+          }
+          get().refreshStatus();
+        }, 3000);
+        set({ _timer: timer });
       }
     } catch {
       // 查询失败不计为错误，等待下次轮询
@@ -90,5 +132,6 @@ export const useJobStore = create<JobStore>((set, get) => ({
     set((prev) => ({
       active: { ...prev.active, ...state },
     }));
+    saveStoredJob({ ...get().active, ...state });
   },
 }));

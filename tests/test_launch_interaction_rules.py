@@ -1,0 +1,47 @@
+"""上线前交互规则回归测试。
+
+这些测试不启动浏览器，只检查关键源码规则是否存在，防止后续改动把
+长任务恢复、声音连线限制、按钮进度反馈等上线前规则删掉。
+"""
+from __future__ import annotations
+
+from pathlib import Path
+
+
+ROOT = Path(__file__).resolve().parents[1]
+
+
+def read(path: str) -> str:
+    return (ROOT / path).read_text("utf-8")
+
+
+def test_sound_assets_are_not_treated_as_image_inputs() -> None:
+    source = read("frontend/src/utils/canvasUtils.ts")
+
+    assert 'd?.kind === "sound" ? null' in source
+    assert "targetNode.type === \"videoNode\"" in source
+    assert "canConnectNodes" in source
+
+
+def test_canvas_video_jobs_resume_after_returning_to_page() -> None:
+    source = read("frontend/src/pages/StoryboardCanvasPage.tsx")
+
+    assert 'kind: "storyboard" | "video"' in source
+    assert 'n.type === "videoNode" && (n.data as any)?.renderJobId' in source
+    assert "nodeData.data.videoUrl" in source
+    assert "saveCanvasNow(pid, updated, currentEdges, saveTimerRef)" in source
+
+
+def test_global_jobs_persist_in_local_storage_and_resume_polling() -> None:
+    source = read("frontend/src/store/jobStore.ts")
+
+    assert "animation_prompt_agent_active_job" in source
+    assert "loadStoredJob()" in source
+    assert "saveStoredJob(nextActive)" in source
+    assert "else if (!get()._timer)" in source
+
+
+def test_prompt_page_only_tracks_prompt_generation_jobs() -> None:
+    source = read("frontend/src/pages/PromptGenerationPage.tsx")
+
+    assert source.count('activeJob.status === "running" && activeJob.kind === "generate_prompts"') >= 2

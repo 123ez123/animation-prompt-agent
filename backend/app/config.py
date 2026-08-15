@@ -66,8 +66,9 @@ class Settings:
     # ── Runninghub 图片生成 ──
     image_api_key: str = _env("IMAGE_API_KEY", "")
     image_api_base: str = _env("IMAGE_API_BASE", "https://www.runninghub.ai")
-    image_endpoint: str = _env("IMAGE_ENDPOINT", "rhart-image-n-g31-flash/text-to-image")                      # 文生图（默认最便宜）
-    image_to_image_endpoint: str = _env("IMAGE_TO_IMAGE_ENDPOINT", "rhart-image-n-g31-flash/image-to-image")    # 图生图（默认最便宜）
+    # 图片模型可在前端设置里切换预设；默认使用 GPT Image 2.0 经济版。
+    image_endpoint: str = _env("IMAGE_ENDPOINT", "rhart-image-g-2/text-to-image")                              # 文生图（GPT Image 2.0 低价）
+    image_to_image_endpoint: str = _env("IMAGE_TO_IMAGE_ENDPOINT", "rhart-image-g-2/image-to-image")            # 图生图（GPT Image 2.0 低价）
     image_to_image_alt_endpoint: str = _env("IMAGE_TO_IMAGE_ALT_ENDPOINT", "rhart-image-n-pro/text-to-image")  # 图生图备选（PRO 品质）
 
     # ── MiniMax 音色设计 ──

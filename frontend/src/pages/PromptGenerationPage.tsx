@@ -4,7 +4,6 @@ import {
   Typography,
   Card,
   Button,
-  Input,
   Tag,
   Progress,
   App,
@@ -25,8 +24,8 @@ import {
 import { useJobStore } from "../store/jobStore";
 import { usePromptRegenStore } from "../store/promptRegenStore";
 import PageHeader from "../components/layout/PageHeader";
-
-const { TextArea } = Input;
+import ExpandableTextArea from "../components/common/ExpandableTextArea";
+import { getApiErrorMessage, showApiErrorModal } from "../utils/apiErrorModal";
 
 interface PromptItem {
   segment_id: string;
@@ -65,7 +64,7 @@ export default function PromptGenerationPage() {
   const startTracking = useJobStore((s) => s.startTracking);
   const refreshStatus = useJobStore((s) => s.refreshStatus);
 
-  const jobRunning = activeJob.status === "running";
+  const jobRunning = activeJob.status === "running" && activeJob.kind === "generate_prompts";
   const progress = activeJob.result?.progress || 0;
   const total = activeJob.result?.total || 0;
   const currentSeg = activeJob.result?.current_segment || "";
@@ -91,7 +90,7 @@ export default function PromptGenerationPage() {
 
   // 页面挂载时恢复轮询
   useEffect(() => {
-    if (activeJob.jobId && activeJob.status === "running") {
+    if (activeJob.jobId && activeJob.status === "running" && activeJob.kind === "generate_prompts") {
       refreshStatus();
     }
   }, []);
@@ -110,7 +109,9 @@ export default function PromptGenerationPage() {
       }
       load();
     } else if (activeJob.status === "failed" && activeJob.kind === "generate_prompts") {
-      message.error(`生成失败: ${activeJob.error || "未知错误"}`);
+      if (!showApiErrorModal(activeJob.error || "未知错误", "llm", "生成失败")) {
+        message.error(`生成失败: ${activeJob.error || "未知错误"}`);
+      }
     }
   }, [activeJob.status]);
 
@@ -120,7 +121,9 @@ export default function PromptGenerationPage() {
       const res = await generatePrompts(pid);
       startTracking(res.job_id, "generate_prompts");
     } catch (e: any) {
-      message.error(e?.response?.data?.detail || "启动生成失败");
+      if (!showApiErrorModal(e, "llm", "启动生成失败")) {
+        message.error(getApiErrorMessage(e) || "启动生成失败");
+      }
     }
   };
 
@@ -148,7 +151,9 @@ export default function PromptGenerationPage() {
       setIsDirty(true);
       message.success(`${segId} 已重新生成`);
     } catch (e: any) {
-      message.error(e?.response?.data?.detail || "重新生成失败");
+      if (!showApiErrorModal(e, "llm", "重新生成失败")) {
+        message.error(getApiErrorMessage(e) || "重新生成失败");
+      }
     } finally {
       setRegenerating(segId, false);
     }
@@ -321,10 +326,11 @@ export default function PromptGenerationPage() {
                     background: "var(--bg-card)",
                   }}
                 >
-                  <TextArea
+                  <ExpandableTextArea
                     value={item.prompt}
                     onChange={(e) => handlePromptChange(item.segment_id, e.target.value)}
                     autoSize={{ minRows: 3, maxRows: 8 }}
+                    expandTitle={`${item.segment_id} · 放大编辑视频提示词`}
                     style={{ fontFamily: "inherit", fontSize: 14, background: "var(--bg-input)" }}
                     placeholder={isCurrent ? "正在生成..." : ""}
                   />

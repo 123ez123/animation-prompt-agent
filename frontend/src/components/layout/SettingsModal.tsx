@@ -1,26 +1,101 @@
-import { useEffect, useState } from "react";
-import { Modal, Form, Input, Button, App, Spin, Divider, Typography, Tag } from "antd";
-import { AudioOutlined, SettingOutlined, EditOutlined, RobotOutlined, EyeOutlined, PictureOutlined, SafetyCertificateOutlined, CheckCircleFilled, CloseCircleFilled } from "@ant-design/icons";
-import { getSettings, updateSettings, getServiceStatus, AppSettings } from "../../api/client";
+import { type CSSProperties, type ReactNode, useEffect, useState } from "react";
+import { Drawer, Form, Input, Button, App, Spin, Typography, Tag, Tabs, Modal, Space, Select } from "antd";
+import {
+  ArrowsAltOutlined,
+  AudioOutlined,
+  CheckCircleFilled,
+  CloseCircleFilled,
+  EditOutlined,
+  EyeOutlined,
+  PictureOutlined,
+  RobotOutlined,
+  SafetyCertificateOutlined,
+  SettingOutlined,
+  VideoCameraOutlined,
+} from "@ant-design/icons";
 import { useNavigate } from "react-router-dom";
+import { getSettings, updateSettings, getServiceStatus, AppSettings } from "../../api/client";
 
 const { Text } = Typography;
 
 interface Props {
   open: boolean;
   onClose: () => void;
+  initialTab?: string;
 }
 
-export default function SettingsModal({ open, onClose }: Props) {
+type SettingKey = keyof AppSettings;
+
+const PANEL_STYLE: CSSProperties = {
+  background: "#141920",
+  borderRadius: 8,
+  padding: "14px 16px",
+  border: "1px solid #1e293b",
+  marginBottom: 14,
+};
+
+const IMAGE_MODEL_PRESETS = [
+  {
+    label: "RunningHub 全能图片 V2（当前默认）",
+    value: "rhart-v2",
+    textEndpoint: "rhart-image-n-g31-flash/text-to-image",
+    imageEndpoint: "rhart-image-n-g31-flash/image-to-image",
+    hint: "便宜通用，适合大量资产草图和构图测试。",
+  },
+  {
+    label: "OpenAI GPT Image 2.0 经济版",
+    value: "gpt-image-2-economy",
+    textEndpoint: "rhart-image-g-2/text-to-image",
+    imageEndpoint: "rhart-image-g-2/image-to-image",
+    hint: "RunningHub 标准模型页标价约 $0.015/次；经济通道便宜，但稳定性不如官方稳定版。",
+  },
+  {
+    label: "OpenAI GPT Image 2 稳定版",
+    value: "gpt-image-2-stable",
+    textEndpoint: "gpt-image-2/text-to-image/stable",
+    imageEndpoint: "gpt-image-2/image-to-image/stable",
+    hint: "RunningHub 标准模型页显示文生图约 $0.009/次、图生图约 $0.027/次。",
+  },
+  {
+    label: "Nano Banana 2 经济版",
+    value: "nano-banana-2-economy",
+    textEndpoint: "nano-banana-2/text-to-image/economy",
+    imageEndpoint: "nano-banana-2/image-to-image/economy",
+    hint: "RunningHub 标准模型页显示约 $0.027/次。",
+  },
+  {
+    label: "Nano Banana Pro 经济版",
+    value: "nano-banana-pro-economy",
+    textEndpoint: "nano-banana-pro/text-to-image/economy",
+    imageEndpoint: "nano-banana-pro/edit/economy",
+    hint: "RunningHub 标准模型页显示约 $0.06/次，适合更重质量的资产图。",
+  },
+];
+
+export default function SettingsModal({ open, onClose, initialTab = "basic" }: Props) {
   const [form] = Form.useForm<AppSettings>();
   const [loading, setLoading] = useState(false);
   const [fetching, setFetching] = useState(false);
-  const [status, setStatus] = useState<{ llm_ready: boolean; vision_ready: boolean; image_ready: boolean; voice_ready: boolean; ark_video_ready: boolean } | null>(null);
+  const [status, setStatus] = useState<{
+    llm_ready: boolean;
+    vision_ready: boolean;
+    image_ready: boolean;
+    voice_ready: boolean;
+    ark_video_ready: boolean;
+  } | null>(null);
+  const [largeEditor, setLargeEditor] = useState<{
+    field: SettingKey;
+    title: string;
+    value: string;
+    monospace?: boolean;
+  } | null>(null);
+  const [activeTab, setActiveTab] = useState(initialTab);
   const { message } = App.useApp();
   const navigate = useNavigate();
 
   useEffect(() => {
     if (open) {
+      setActiveTab(initialTab);
       setFetching(true);
       Promise.all([
         getSettings().then((s) => form.setFieldsValue(s)),
@@ -29,14 +104,14 @@ export default function SettingsModal({ open, onClose }: Props) {
         .catch(() => message.error("读取设置失败"))
         .finally(() => setFetching(false));
     }
-  }, [open, form, message]);
+  }, [open, form, message, initialTab]);
 
   const handleSave = async () => {
     try {
       const values = await form.validateFields();
       setLoading(true);
       await updateSettings(values);
-      message.success("设置已保存 ✅");
+      message.success("设置已保存");
       onClose();
     } catch (err: any) {
       if (err?.errorFields) return;
@@ -56,165 +131,312 @@ export default function SettingsModal({ open, onClose }: Props) {
     </Tag>
   );
 
-  const apiKeyField = (name: string, label: string, placeholder: string) => (
-    <Form.Item
-      label={label}
-      name={name}
-      rules={[{ required: false }]}
-    >
+  const apiKeyField = (name: SettingKey, label: string, placeholder: string) => (
+    <Form.Item label={label} name={name}>
       <Input.Password placeholder={placeholder} visibilityToggle />
     </Form.Item>
   );
 
-  return (
-    <Modal
-      title={<><SettingOutlined style={{ marginRight: 8 }} />设置</>}
-      open={open}
-      onCancel={onClose}
-      onOk={handleSave}
-      okText="保存"
-      cancelText="取消"
-      confirmLoading={loading}
-      destroyOnClose
-      width={560}
-    >
-      {fetching ? (
-        <div style={{ textAlign: "center", padding: 40 }}><Spin /></div>
-      ) : (
-        <Form form={form} layout="vertical" style={{ marginTop: 8 }}>
-          {/* ── Kimi LLM（主模型）── */}
-          <div style={{ background: "#141920", borderRadius: 8, padding: "12px 16px", marginBottom: 16, border: "1px solid #1e293b" }}>
-            <Text strong style={{ color: "#70a7ff", fontSize: 14 }}>
-              <RobotOutlined /> Kimi LLM（文本生成 / 分析 · 主模型）
-              {status && statusBadge(status.llm_ready, "核心服务")}
-            </Text>
-            {!status?.llm_ready && (
-              <div style={{ color: "#f4a54d", fontSize: 11, marginTop: 2 }}>⚠ 必须配置后才能使用 AI 分析和提示词生成</div>
-            )}
-            {apiKeyField("llm_api_key", "API Key", "sk-kimi-...")}
-            <Form.Item label="API 地址" name="llm_api_base">
-              <Input placeholder="https://api.kimi.com/coding/v1" />
-            </Form.Item>
-            <Form.Item label="模型名" name="llm_model" rules={[{ required: true, message: "必填" }]}>
-              <Input placeholder="kimi-for-coding" />
-            </Form.Item>
-            <div style={{ fontSize: 11, color: "#546072", marginTop: -8 }}>
-              💡 可用模型：kimi-for-coding（通用）| k3（旗舰 1M 上下文）| k3-256k
-            </div>
-          </div>
+  const openLargeEditor = (field: SettingKey, title: string, monospace = false) => {
+    setLargeEditor({
+      field,
+      title,
+      value: String(form.getFieldValue(field) || ""),
+      monospace,
+    });
+  };
 
-          {/* ── DeepSeek 兜底模型 ── */}
-          <div style={{ background: "#141920", borderRadius: 8, padding: "12px 16px", marginBottom: 16, border: "1px solid #1e293b" }}>
-            <Text strong style={{ color: "#93a0b2", fontSize: 14 }}>
-              <SafetyCertificateOutlined /> DeepSeek LLM（兜底模型）
-            </Text>
-            <div style={{ color: "#546072", fontSize: 11, marginTop: 2, marginBottom: 4 }}>
-              🔄 Kimi 出问题时自动切换到此模型（可选但建议配置）
-            </div>
-            {apiKeyField("llm_fallback_api_key", "API Key", "sk-...")}
-            <Form.Item label="API 地址" name="llm_fallback_api_base">
-              <Input placeholder="https://api.deepseek.com/v1" />
-            </Form.Item>
-            <Form.Item label="模型名" name="llm_fallback_model">
-              <Input placeholder="deepseek-chat" />
-            </Form.Item>
-          </div>
+  const commitLargeEditor = () => {
+    if (!largeEditor) return;
+    form.setFieldValue(largeEditor.field, largeEditor.value);
+    setLargeEditor(null);
+  };
 
-          {/* ── Kimi Vision ── */}
-          <div style={{ background: "#141920", borderRadius: 8, padding: "12px 16px", marginBottom: 16, border: "1px solid #1e293b" }}>
-            <Text strong style={{ color: "#70a7ff", fontSize: 14 }}>
-              <EyeOutlined /> Kimi Vision（看图理解 / 参考图分析）
-              {status && statusBadge(status.vision_ready, "可选")}
-            </Text>
-            {!status?.vision_ready && (
-              <div style={{ color: "#93a0b2", fontSize: 11, marginTop: 2 }}>💡 未配置时自动使用 LLM 文字描述代替图片分析。Kimi 模型原生支持多模态，建议与 LLM 使用同一 API Key</div>
-            )}
-            {apiKeyField("vision_api_key", "API Key", "输入 Kimi API Key（可与 LLM 相同）...")}
-            <Form.Item label="API 地址" name="vision_api_base">
-              <Input placeholder="https://api.kimi.com/coding/v1" />
-            </Form.Item>
-            <Form.Item label="模型名" name="vision_model" rules={[{ required: true, message: "必填" }]}>
-              <Input placeholder="kimi-for-coding" />
-            </Form.Item>
-          </div>
+  const applyImagePreset = (presetValue: string) => {
+    const preset = IMAGE_MODEL_PRESETS.find((item) => item.value === presetValue);
+    if (!preset) return;
+    form.setFieldsValue({
+      image_endpoint: preset.textEndpoint,
+      image_to_image_endpoint: preset.imageEndpoint,
+    });
+    message.success(`已切换到：${preset.label}`);
+  };
 
-          {/* ── Runninghub 图片生成 ── */}
-          <div style={{ background: "#141920", borderRadius: 8, padding: "12px 16px", marginBottom: 12, border: "1px solid #1e293b" }}>
-            <Text strong style={{ color: "#70a7ff", fontSize: 14 }}>
-              <PictureOutlined /> Runninghub（图片 / 视频生成）
-              {status && statusBadge(status.image_ready, "可选")}
-            </Text>
-            {apiKeyField("image_api_key", "API Key", "输入 Runninghub Enterprise-Shared Key...")}
-            <Form.Item label="API 地址" name="image_api_base">
-              <Input placeholder="https://www.runninghub.ai" />
-            </Form.Item>
-            <Form.Item label="文生图端点" name="image_endpoint">
-              <Input placeholder="rhart-image-n-g31-flash/text-to-image（最便宜）" />
-            </Form.Item>
-            <Form.Item label="资产概念图风格" name="asset_gen_style">
-              <Input placeholder="高端 3D 动画电影资产参考图，PBR 材质，电影级布光，真实三维体积，非二维插画" />
-            </Form.Item>
-            <Form.Item label="资产提示词系统指令" name="asset_gen_system_prompt">
-              <Input.TextArea
-                rows={10}
-                placeholder="ASSET_PROMPT_SYSTEM_V2：固定资产板版式、禁止文字标签、角色左头右身、场景贴合故事空间…"
-                style={{ fontSize: 11, fontFamily: "monospace", lineHeight: 1.6 }}
-              />
-            </Form.Item>
-            <Form.Item label="图生图端点（默认）" name="image_to_image_endpoint">
-              <Input placeholder="rhart-image-n-g31-flash/image-to-image（最便宜）" />
-            </Form.Item>
-            <Form.Item label="图生图备选" name="image_to_image_alt_endpoint">
-              <Input placeholder="rhart-image-n-pro/text-to-image（PRO 品质）" />
-            </Form.Item>
-            <div style={{ fontSize: 11, color: "#546072", marginTop: -8, marginBottom: 8 }}>
-              💡 可选端点：全能图片V2 (最便宜) | 全能图片PRO | 悠船v7 (MJ风格) | GPT Image 2 | Seedream v5
-            </div>
-          </div>
+  const longTextField = (
+    name: SettingKey,
+    label: string,
+    placeholder: string,
+    rows = 5,
+    monospace = false,
+  ) => (
+    <Form.Item label={label} name={name}>
+      <div style={{ position: "relative" }}>
+        <Input.TextArea
+          rows={rows}
+          placeholder={placeholder}
+          style={{
+            fontSize: monospace ? 12 : 13,
+            fontFamily: monospace ? "monospace" : undefined,
+            lineHeight: 1.65,
+            paddingRight: 38,
+          }}
+        />
+        <Button
+          size="small"
+          type="text"
+          icon={<ArrowsAltOutlined />}
+          title="放大编辑"
+          onClick={() => openLargeEditor(name, label, monospace)}
+          style={{
+            position: "absolute",
+            top: 6,
+            right: 6,
+            color: "#8bb4f8",
+            background: "rgba(15,19,27,0.78)",
+            borderRadius: 6,
+          }}
+        />
+      </div>
+    </Form.Item>
+  );
 
-          {/* ── MiniMax 音色设计 ── */}
-          <div style={{ background: "#141920", borderRadius: 8, padding: "12px 16px", marginBottom: 12, border: "1px solid #1e293b" }}>
-            <Text strong style={{ color: "#70a7ff", fontSize: 14 }}>
-              <AudioOutlined /> MiniMax（角色音色设计）
-              {status && statusBadge(status.voice_ready, "可选")}
-            </Text>
-            <div style={{ color: "#546072", fontSize: 11, marginTop: 2, marginBottom: 4 }}>
-              根据角色音色描述生成试听音频，直接写入 V01/V02 声音资产。
-            </div>
-            {apiKeyField("minimax_api_key", "API Key", "输入 MiniMax API Key...")}
-            <Form.Item label="API 地址" name="minimax_api_base">
-              <Input placeholder="https://api.minimaxi.com" />
-            </Form.Item>
-          </div>
+  const sectionTitle = (icon: ReactNode, title: string, badge?: ReactNode, hint?: string) => (
+    <div style={{ marginBottom: 12 }}>
+      <Text strong style={{ color: "#70a7ff", fontSize: 14 }}>
+        {icon} {title}
+        {badge}
+      </Text>
+      {hint && <div style={{ color: "#65758b", fontSize: 12, marginTop: 4 }}>{hint}</div>}
+    </div>
+  );
 
-          {/* ── 火山方舟视频生成 ── */}
-          <div style={{ background: "#141920", borderRadius: 8, padding: "12px 16px", marginBottom: 12, border: "1px solid #1e293b" }}>
-            <Text strong style={{ color: "#70a7ff", fontSize: 14 }}>
-              <PictureOutlined /> 火山方舟（Seedance 视频生成）
-              {status && statusBadge(status.ark_video_ready, "可选")}
-            </Text>
-            <div style={{ color: "#546072", fontSize: 11, marginTop: 2, marginBottom: 4 }}>
-              无限画布视频节点默认使用 480p mini 模型生成视频。
-            </div>
-            {apiKeyField("ark_api_key", "API Key", "输入火山方舟 API Key...")}
-            <Form.Item label="API 地址" name="ark_api_base">
-              <Input placeholder="https://ark.cn-beijing.volces.com/api/v3" />
-            </Form.Item>
-            <Form.Item label="默认视频模型" name="ark_video_model">
-              <Input placeholder="doubao-seedance-2-0-mini-260615" />
-            </Form.Item>
-          </div>
+  const basicModelPanel = (
+    <>
+      <div style={PANEL_STYLE}>
+        {sectionTitle(
+          <RobotOutlined />,
+          "Kimi LLM（文本生成 / 分析 · 主模型）",
+          status && statusBadge(status.llm_ready, "核心服务"),
+          status?.llm_ready ? "" : "必须配置后才能使用 AI 分析和提示词生成",
+        )}
+        {apiKeyField("llm_api_key", "API Key", "sk-kimi-...")}
+        <Form.Item label="API 地址" name="llm_api_base">
+          <Input placeholder="https://api.kimi.com/coding/v1" />
+        </Form.Item>
+        <Form.Item label="模型名" name="llm_model" rules={[{ required: true, message: "必填" }]}>
+          <Input placeholder="kimi-for-coding" />
+        </Form.Item>
+        <div style={{ fontSize: 11, color: "#546072", marginTop: -8 }}>
+          可用模型：kimi-for-coding（通用）| k3（旗舰 1M 上下文）| k3-256k
+        </div>
+      </div>
 
-          {/* ── Skill 文档入口 ── */}
-          <Divider style={{ margin: "8px 0" }} />
-          <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between" }}>
-            <span style={{ color: "#8bb4f8", fontWeight: 500 }}>📝 提示词 Skill 文档</span>
-            <Button type="link" onClick={() => { onClose(); navigate("/skill-editor"); }} style={{ fontSize: 13, padding: 0 }}>
-              <EditOutlined /> 打开编辑
-            </Button>
-          </div>
-        </Form>
+      <div style={PANEL_STYLE}>
+        {sectionTitle(
+          <SafetyCertificateOutlined />,
+          "DeepSeek LLM（兜底模型）",
+          null,
+          "Kimi 出问题时自动切换到此模型，可选但建议配置。",
+        )}
+        {apiKeyField("llm_fallback_api_key", "API Key", "sk-...")}
+        <Form.Item label="API 地址" name="llm_fallback_api_base">
+          <Input placeholder="https://api.deepseek.com/v1" />
+        </Form.Item>
+        <Form.Item label="模型名" name="llm_fallback_model">
+          <Input placeholder="deepseek-chat" />
+        </Form.Item>
+      </div>
+
+      <div style={PANEL_STYLE}>
+        {sectionTitle(
+          <EyeOutlined />,
+          "Kimi Vision（看图理解 / 参考图分析）",
+          status && statusBadge(status.vision_ready, "可选"),
+          status?.vision_ready ? "" : "未配置时自动使用 LLM 文字描述代替图片分析。",
+        )}
+        {apiKeyField("vision_api_key", "API Key", "输入 Kimi API Key（可与 LLM 相同）...")}
+        <Form.Item label="API 地址" name="vision_api_base">
+          <Input placeholder="https://api.kimi.com/coding/v1" />
+        </Form.Item>
+        <Form.Item label="模型名" name="vision_model" rules={[{ required: true, message: "必填" }]}>
+          <Input placeholder="kimi-for-coding" />
+        </Form.Item>
+      </div>
+    </>
+  );
+
+  const imagePanel = (
+    <div style={PANEL_STYLE}>
+      {sectionTitle(
+        <PictureOutlined />,
+        "RunningHub（图片生成）",
+        status && statusBadge(status.image_ready, "可选"),
       )}
-    </Modal>
+      {apiKeyField("image_api_key", "API Key", "输入 Runninghub Enterprise-Shared Key...")}
+      <Form.Item label="API 地址" name="image_api_base">
+        <Input placeholder="https://www.runninghub.ai" />
+      </Form.Item>
+      <Form.Item label="图片模型预设">
+        <Select
+          placeholder="选择一个预设后，会自动填入文生图/图生图端点"
+          options={IMAGE_MODEL_PRESETS.map((preset) => ({
+            value: preset.value,
+            label: (
+              <div>
+                <div style={{ color: "#dbeafe", fontSize: 13 }}>{preset.label}</div>
+                <div style={{ color: "#64748b", fontSize: 11 }}>{preset.hint}</div>
+              </div>
+            ),
+          }))}
+          onChange={applyImagePreset}
+          optionLabelProp="label"
+        />
+      </Form.Item>
+      <Form.Item label="文生图端点" name="image_endpoint">
+        <Input placeholder="rhart-image-n-g31-flash/text-to-image（最便宜）" />
+      </Form.Item>
+      {longTextField(
+        "asset_gen_style",
+        "资产概念图风格",
+        "高端 3D 动画电影资产参考图，PBR 材质，电影级布光，真实三维体积，非二维插画",
+        3,
+      )}
+      {longTextField(
+        "asset_gen_system_prompt",
+        "资产提示词系统指令",
+        "ASSET_PROMPT_SYSTEM_V2：固定资产板版式、禁止文字标签、角色左头右身、场景贴合故事空间…",
+        9,
+        true,
+      )}
+      <Form.Item label="图生图端点（默认）" name="image_to_image_endpoint">
+        <Input placeholder="rhart-image-n-g31-flash/image-to-image（最便宜）" />
+      </Form.Item>
+      <Form.Item label="图生图备选" name="image_to_image_alt_endpoint">
+        <Input placeholder="rhart-image-n-pro/text-to-image（PRO 品质）" />
+      </Form.Item>
+      <div style={{ fontSize: 11, color: "#546072", marginTop: -8 }}>
+        资产默认图用“文生图端点”；状态资产、母图派生和构图参考图用“图生图端点”。选择预设后仍需点击保存才会生效。
+      </div>
+    </div>
+  );
+
+  const voicePanel = (
+    <div style={PANEL_STYLE}>
+      {sectionTitle(
+        <AudioOutlined />,
+        "MiniMax（角色音色设计）",
+        status && statusBadge(status.voice_ready, "可选"),
+        "根据角色音色描述生成试听音频，直接写入 V01/V02 声音资产。",
+      )}
+      {apiKeyField("minimax_api_key", "API Key", "输入 MiniMax API Key...")}
+      <Form.Item label="API 地址" name="minimax_api_base">
+        <Input placeholder="https://api.minimaxi.com" />
+      </Form.Item>
+    </div>
+  );
+
+  const videoPanel = (
+    <div style={PANEL_STYLE}>
+      {sectionTitle(
+        <VideoCameraOutlined />,
+        "火山方舟（Seedance 视频生成）",
+        status && statusBadge(status.ark_video_ready, "可选"),
+        "无限画布视频节点默认使用 480p mini 模型生成视频。",
+      )}
+      {apiKeyField("ark_api_key", "API Key", "输入火山方舟 API Key...")}
+      <Form.Item label="API 地址" name="ark_api_base">
+        <Input placeholder="https://ark.cn-beijing.volces.com/api/v3" />
+      </Form.Item>
+      <Form.Item label="默认视频模型" name="ark_video_model">
+        <Input placeholder="doubao-seedance-2-0-mini-260615" />
+      </Form.Item>
+    </div>
+  );
+
+  const promptPanel = (
+    <div style={PANEL_STYLE}>
+      {sectionTitle(<EditOutlined />, "提示词系统", null, "长提示词可以在图片生成分类里放大编辑；Skill 文档仍保留独立编辑页。")}
+      <Button
+        type="primary"
+        ghost
+        icon={<EditOutlined />}
+        onClick={() => {
+          onClose();
+          navigate("/skill-editor");
+        }}
+      >
+        打开 Skill 文档编辑
+      </Button>
+    </div>
+  );
+
+  return (
+    <>
+      <Drawer
+        title={<><SettingOutlined style={{ marginRight: 8 }} />设置</>}
+        open={open}
+        onClose={onClose}
+        width="min(900px, 92vw)"
+        destroyOnClose
+        extra={
+          <Space>
+            <Button onClick={onClose}>取消</Button>
+            <Button type="primary" onClick={handleSave} loading={loading}>保存</Button>
+          </Space>
+        }
+        styles={{
+          body: { padding: 0, background: "var(--bg-app)" },
+          header: { borderBottom: "1px solid var(--border-default)" },
+        }}
+      >
+        {fetching ? (
+          <div style={{ textAlign: "center", padding: 56 }}><Spin /></div>
+        ) : (
+          <Form form={form} layout="vertical">
+            <Tabs
+              tabPosition="left"
+              activeKey={activeTab}
+              onChange={setActiveTab}
+              items={[
+                { key: "basic", label: "基础模型", children: <div style={{ padding: 18 }}>{basicModelPanel}</div> },
+                { key: "image", label: "图片生成", children: <div style={{ padding: 18 }}>{imagePanel}</div> },
+                { key: "voice", label: "声音设计", children: <div style={{ padding: 18 }}>{voicePanel}</div> },
+                { key: "video", label: "视频生成", children: <div style={{ padding: 18 }}>{videoPanel}</div> },
+                { key: "prompt", label: "提示词系统", children: <div style={{ padding: 18 }}>{promptPanel}</div> },
+              ]}
+              style={{ minHeight: "calc(100vh - 57px)" }}
+              tabBarStyle={{
+                width: 150,
+                paddingTop: 12,
+                background: "#0f131b",
+                borderRight: "1px solid var(--border-default)",
+              }}
+            />
+          </Form>
+        )}
+      </Drawer>
+
+      <Modal
+        title={largeEditor?.title || "放大编辑"}
+        open={!!largeEditor}
+        onCancel={() => setLargeEditor(null)}
+        onOk={commitLargeEditor}
+        okText="写回设置"
+        cancelText="取消"
+        width="min(980px, 92vw)"
+        destroyOnClose
+      >
+        <Input.TextArea
+          value={largeEditor?.value || ""}
+          onChange={(e) => setLargeEditor((prev) => prev ? { ...prev, value: e.target.value } : prev)}
+          autoSize={{ minRows: 18, maxRows: 30 }}
+          style={{
+            fontSize: largeEditor?.monospace ? 12 : 13,
+            fontFamily: largeEditor?.monospace ? "monospace" : undefined,
+            lineHeight: 1.7,
+          }}
+        />
+      </Modal>
+    </>
   );
 }

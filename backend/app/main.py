@@ -9,12 +9,15 @@ from fastapi.middleware.cors import CORSMiddleware
 from fastapi.staticfiles import StaticFiles
 
 from .config import settings
-from .database import engine, SessionLocal
+from .database import engine, ensure_schema_migrations, SessionLocal
 from .models import Base, Job
-from .routers import ai, assets, chat, documents, projects, settings, storyboard
+from .routers import ai, assets, chat, documents, logs, projects, settings, storyboard
+from .services.document_backups import register_document_backup_events
 
 # 创建数据库表
 Base.metadata.create_all(bind=engine)
+ensure_schema_migrations()
+register_document_backup_events()
 
 app = FastAPI(title="动画制作准备 Agent", version="0.1.0")
 
@@ -57,6 +60,7 @@ app.include_router(assets.router)
 app.include_router(ai.router)
 app.include_router(storyboard.router)
 app.include_router(chat.router)
+app.include_router(logs.router)
 
 @app.get("/api/health")
 def health():
@@ -80,4 +84,3 @@ if _frontend_ready:
         if index.exists():
             return FileResponse(index)
         return {"error": "frontend not built"}
-

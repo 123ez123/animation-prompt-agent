@@ -1,4 +1,4 @@
-import { useState } from "react";
+import { type Dispatch, type SetStateAction, useEffect, useState } from "react";
 import { useNavigate, useParams, useLocation } from "react-router-dom";
 import { Layout, Menu, Button, Typography, Space, Tooltip } from "antd";
 import type { MenuProps } from "antd";
@@ -13,6 +13,7 @@ import {
   MenuFoldOutlined,
   MenuUnfoldOutlined,
   FolderOpenOutlined,
+  SwapOutlined,
 } from "@ant-design/icons";
 import { useQuery } from "@tanstack/react-query";
 import { listProjects } from "../../api/client";
@@ -20,17 +21,41 @@ import SettingsModal from "./SettingsModal";
 
 const { Sider } = Layout;
 
-export default function Sidebar() {
+interface SidebarProps {
+  collapsed: boolean;
+  setCollapsed: Dispatch<SetStateAction<boolean>>;
+}
+
+export default function Sidebar({ collapsed, setCollapsed }: SidebarProps) {
   const navigate = useNavigate();
   const { pid } = useParams();
   const location = useLocation();
   const [settingsOpen, setSettingsOpen] = useState(false);
-  const [collapsed, setCollapsed] = useState(false);
+  const [settingsInitialTab, setSettingsInitialTab] = useState("basic");
+
+  useEffect(() => {
+    const handler = (event: Event) => {
+      const detail = (event as CustomEvent).detail || {};
+      const tabMap: Record<string, string> = {
+        llm: "basic",
+        vision: "basic",
+        image: "image",
+        voice: "voice",
+        video: "video",
+      };
+      setSettingsInitialTab(tabMap[detail.tab] || "basic");
+      setSettingsOpen(true);
+      setCollapsed(false);
+    };
+    window.addEventListener("open-app-settings", handler);
+    return () => window.removeEventListener("open-app-settings", handler);
+  }, [setCollapsed]);
 
   const { data: projects = [] } = useQuery({
     queryKey: ["projects"],
     queryFn: listProjects,
   });
+  const currentProject = pid ? projects.find((p) => p.id === pid) : null;
 
   // Determine active menu key
   const currentPage = pid
@@ -38,54 +63,42 @@ export default function Sidebar() {
     : "home";
 
   const items: MenuProps["items"] = [
-    {
-      key: "home",
-      icon: <ProjectOutlined />,
-      label: "项目列表",
-      onClick: () => navigate("/"),
-    },
-    { type: "divider" as const },
-  ];
-
-  for (const p of projects) {
-    items.push({
-      key: p.id,
-      icon: <FolderOpenOutlined />,
-      label: (
-        <Space size={4} style={{ maxWidth: collapsed ? 0 : 140 }}>
-          <span className="status-dot active" style={{ flexShrink: 0 }} />
-          <span style={{ overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }}>
-            {p.name}
-          </span>
-        </Space>
-      ),
-      children: [
-        {
-          key: `${p.id}/analyze`,
+    pid
+      ? {
+          key: "analyze",
           icon: <FileTextOutlined />,
           label: "剧本分析",
-          onClick: () => navigate(`/projects/${p.id}/analyze`),
+          onClick: () => navigate(`/projects/${pid}/analyze`),
+        }
+      : {
+          key: "home",
+          icon: <ProjectOutlined />,
+          label: "项目列表",
+          onClick: () => navigate("/"),
         },
-        {
-          key: `${p.id}/assets`,
-          icon: <PictureOutlined />,
-          label: "资产管理",
-          onClick: () => navigate(`/projects/${p.id}/assets`),
-        },
-        {
-          key: `${p.id}/prompts`,
-          icon: <FormOutlined />,
-          label: "提示词生成",
-          onClick: () => navigate(`/projects/${p.id}/prompts`),
-        },
-        {
-          key: `${p.id}/storyboard`,
-          icon: <PartitionOutlined />,
-          label: "构图画布",
-          onClick: () => navigate(`/projects/${p.id}/storyboard`),
-        },
-      ],
-    });
+  ];
+
+  if (pid) {
+    items.push(
+      {
+        key: "assets",
+        icon: <PictureOutlined />,
+        label: "前期设定",
+        onClick: () => navigate(`/projects/${pid}/assets`),
+      },
+      {
+        key: "prompts",
+        icon: <FormOutlined />,
+        label: "提示词生成",
+        onClick: () => navigate(`/projects/${pid}/prompts`),
+      },
+      {
+        key: "storyboard",
+        icon: <PartitionOutlined />,
+        label: "画布生成",
+        onClick: () => navigate(`/projects/${pid}/storyboard`),
+      },
+    );
   }
 
   const sidebarBg = "#0f131b";
@@ -112,7 +125,7 @@ export default function Sidebar() {
       {/* ── Logo area ── */}
       <div
         style={{
-          padding: collapsed ? "14px 0" : "14px 20px",
+          padding: collapsed ? "12px 0 10px" : "14px 14px 14px 20px",
           display: "flex",
           alignItems: "center",
           justifyContent: collapsed ? "center" : "space-between",
@@ -120,7 +133,17 @@ export default function Sidebar() {
         }}
       >
         {collapsed ? (
-          <span style={{ fontSize: 20 }}>🎬</span>
+          <Tooltip title="展开侧栏" placement="right">
+            <Button
+              type="text"
+              icon={<MenuUnfoldOutlined />}
+              onClick={() => setCollapsed(false)}
+              style={{
+                color: "#8bb4f8",
+                fontSize: 14,
+              }}
+            />
+          </Tooltip>
         ) : (
           <>
             <Typography.Text
@@ -135,20 +158,93 @@ export default function Sidebar() {
             >
               动画制作 Agent
             </Typography.Text>
-            <Tooltip title="设置">
-              <Button
-                type="text"
-                size="small"
-                icon={<SettingOutlined style={{ color: "#8bb4f8" }} />}
-                onClick={() => setSettingsOpen(true)}
-              />
-            </Tooltip>
+            <Space size={4}>
+              <Tooltip title="收起侧栏" placement="right">
+                <Button
+                  type="text"
+                  size="small"
+                  icon={<MenuFoldOutlined />}
+                  onClick={() => setCollapsed(true)}
+                  style={{
+                    color: "#8bb4f8",
+                    fontSize: 14,
+                  }}
+                />
+              </Tooltip>
+            </Space>
           </>
         )}
       </div>
 
-      {/* ── New project button ── */}
+      {/* ── Project switch / new project area ── */}
       <div style={{ padding: collapsed ? "0 8px 10px" : "0 16px 14px", flexShrink: 0 }}>
+        {pid && !collapsed && (
+          <div
+            style={{
+              marginBottom: 10,
+              padding: "10px 12px",
+              borderRadius: 8,
+              background: "rgba(108,159,255,0.08)",
+              border: "1px solid rgba(108,159,255,0.18)",
+            }}
+          >
+            <Typography.Text style={{ display: "block", color: "var(--text-muted)", fontSize: 11, marginBottom: 4 }}>
+              当前项目
+            </Typography.Text>
+            <div style={{ display: "flex", alignItems: "center", gap: 6, width: "100%", minWidth: 0 }}>
+              <FolderOpenOutlined style={{ color: "#8bb4f8", flex: "0 0 auto" }} />
+              <Typography.Text
+                strong
+                title={currentProject?.name || pid}
+                style={{
+                  display: "block",
+                  color: "var(--text-primary)",
+                  flex: "1 1 auto",
+                  minWidth: 0,
+                  overflow: "hidden",
+                  textOverflow: "ellipsis",
+                  whiteSpace: "nowrap",
+                }}
+              >
+                {currentProject?.name || "当前项目"}
+              </Typography.Text>
+            </div>
+          </div>
+        )}
+
+        {pid && collapsed && (
+          <Tooltip title={currentProject?.name || "当前项目"} placement="right">
+            <Button
+              icon={<FolderOpenOutlined />}
+              block
+              onClick={() => setCollapsed(false)}
+              style={{ marginBottom: 8 }}
+            />
+          </Tooltip>
+        )}
+
+        {pid && (
+          collapsed ? (
+            <Tooltip title="切换项目" placement="right">
+              <Button
+                icon={<SwapOutlined />}
+                block
+                onClick={() => navigate("/")}
+                style={{ marginBottom: 8 }}
+              />
+            </Tooltip>
+          ) : (
+            <Button
+              icon={<SwapOutlined />}
+              block
+              onClick={() => navigate("/")}
+              style={{ marginBottom: 8 }}
+            >
+              切换项目
+            </Button>
+          )
+        )}
+
         {collapsed ? (
           <Tooltip title="新建项目" placement="right">
             <Button
@@ -174,8 +270,7 @@ export default function Sidebar() {
       <Menu
         mode="inline"
         theme="dark"
-        selectedKeys={[pid ? `${pid}/${currentPage}` : "home"]}
-        defaultOpenKeys={pid ? [pid] : []}
+        selectedKeys={[currentPage]}
         items={items}
         style={{
           background: "transparent",
@@ -185,30 +280,47 @@ export default function Sidebar() {
         }}
       />
 
-      {/* ── Bottom: collapse toggle ── */}
+      {/* ── Bottom tools: settings should stay visible even when there are many project items. ── */}
       <div
         style={{
-          padding: "8px 0",
+          padding: collapsed ? "8px" : "10px 14px",
           borderTop: "1px solid var(--border-default)",
-          display: "flex",
-          justifyContent: "center",
           flexShrink: 0,
         }}
       >
-        <Tooltip title={collapsed ? "展开侧栏" : "收起侧栏"} placement="right">
+        {collapsed ? (
+          <Tooltip title="设置" placement="right">
+            <Button
+              type="text"
+              block
+              icon={<SettingOutlined />}
+              onClick={() => {
+                setSettingsInitialTab("basic");
+                setSettingsOpen(true);
+              }}
+              style={{ color: "#8bb4f8" }}
+            />
+          </Tooltip>
+        ) : (
           <Button
             type="text"
-            icon={collapsed ? <MenuUnfoldOutlined /> : <MenuFoldOutlined />}
-            onClick={() => setCollapsed(!collapsed)}
-            style={{
-              color: "#5c6e84",
-              fontSize: 14,
+            block
+            icon={<SettingOutlined />}
+            onClick={() => {
+              setSettingsInitialTab("basic");
+              setSettingsOpen(true);
             }}
-          />
-        </Tooltip>
+            style={{
+              color: "#8bb4f8",
+              justifyContent: "flex-start",
+            }}
+          >
+            设置
+          </Button>
+        )}
       </div>
 
-      <SettingsModal open={settingsOpen} onClose={() => setSettingsOpen(false)} />
+      <SettingsModal open={settingsOpen} onClose={() => setSettingsOpen(false)} initialTab={settingsInitialTab} />
     </Sider>
   );
 }

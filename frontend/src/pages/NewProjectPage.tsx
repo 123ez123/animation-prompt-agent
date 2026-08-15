@@ -5,8 +5,7 @@ import { PlusCircleOutlined } from "@ant-design/icons";
 import { useQueryClient } from "@tanstack/react-query";
 import { createProject } from "../api/client";
 import PageHeader from "../components/layout/PageHeader";
-
-const { TextArea } = Input;
+import ExpandableTextArea from "../components/common/ExpandableTextArea";
 
 export default function NewProjectPage() {
   const navigate = useNavigate();
@@ -77,8 +76,9 @@ export default function NewProjectPage() {
             rules={[{ required: true, message: "请粘贴剧本内容" }]}
             extra="粘贴完整剧本，包含场次标题、人物、对白和动作描述"
           >
-            <TextArea
+            <ExpandableTextArea
               rows={16}
+              expandTitle="放大编辑完整剧本"
               placeholder={`01 小女孩家 内 日\n\n人物：女孩、奶奶\n\n△女孩把热汤放到桌上。\n\n女孩：奶奶，慢慢喝。\n\n奶奶：（抬眼微笑）好，好。`}
               style={{ fontFamily: "inherit", fontSize: 14 }}
             />

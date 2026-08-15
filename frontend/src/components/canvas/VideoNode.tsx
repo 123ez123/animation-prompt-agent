@@ -1,6 +1,7 @@
 import { memo, useCallback, useMemo, useRef, useState } from "react";
 import { Handle, Position, useReactFlow, type NodeProps } from "@xyflow/react";
-import { AudioOutlined, EditOutlined, PictureOutlined, PlayCircleOutlined, VideoCameraOutlined } from "@ant-design/icons";
+import { Button, Modal, Space, Tooltip } from "antd";
+import { AudioOutlined, EditOutlined, HistoryOutlined, PictureOutlined, PlayCircleOutlined, StarFilled, VideoCameraOutlined } from "@ant-design/icons";
 import { buildVideoReferenceText, collectInputMedia, type InputMedia } from "../../utils/canvasUtils";
 
 interface VideoNodeData {
@@ -13,11 +14,26 @@ interface VideoNodeData {
   /** Callbacks injected by parent canvas */
   onGenerateVideo?: (nodeId: string, prompt: string) => void;
   isGenerating?: boolean;
+  versions?: CanvasMediaVersion[];
+  currentVersionId?: string;
+  approvedVersionId?: string;
+}
+
+interface CanvasMediaVersion {
+  id: string;
+  kind: "image" | "video";
+  url: string;
+  prompt?: string;
+  provider?: string;
+  createdAt?: number;
+  duration?: number;
+  resolution?: string;
+  status?: string;
 }
 
 const NODE_W = 300;
 
-function VideoNode({ data, selected }: NodeProps) {
+function VideoNode({ data, selected, id }: NodeProps) {
   const nodeData = data as unknown as VideoNodeData;
   const {
     segmentId = "",
@@ -28,15 +44,20 @@ function VideoNode({ data, selected }: NodeProps) {
     status = "none",
     onGenerateVideo,
     isGenerating = false,
+    versions = [],
+    currentVersionId,
+    approvedVersionId,
   } = nodeData;
 
   const [promptExpanded, setPromptExpanded] = useState(false);
   const [editingPrompt, setEditingPrompt] = useState(false);
   const [draftPrompt, setDraftPrompt] = useState(savedPrompt);
+  const [versionOpen, setVersionOpen] = useState(false);
   const textareaRef = useRef<HTMLTextAreaElement>(null);
   const { getNodes, getEdges } = useReactFlow();
   const hasVideo = status === "ready" && !!videoUrl;
   const isGen = status === "generating" || isGenerating;
+  const videoVersions = versions.filter((item) => item.kind === "video" && item.url);
   const referenceMedia: InputMedia[] = useMemo(() => {
     if (!promptExpanded) return [];
     return collectInputMedia(String((data as any)?._nodeId || segmentId), getNodes(), getEdges());
@@ -184,20 +205,52 @@ function VideoNode({ data, selected }: NodeProps) {
             {segmentId || "视频片段"}
           </strong>
         </div>
-        {duration > 0 && (
-          <span
-            style={{
-              color: "#c4b5fd",
-              fontSize: 11,
-              background: "rgba(167,139,250,0.1)",
-              padding: "1px 6px",
-              borderRadius: 4,
-              fontWeight: 500,
-            }}
-          >
-            {duration}s
-          </span>
-        )}
+        <div style={{ display: "flex", alignItems: "center", gap: 6 }}>
+          {approvedVersionId && (
+            <Tooltip title="已有确认版本">
+              <StarFilled style={{ color: "#facc15", fontSize: 13 }} />
+            </Tooltip>
+          )}
+          {videoVersions.length > 0 && (
+            <Tooltip title="查看视频版本">
+              <button
+                onClick={(e) => {
+                  e.stopPropagation();
+                  setVersionOpen(true);
+                }}
+                style={{
+                  width: 22,
+                  height: 22,
+                  borderRadius: 5,
+                  border: "1px solid rgba(167,139,250,0.4)",
+                  background: "rgba(167,139,250,0.12)",
+                  color: "#ddd6fe",
+                  cursor: "pointer",
+                  display: "inline-flex",
+                  alignItems: "center",
+                  justifyContent: "center",
+                  fontSize: 12,
+                }}
+              >
+                <HistoryOutlined />
+              </button>
+            </Tooltip>
+          )}
+          {duration > 0 && (
+            <span
+              style={{
+                color: "#c4b5fd",
+                fontSize: 11,
+                background: "rgba(167,139,250,0.1)",
+                padding: "1px 6px",
+                borderRadius: 4,
+                fontWeight: 500,
+              }}
+            >
+              {duration}s
+            </span>
+          )}
+        </div>
       </div>
 
       {/* ── Video preview area ── */}
@@ -470,6 +523,77 @@ function VideoNode({ data, selected }: NodeProps) {
           {hasVideo ? "重生成" : isGen ? "生成中" : "生成"}
         </button>
       </div>
+      <Modal
+        title={`${segmentId || "视频节点"} 视频版本`}
+        open={versionOpen}
+        footer={null}
+        width={820}
+        onCancel={() => setVersionOpen(false)}
+      >
+        <div style={{ display: "grid", gap: 10, maxHeight: "70vh", overflow: "auto" }}>
+          {videoVersions.length === 0 ? (
+            <div style={{ color: "#6b7280" }}>还没有生成版本</div>
+          ) : (
+            [...videoVersions].reverse().map((version, index) => (
+              <div
+                key={version.id}
+                style={{
+                  display: "grid",
+                  gridTemplateColumns: "220px 1fr auto",
+                  gap: 12,
+                  alignItems: "center",
+                  border: version.id === currentVersionId ? "1px solid #a78bfa" : "1px solid #2f2542",
+                  borderRadius: 8,
+                  padding: 10,
+                  background: version.id === currentVersionId ? "rgba(167,139,250,0.08)" : "#111827",
+                }}
+              >
+                <video src={version.url} controls style={{ width: 220, aspectRatio: "16 / 9", objectFit: "cover", borderRadius: 6, background: "#050712" }} />
+                <div style={{ minWidth: 0 }}>
+                  <div style={{ color: "#ede9fe", fontWeight: 600, marginBottom: 4 }}>
+                    版本 {videoVersions.length - index}
+                    {version.id === currentVersionId ? " · 当前使用" : ""}
+                    {version.id === approvedVersionId ? " · 已确认" : ""}
+                  </div>
+                  <div style={{ color: "#a78bfa", fontSize: 12, marginBottom: 6 }}>
+                    {version.createdAt ? new Date(version.createdAt * 1000).toLocaleString() : "未知时间"}
+                    {version.provider ? ` · ${version.provider}` : ""}
+                    {version.resolution ? ` · ${version.resolution}` : ""}
+                  </div>
+                  <div style={{ color: "#9ca3af", fontSize: 12, lineHeight: 1.5, maxHeight: 58, overflow: "hidden" }}>
+                    {version.prompt || "没有记录提示词"}
+                  </div>
+                </div>
+                <Space direction="vertical" size={6}>
+                  <Button
+                    size="small"
+                    disabled={version.id === currentVersionId}
+                    onClick={(e) => {
+                      e.stopPropagation();
+                      window.dispatchEvent(new CustomEvent("canvas-version-select", { detail: { nodeId: id, version } }));
+                      setVersionOpen(false);
+                    }}
+                  >
+                    使用
+                  </Button>
+                  <Button
+                    size="small"
+                    type={version.id === approvedVersionId ? "primary" : "default"}
+                    icon={<StarFilled />}
+                    disabled={version.id === approvedVersionId}
+                    onClick={(e) => {
+                      e.stopPropagation();
+                      window.dispatchEvent(new CustomEvent("canvas-version-approve", { detail: { nodeId: id, versionId: version.id } }));
+                    }}
+                  >
+                    {version.id === approvedVersionId ? "已确认" : "确认"}
+                  </Button>
+                </Space>
+              </div>
+            ))
+          )}
+        </div>
+      </Modal>
     </div>
   );
 }

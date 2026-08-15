@@ -10,8 +10,11 @@ export interface ProjectItem {
   target_model: string;
   script_text: string;
   created_at: string;
+  thumbnail_url?: string;
+  deleted_at?: string;
 }
 export const listProjects = () => api.get("/projects").then((r) => r.data as ProjectItem[]);
+export const listDeletedProjects = () => api.get("/projects/trash").then((r) => r.data as ProjectItem[]);
 export const createProject = (body: {
   name: string;
   visual_style?: string;
@@ -20,8 +23,25 @@ export const createProject = (body: {
 }) => api.post("/projects", body).then((r) => r.data);
 export const getProject = (pid: string) =>
   api.get(`/projects/${pid}`).then((r) => r.data);
+export const updateProject = (pid: string, body: { name?: string }) =>
+  api.patch(`/projects/${pid}`, body).then((r) => r.data as ProjectItem);
 export const deleteProject = (pid: string) =>
   api.delete(`/projects/${pid}`).then((r) => r.data);
+export const restoreProject = (pid: string) =>
+  api.post(`/projects/${pid}/restore`).then((r) => r.data as ProjectItem);
+
+// ── 操作日志 ──
+export interface OperationLogItem {
+  id: number;
+  project_id?: string | null;
+  action: string;
+  status: "success" | "failed" | "warning" | "running" | string;
+  message: string;
+  detail: Record<string, unknown>;
+  created_at: string;
+}
+export const listOperationLogs = (params?: { project_id?: string; limit?: number }) =>
+  api.get("/logs", { params }).then((r) => r.data as OperationLogItem[]);
 
 // ── 文档 ──
 export const getDocument = (pid: string, kind = "episode") =>

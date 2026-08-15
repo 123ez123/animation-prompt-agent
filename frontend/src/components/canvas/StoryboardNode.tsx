@@ -1,7 +1,7 @@
 import { memo, useCallback, useMemo, useRef, useState } from "react";
 import { Handle, Position, useReactFlow, type NodeProps } from "@xyflow/react";
-import { Button, Spin, Tag } from "antd";
-import { PictureOutlined, CaretDownOutlined, CaretRightOutlined, EditOutlined } from "@ant-design/icons";
+import { Button, Modal, Space, Spin, Tag, Tooltip } from "antd";
+import { PictureOutlined, CaretDownOutlined, CaretRightOutlined, EditOutlined, HistoryOutlined, StarFilled } from "@ant-design/icons";
 import { collectInputImages, type InputImage } from "../../utils/canvasUtils";
 
 interface StoryboardNodeData {
@@ -18,6 +18,21 @@ interface StoryboardNodeData {
   onImageClick?: (imageUrl: string, label: string) => void;
   /** Connected asset metadata — displayed as small chips */
   assetChips?: Array<{ id: string; name: string; kind?: string }>;
+  versions?: CanvasMediaVersion[];
+  currentVersionId?: string;
+  approvedVersionId?: string;
+}
+
+interface CanvasMediaVersion {
+  id: string;
+  kind: "image" | "video";
+  url: string;
+  prompt?: string;
+  model?: string;
+  jobId?: string;
+  provider?: string;
+  createdAt?: number;
+  status?: string;
 }
 
 const NODE_W = 280;
@@ -35,6 +50,9 @@ function StoryboardNode({ data, selected, id }: NodeProps) {
     isRendering,
     onImageClick,
     assetChips,
+    versions = [],
+    currentVersionId,
+    approvedVersionId,
   } = nodeData;
 
   // ── Lazy compute connectedImages using ReactFlow state (avoids O(N×E) in parent) ──
@@ -43,6 +61,7 @@ function StoryboardNode({ data, selected, id }: NodeProps) {
   const [promptExpanded, setPromptExpanded] = useState(false);
   const [editingPrompt, setEditingPrompt] = useState(false);
   const [draftPrompt, setDraftPrompt] = useState(promptText);
+  const [versionOpen, setVersionOpen] = useState(false);
 
   // Only compute connectedImages when prompt is expanded (avoids work during drag)
   const connectedImages: InputImage[] = useMemo(() => {
@@ -117,6 +136,7 @@ function StoryboardNode({ data, selected, id }: NodeProps) {
   );
 
   const isReady = !!imageUrl;
+  const imageVersions = versions.filter((item) => item.kind === "image" && item.url);
   const displayLines = promptText.substring(0, promptExpanded ? 3000 : 120);
   const promptTruncated = promptText.length > (promptExpanded ? 3000 : 120);
 
@@ -216,18 +236,50 @@ function StoryboardNode({ data, selected, id }: NodeProps) {
             {segmentId}
           </strong>
         </div>
-        <span
-          style={{
-            color: "#ffc66d",
-            fontSize: 11,
-            background: "rgba(255,198,109,0.12)",
-            padding: "1px 6px",
-            borderRadius: 4,
-            fontWeight: 500,
-          }}
-        >
-          {duration}s
-        </span>
+        <div style={{ display: "flex", alignItems: "center", gap: 6 }}>
+          {approvedVersionId && (
+            <Tooltip title="已有确认版本">
+              <StarFilled style={{ color: "#facc15", fontSize: 13 }} />
+            </Tooltip>
+          )}
+          {imageVersions.length > 0 && (
+            <Tooltip title="查看生成版本">
+              <button
+                onClick={(e) => {
+                  e.stopPropagation();
+                  setVersionOpen(true);
+                }}
+                style={{
+                  width: 22,
+                  height: 22,
+                  borderRadius: 5,
+                  border: "1px solid rgba(112,167,255,0.35)",
+                  background: "rgba(112,167,255,0.12)",
+                  color: "#b8d6ff",
+                  cursor: "pointer",
+                  display: "inline-flex",
+                  alignItems: "center",
+                  justifyContent: "center",
+                  fontSize: 12,
+                }}
+              >
+                <HistoryOutlined />
+              </button>
+            </Tooltip>
+          )}
+          <span
+            style={{
+              color: "#ffc66d",
+              fontSize: 11,
+              background: "rgba(255,198,109,0.12)",
+              padding: "1px 6px",
+              borderRadius: 4,
+              fontWeight: 500,
+            }}
+          >
+            {duration}s
+          </span>
+        </div>
       </div>
 
       {/* ── Image / placeholder area ── */}
@@ -556,6 +608,76 @@ function StoryboardNode({ data, selected, id }: NodeProps) {
           </Button>
         </div>
       )}
+      <Modal
+        title={`${segmentId} 构图版本`}
+        open={versionOpen}
+        footer={null}
+        width={760}
+        onCancel={() => setVersionOpen(false)}
+      >
+        <div style={{ display: "grid", gap: 10, maxHeight: "70vh", overflow: "auto" }}>
+          {imageVersions.length === 0 ? (
+            <div style={{ color: "#6b7280" }}>还没有生成版本</div>
+          ) : (
+            [...imageVersions].reverse().map((version, index) => (
+              <div
+                key={version.id}
+	                style={{
+	                  display: "grid",
+	                  gridTemplateColumns: "180px 1fr auto",
+                  gap: 12,
+                  alignItems: "center",
+                  border: version.id === currentVersionId ? "1px solid #70a7ff" : "1px solid #263244",
+                  borderRadius: 8,
+                  padding: 10,
+                  background: version.id === currentVersionId ? "rgba(112,167,255,0.08)" : "#0f172a",
+                }}
+              >
+                <img src={version.url} alt={`版本 ${imageVersions.length - index}`} style={{ width: 180, aspectRatio: "16 / 9", objectFit: "cover", borderRadius: 6 }} />
+                <div style={{ minWidth: 0 }}>
+	                  <div style={{ color: "#dbeafe", fontWeight: 600, marginBottom: 4 }}>
+	                    版本 {imageVersions.length - index}
+	                    {version.id === currentVersionId ? " · 当前使用" : ""}
+	                    {version.id === approvedVersionId ? " · 已确认" : ""}
+                  </div>
+                  <div style={{ color: "#94a3b8", fontSize: 12, marginBottom: 6 }}>
+                    {version.createdAt ? new Date(version.createdAt * 1000).toLocaleString() : "未知时间"}
+                    {version.provider ? ` · ${version.provider}` : ""}
+                  </div>
+                  <div style={{ color: "#9ca3af", fontSize: 12, lineHeight: 1.5, maxHeight: 58, overflow: "hidden" }}>
+                    {version.prompt || "没有记录提示词"}
+                  </div>
+                </div>
+	                <Space direction="vertical" size={6}>
+	                  <Button
+	                    size="small"
+	                    disabled={version.id === currentVersionId}
+	                    onClick={(e) => {
+	                      e.stopPropagation();
+	                      window.dispatchEvent(new CustomEvent("canvas-version-select", { detail: { nodeId: id, version } }));
+	                      setVersionOpen(false);
+	                    }}
+	                  >
+	                    使用
+	                  </Button>
+	                  <Button
+	                    size="small"
+	                    type={version.id === approvedVersionId ? "primary" : "default"}
+	                    icon={<StarFilled />}
+	                    disabled={version.id === approvedVersionId}
+	                    onClick={(e) => {
+	                      e.stopPropagation();
+	                      window.dispatchEvent(new CustomEvent("canvas-version-approve", { detail: { nodeId: id, versionId: version.id } }));
+	                    }}
+	                  >
+	                    {version.id === approvedVersionId ? "已确认" : "确认"}
+	                  </Button>
+	                </Space>
+              </div>
+            ))
+          )}
+        </div>
+      </Modal>
     </div>
   );
 }

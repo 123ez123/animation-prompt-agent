@@ -45,11 +45,11 @@ class AppSettings(BaseModel):
     vision_api_key: str = ""
     vision_api_base: str = "https://api.kimi.com/coding/v1"
     vision_model: str = "kimi-for-coding"
-    # Runninghub 图片生成（默认最便宜的全能图片V2）
+    # Runninghub 图片生成（默认 GPT Image 2.0 经济版）
     image_api_key: str = ""
     image_api_base: str = "https://www.runninghub.ai"
-    image_endpoint: str = "rhart-image-n-g31-flash/text-to-image"           # 文生图（最便宜）
-    image_to_image_endpoint: str = "rhart-image-n-g31-flash/image-to-image" # 图生图（最便宜）
+    image_endpoint: str = "rhart-image-g-2/text-to-image"                   # 文生图（GPT Image 2.0 低价）
+    image_to_image_endpoint: str = "rhart-image-g-2/image-to-image"         # 图生图（GPT Image 2.0 低价）
     image_to_image_alt_endpoint: str = "rhart-image-n-pro/text-to-image"    # 图生图备选（PRO 品质）
     # MiniMax 音色设计
     minimax_api_key: str = ""

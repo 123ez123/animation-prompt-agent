@@ -15,6 +15,7 @@ import {
   Tooltip,
   Modal,
   Divider,
+  Select,
 } from "antd";
 import { AudioOutlined, DownloadOutlined, EditOutlined, FullscreenOutlined, HistoryOutlined, InboxOutlined, PictureOutlined, CheckCircleOutlined, CloseCircleOutlined, RobotOutlined } from "@ant-design/icons";
 import {
@@ -29,6 +30,8 @@ import {
   generateAssetImageJob,
   getJob,
   createStateAsset,
+  createAsset,
+  batchGenerateAssets,
 } from "../api/client";
 import { resolveUrl } from "../api/utils";
 import PageHeader from "../components/layout/PageHeader";
@@ -181,6 +184,14 @@ export default function AssetManagementPage() {
   const [stateBaseAsset, setStateBaseAsset] = useState<AssetItem | null>(null);
   const [stateName, setStateName] = useState("");
   const [stateChanges, setStateChanges] = useState("");
+  const [createOpen, setCreateOpen] = useState(false);
+  const [createType, setCreateType] = useState("character");
+  const [createName, setCreateName] = useState("");
+  const [createNotes, setCreateNotes] = useState("");
+  const [createVoiceProfile, setCreateVoiceProfile] = useState("");
+  const [createSampleText, setCreateSampleText] = useState("");
+  const [createSegmentIds, setCreateSegmentIds] = useState<string[]>([]);
+  const [batchGenerating, setBatchGenerating] = useState(false);
 
   const openEditor = (asset: AssetItem) => {
     setViewAsset(asset);
@@ -382,6 +393,74 @@ export default function AssetManagementPage() {
     } catch (e: any) {
       if (!showApiErrorModal(e, "image", "创建状态资产失败")) {
         message.error(getApiErrorMessage(e) || "创建状态资产失败");
+      }
+    }
+  };
+
+  const handleCreateAsset = async () => {
+    if (!pid) return;
+    if (!createName.trim()) {
+      message.warning("请填写资产名称");
+      return;
+    }
+    try {
+      const body: any = {
+        type: createType,
+        name: createName.trim(),
+        notes: createNotes.trim(),
+        segment_ids: createSegmentIds,
+      };
+      if (createType === "sound") {
+        body.voice_profile = createVoiceProfile.trim();
+        body.sample_text = createSampleText.trim();
+      }
+      const res = await createAsset(pid, body);
+      setAssets(res.assets || [...assets, res.asset]);
+      setCreateOpen(false);
+      setCreateName("");
+      setCreateNotes("");
+      setCreateVoiceProfile("");
+      setCreateSampleText("");
+      setCreateSegmentIds([]);
+      setCreateType("character");
+      message.success(`资产 ${res.asset.id} 已创建`);
+    } catch (e: any) {
+      if (!showApiErrorModal(e, "image", "创建资产失败")) {
+        message.error(getApiErrorMessage(e) || "创建资产失败");
+      }
+    }
+  };
+
+  const handleBatchGenerate = async () => {
+    if (!pid) return;
+    setBatchGenerating(true);
+    try {
+      const res = await batchGenerateAssets(pid);
+      message.success(`已提交批量生成，共 ${res.total} 个资产待生成`);
+      const pollBatch = setInterval(async () => {
+        try {
+          const job = await getJob(res.job_id);
+          if (job.status === "success" || job.status === "failed") {
+            clearInterval(pollBatch);
+            setBatchGenerating(false);
+            if (job.status === "success") {
+              const r = typeof job.result === "string" ? JSON.parse(job.result || "{}") : (job.result || {});
+              message.success(
+                `批量生成完成：成功 ${r.succeeded?.length || 0}，失败 ${r.failed?.length || 0}，跳过 ${r.skipped?.length || 0}`,
+              );
+            } else {
+              message.error(job.error || "批量生成失败");
+            }
+            load();
+          }
+        } catch {
+          // 查询偶发失败不打断轮询
+        }
+      }, 3000);
+    } catch (e: any) {
+      setBatchGenerating(false);
+      if (!showApiErrorModal(e, "image", "批量生成失败")) {
+        message.error(getApiErrorMessage(e) || "批量生成失败");
       }
     }
   };
@@ -796,6 +875,24 @@ export default function AssetManagementPage() {
           </Space>
         </Card>
       );})}
+        <Card
+          hoverable
+          onClick={() => setCreateOpen(true)}
+          style={{
+            display: "flex",
+            alignItems: "center",
+            justifyContent: "center",
+            minHeight: 260,
+            border: "2px dashed var(--border-default)",
+            background: "transparent",
+            cursor: "pointer",
+          }}
+        >
+          <div style={{ textAlign: "center", width: "100%" }}>
+            <div style={{ color: "#70a7ff", fontSize: 40, lineHeight: 1 }}>＋</div>
+            <div style={{ color: "#93a0b2", marginTop: 12, fontSize: 14 }}>新建资产</div>
+          </div>
+        </Card>
     </div>
   );
 
@@ -880,9 +977,14 @@ export default function AssetManagementPage() {
         subtitle={`导演阐述与资产清单 · ${assets.length} 项资产，${readyCount} 已就绪，${reusedCount} 已复用，${noneCount} 已确认无资产`}
         breadcrumb={[{ label: "项目列表", path: "/" }, { label: project?.name }]}
         extra={
-          <Button type="primary" icon={<CheckCircleOutlined />} onClick={handleSave} loading={saving}>
-            保存修改
-          </Button>
+          <Space>
+            <Button icon={<RobotOutlined />} onClick={handleBatchGenerate} loading={batchGenerating}>
+              批量生成
+            </Button>
+            <Button type="primary" icon={<CheckCircleOutlined />} onClick={handleSave} loading={saving}>
+              保存修改
+            </Button>
+          </Space>
         }
       />
 
@@ -1232,6 +1334,93 @@ export default function AssetManagementPage() {
             )}
           </Space>
         )}
+      </Modal>
+
+      <Modal
+        title="新建资产"
+        open={createOpen}
+        onCancel={() => setCreateOpen(false)}
+        onOk={handleCreateAsset}
+        okText="创建"
+        cancelText="取消"
+        okButtonProps={{ disabled: !createName.trim() }}
+      >
+        <Space direction="vertical" style={{ width: "100%" }} size={12}>
+          <div>
+            <Typography.Text strong>类型</Typography.Text>
+            <Select
+              value={createType}
+              onChange={setCreateType}
+              style={{ width: "100%", marginTop: 6 }}
+              options={[
+                { value: "character", label: "角色" },
+                { value: "location", label: "场景" },
+                { value: "prop", label: "道具" },
+                { value: "vehicle", label: "载具" },
+                { value: "sound", label: "声音" },
+              ]}
+            />
+          </div>
+          <div>
+            <Typography.Text strong>名称</Typography.Text>
+            <Input
+              value={createName}
+              onChange={(e) => setCreateName(e.target.value)}
+              placeholder="例如：新角色名、场景名、道具名"
+              style={{ marginTop: 6 }}
+            />
+          </div>
+          <div>
+            <Typography.Text strong>备注 / 描述</Typography.Text>
+            <ExpandableTextArea
+              value={createNotes}
+              onChange={(e) => setCreateNotes(e.target.value)}
+              rows={3}
+              expandTitle="放大编辑备注"
+              placeholder="外观、材质、功能、故事角色等描述（可选）"
+              style={{ marginTop: 6 }}
+            />
+          </div>
+          {createType === "sound" && (
+            <>
+              <div>
+                <Typography.Text strong>音色描述</Typography.Text>
+                <ExpandableTextArea
+                  value={createVoiceProfile}
+                  onChange={(e) => setCreateVoiceProfile(e.target.value)}
+                  rows={3}
+                  expandTitle="放大编辑音色描述"
+                  placeholder="例如：清亮但克制的少女声线，中速，情绪爆发时略带气声"
+                  style={{ marginTop: 6 }}
+                />
+              </div>
+              <div>
+                <Typography.Text strong>试听文本</Typography.Text>
+                <Input
+                  value={createSampleText}
+                  onChange={(e) => setCreateSampleText(e.target.value)}
+                  placeholder="例如：姐姐，我不想再听见机器响。"
+                  style={{ marginTop: 6 }}
+                />
+              </div>
+            </>
+          )}
+          <div>
+            <Typography.Text strong>关联分段（可选）</Typography.Text>
+            <Select
+              mode="multiple"
+              value={createSegmentIds}
+              onChange={(v) => setCreateSegmentIds(v as string[])}
+              style={{ width: "100%", marginTop: 6 }}
+              placeholder="选择要连线的分段，画布会自动建立连线"
+              options={segments.map((s: any) => ({
+                value: s.segment_id,
+                label: `${s.segment_id} ${s.scene || ""}`,
+              }))}
+              allowClear
+            />
+          </div>
+        </Space>
       </Modal>
 
       <Modal

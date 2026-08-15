@@ -396,6 +396,107 @@ async def generate_voice_design_sample_job(pid: str, aid: str, body: dict = {}, 
     return {"job_id": job_id, "asset": updated_asset}
 
 
+_ASSET_ID_PREFIX = {
+    "character": "C",
+    "location": "L",
+    "prop": "P",
+    "vehicle": "V",
+    "sound": "V",
+}
+
+
+def _next_asset_id(assets: list[dict], asset_type: str) -> str:
+    """按类型生成下一个不冲突的资产 id（C/L/P/V 前缀 + 全局唯一数字序号）。
+
+    sound 和 vehicle 前缀都是 V，靠全局查重避免冲突。
+    """
+    prefix = _ASSET_ID_PREFIX.get(asset_type, "A")
+    max_num = 0
+    for a in assets:
+        m = re.match(rf"^{re.escape(prefix)}(\d+)$", str(a.get("id", "")))
+        if m:
+            max_num = max(max_num, int(m.group(1)))
+    num = max_num + 1
+    existing = {str(a.get("id", "")) for a in assets}
+    while f"{prefix}{num:02d}" in existing:
+        num += 1
+    return f"{prefix}{num:02d}"
+
+
+@router.post("/api/projects/{pid}/assets")
+def create_asset(pid: str, body: dict, db: Session = Depends(get_db)):
+    """手动新建一个资产（角色/场景/道具/载具/音色）。"""
+    asset_type = str(body.get("type", "")).strip()
+    name = str(body.get("name", "")).strip()
+    notes = str(body.get("notes", "")).strip()
+    segment_ids = [str(s) for s in (body.get("segment_ids") or []) if str(s).strip()]
+    if asset_type not in _ASSET_ID_PREFIX:
+        raise HTTPException(400, "type 必须是 character/location/prop/vehicle/sound 之一")
+    if not name:
+        raise HTTPException(400, "请填写资产名称")
+
+    lock = _get_project_write_lock(pid)
+    with lock:
+        doc = db.query(Document).filter_by(project_id=pid, kind="episode").first()
+        if not doc:
+            raise HTTPException(404, "episode 文档不存在")
+        db.refresh(doc)
+        data = json.loads(doc.data)
+        assets = data.setdefault("assets", [])
+
+        new_id = _next_asset_id(assets, asset_type)
+        new_asset = {
+            "id": new_id,
+            "type": asset_type,
+            "name": name,
+            "name_edited": True,
+            "status": "",
+            "path": "",
+            "notes": notes,
+            "original_filename": "",
+            "state_variant": False,
+            "base_asset_id": "",
+            "state_name": "",
+            "state_changes": "",
+            "generation_status": "",
+            "generation_error": "",
+            "renderJobId": "",
+        }
+        if asset_type == "sound":
+            new_asset.update({
+                "sound_kind": "voice",
+                "character_asset_id": str(body.get("character_asset_id") or "").strip(),
+                "voice_profile": str(body.get("voice_profile") or "").strip(),
+                "sample_text": str(body.get("sample_text") or "").strip(),
+            })
+        assets.append(new_asset)
+
+        # 可选关联分段：把新资产追加到对应 segment 的 asset_ids，画布 load 时自动连线
+        if segment_ids:
+            for seg in data.get("segments", []):
+                if seg.get("segment_id") in segment_ids:
+                    ids = list(seg.get("asset_ids") or [])
+                    if new_id not in ids:
+                        ids.append(new_id)
+                    seg["asset_ids"] = ids
+
+        wf = data.setdefault("workflow", {})
+        wf.setdefault("approvals", {})["preproduction"] = False
+        wf["phase"] = "preproduction_edit"
+        doc.data = json.dumps(data, ensure_ascii=False)
+        doc.version = doc.version + 1
+        doc.updated_at = datetime.now().isoformat(timespec="seconds")
+        add_operation_log(
+            db,
+            project_id=pid,
+            action="asset.create",
+            message=f"新建资产：{new_id} {name}",
+            detail={"asset_id": new_id, "asset_type": asset_type, "segment_ids": segment_ids},
+        )
+        db.commit()
+        return {"ok": True, "asset": new_asset, "assets": assets, "version": doc.version}
+
+
 @router.post("/api/projects/{pid}/assets/{aid}/state")
 def create_state_asset(pid: str, aid: str, body: dict, db: Session = Depends(get_db)):
     """从主资产创建一个状态资产，例如湿身、受伤、战损、雨夜场景。"""
@@ -949,6 +1050,142 @@ async def _run_voice_design_generation_job(pid: str, aid: str, body: dict, job_i
             message=f"音色样本生成失败：{aid}",
             detail={"asset_id": aid, "job_id": job_id, "error": str(detail)},
         )
+        db.commit()
+    finally:
+        db.close()
+
+
+@router.post("/api/projects/{pid}/assets/batch-generate")
+async def batch_generate_assets(pid: str, db: Session = Depends(get_db)):
+    """批量生成所有还没有图的资产：主资产先、状态资产后，已有图跳过。"""
+    data, _ = _get_episode_data(pid, db)
+    assets = data.get("assets", [])
+    todo: list[str] = []
+    for a in assets:
+        atype = a.get("type", "")
+        if atype == "sound":
+            if not a.get("path"):
+                todo.append(a.get("id"))
+        else:
+            if a.get("status") != "ready" or not a.get("path"):
+                todo.append(a.get("id"))
+
+    job_id = f"job_{secrets.token_hex(6)}"
+    job = Job(id=job_id, project_id=pid, kind="asset_batch_generate", status="running")
+    job.result = json.dumps({
+        "stage": "submitting",
+        "todo": todo,
+        "total": len(todo),
+    }, ensure_ascii=False)
+    db.add(job)
+    add_operation_log(
+        db,
+        project_id=pid,
+        action="asset.batch.submit",
+        status="running",
+        message=f"提交批量资产生成：{len(todo)} 个待生成",
+        detail={"todo": todo, "job_id": job_id},
+    )
+    db.commit()
+
+    asyncio.create_task(_run_batch_generate(pid, job_id))
+    return {"job_id": job_id, "todo": todo, "total": len(todo)}
+
+
+async def _run_batch_generate(pid: str, job_id: str):
+    """后台批量生成：主资产（无 base_asset_id）先并发生成，状态资产随后。
+
+    限并发（Semaphore(3)）避免打爆 SQLite 连接池；每个资产用独立 session。
+    """
+    db = SessionLocal()
+    sem = asyncio.Semaphore(3)
+
+    async def gen_one(asset: dict) -> dict:
+        aid = str(asset.get("id", ""))
+        atype = str(asset.get("type", ""))
+        async with sem:
+            s = SessionLocal()
+            try:
+                if atype == "sound":
+                    await generate_voice_design_sample(pid, aid, {}, s)
+                else:
+                    await _generate_asset_image_now(pid, aid, {}, s, job_id="")
+                return {"asset_id": aid, "status": "succeeded", "error": ""}
+            except Exception as exc:
+                detail = getattr(exc, "detail", None) or str(exc) or "生成失败"
+                return {"asset_id": aid, "status": "failed", "error": str(detail)[:300]}
+            finally:
+                s.close()
+
+    def _update_job(stage: str, **fields) -> None:
+        job = db.query(Job).filter_by(id=job_id).first()
+        if job:
+            job.result = json.dumps({"stage": stage, **fields}, ensure_ascii=False)
+            db.commit()
+
+    try:
+        doc = db.query(Document).filter_by(project_id=pid, kind="episode").first()
+        if not doc:
+            raise RuntimeError("episode 文档不存在")
+        db.refresh(doc)
+        data = json.loads(doc.data)
+        all_assets = list(data.get("assets", []))
+
+        # 筛选待生成（已有图跳过）
+        todo: list[dict] = []
+        skipped: list[dict] = []
+        for a in all_assets:
+            atype = a.get("type", "")
+            has_ready = bool(a.get("path")) if atype == "sound" else (a.get("status") == "ready" and bool(a.get("path")))
+            if has_ready:
+                skipped.append({"asset_id": a.get("id"), "reason": "已有图"})
+            else:
+                todo.append(a)
+
+        # 拓扑排序：主资产在前，状态资产在后
+        main_assets = [a for a in todo if not a.get("base_asset_id")]
+        state_assets = [a for a in todo if a.get("base_asset_id")]
+
+        _update_job("generating", todo=[a.get("id") for a in todo], total=len(todo),
+                    main=[a.get("id") for a in main_assets], state=[a.get("id") for a in state_assets])
+
+        succeeded: list[dict] = []
+        failed: list[dict] = []
+
+        # 阶段 1：主资产
+        if main_assets:
+            for r in await asyncio.gather(*[gen_one(a) for a in main_assets]):
+                (succeeded if r["status"] == "succeeded" else failed).append(r)
+
+        # 阶段 2：状态资产（此时主资产已 ready）
+        if state_assets:
+            for r in await asyncio.gather(*[gen_one(a) for a in state_assets]):
+                (succeeded if r["status"] == "succeeded" else failed).append(r)
+
+        job = db.query(Job).filter_by(id=job_id).first()
+        if job:
+            job.status = "success"
+            job.result = json.dumps({
+                "stage": "done",
+                "succeeded": succeeded,
+                "failed": failed,
+                "skipped": skipped,
+                "total": len(todo),
+            }, ensure_ascii=False)
+        add_operation_log(
+            db,
+            project_id=pid,
+            action="asset.batch.complete",
+            message=f"批量资产生成完成：成功 {len(succeeded)}，失败 {len(failed)}，跳过 {len(skipped)}",
+            detail={"job_id": job_id, "succeeded": len(succeeded), "failed": len(failed), "skipped": len(skipped)},
+        )
+        db.commit()
+    except Exception as exc:
+        job = db.query(Job).filter_by(id=job_id).first()
+        if job:
+            job.status = "failed"
+            job.error = str(exc)[:500]
+            job.result = json.dumps({"stage": "error", "error": str(exc)[:500]}, ensure_ascii=False)
         db.commit()
     finally:
         db.close()

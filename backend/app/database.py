@@ -6,7 +6,13 @@ from sqlalchemy.orm import Session, sessionmaker
 
 from .config import settings
 
-engine = create_engine(settings.db_url, connect_args={"check_same_thread": False})
+engine = create_engine(
+    settings.db_url,
+    connect_args={"check_same_thread": False},
+    pool_size=10,
+    max_overflow=20,
+    pool_timeout=30,
+)
 
 @event.listens_for(engine, "connect")
 def _set_wal(dbapi_connection, _connection_record):

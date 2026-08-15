@@ -105,6 +105,20 @@ export const generateAssetVoiceDesignJob = (
   aid: string,
   body?: { prompt?: string; preview_text?: string }
 ) => api.post(`/projects/${pid}/assets/${aid}/voice-design-job`, body || {}).then((r) => r.data);
+export const createAsset = (
+  pid: string,
+  body: {
+    type: string;
+    name: string;
+    notes?: string;
+    segment_ids?: string[];
+    voice_profile?: string;
+    sample_text?: string;
+    character_asset_id?: string;
+  }
+) => api.post(`/projects/${pid}/assets`, body).then((r) => r.data);
+export const batchGenerateAssets = (pid: string) =>
+  api.post(`/projects/${pid}/assets/batch-generate`).then((r) => r.data);
 
 // ── AI ──
 export const analyzeScript = (pid: string) =>

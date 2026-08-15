@@ -117,6 +117,8 @@ def _default_asset_prompt_system() -> str:
 def _soften_image_safety_terms(prompt: str) -> str:
     """把容易触发图片服务安全审核的受伤词，降为动画资产可接受的表面痕迹。"""
     replacements = {
+        "受伤状态": "服装破损和轻微擦痕状态",
+        "受伤": "服装破损和轻微擦痕",
         "血迹": "红色擦痕",
         "血痕": "红色擦痕",
         "血水": "红色水痕",
@@ -124,6 +126,8 @@ def _soften_image_safety_terms(prompt: str) -> str:
         "少量血": "少量红色擦痕",
         "伤口": "擦伤痕迹",
         "被划伤": "出现擦伤痕迹",
+        "划伤": "擦痕",
+        "战损": "表面磨损",
         "泳衣": "保守运动训练服",
         "泳装": "保守运动训练服",
         "皮肤水珠": "衣物水痕和发梢水滴",
@@ -211,7 +215,14 @@ async def upload_asset_file(
     url = await storage.save(pid, relative, content)
 
     def update_uploaded_asset(a: dict) -> None:
-        patch = {"path": url, "status": "ready", "original_filename": original}
+        patch = {
+            "path": url,
+            "status": "ready",
+            "original_filename": original,
+            "generation_status": "ready",
+            "generation_error": "",
+            "renderJobId": "",
+        }
         if asset_type == "sound":
             # 中文说明：声音资产常来自 MiniMax 网页端下载，这里只记录来源，
             # 不做网页抓取或候选卡槽，后续跨集复用时能知道样本从哪里来。
@@ -320,6 +331,9 @@ async def generate_voice_design_sample(pid: str, aid: str, body: dict = {}, db: 
             "voice_profile": prompt,
             "voice_design_prompt": prompt,
             "sample_text": preview_text,
+            "generation_status": "ready",
+            "generation_error": "",
+            "renderJobId": "",
         })
 
     asset, _ = _atomic_asset_update(pid, aid, update_voice_asset, db)
@@ -334,6 +348,52 @@ async def generate_voice_design_sample(pid: str, aid: str, body: dict = {}, db: 
     )
     db.commit()
     return {"ok": True, "asset": asset, "voice_id": voice_id}
+
+
+@router.post("/api/projects/{pid}/assets/{aid}/voice-design-job")
+async def generate_voice_design_sample_job(pid: str, aid: str, body: dict = {}, db: Session = Depends(get_db)):
+    """后台生成声音资产，刷新页面后也能看到生成中状态。"""
+    data, _ = _get_episode_data(pid, db)
+    asset = _find_asset(data, aid)
+    if not asset:
+        raise HTTPException(404, "资产编号不存在")
+    if asset.get("type") != "sound" or asset.get("sound_kind") != "voice":
+        raise HTTPException(400, "只有角色音色声音资产可以调用音色设计")
+
+    job_id = f"job_{secrets.token_hex(6)}"
+    job = Job(id=job_id, project_id=pid, kind="asset_voice_generate", status="running")
+    job.result = json.dumps({
+        "stage": "submitting",
+        "asset_id": aid,
+        "asset_name": asset.get("name", aid),
+    }, ensure_ascii=False)
+    db.add(job)
+
+    def _mark_running(asset_latest: dict) -> None:
+        # 中文说明：声音资产也复用 renderJobId/generation_status，
+        # 这样用户离开资产页再回来，前端能继续显示“音色生成中”。
+        asset_latest.update({
+            "generation_status": "generating",
+            "generation_error": "",
+            "renderJobId": job_id,
+            "generation_started_at": datetime.now().isoformat(timespec="seconds"),
+            "voice_design_prompt": str(body.get("prompt") or asset_latest.get("voice_profile") or asset_latest.get("notes") or "").strip(),
+            "sample_text": _normalize_voice_preview_text(str(body.get("preview_text") or asset_latest.get("sample_text") or "")),
+        })
+
+    updated_asset, _ = _atomic_asset_update(pid, aid, _mark_running, db)
+    add_operation_log(
+        db,
+        project_id=pid,
+        action="asset.voice.submit",
+        status="running",
+        message=f"提交音色样本生成：{aid}",
+        detail={"asset_id": aid, "job_id": job_id},
+    )
+    db.commit()
+
+    asyncio.create_task(_run_voice_design_generation_job(pid, aid, dict(body or {}), job_id))
+    return {"job_id": job_id, "asset": updated_asset}
 
 
 @router.post("/api/projects/{pid}/assets/{aid}/state")
@@ -649,6 +709,12 @@ async def _generate_asset_image_now(pid: str, aid: str, body: dict, db: Session,
                 "母图派生硬约束：本状态图只能以主资产母图为参考分叉生成，锁定同一脸型、五官、发际线、体型比例、骨架和核心辨识特征；"
                 "不得使用任何其他状态变体作为参考，不得连续多代图生图，不得让清晰度、脸型或比例随状态累积漂移。"
             )
+        if is_state_variant and "状态安全硬约束" not in image_prompt:
+            image_prompt = (
+                f"{image_prompt.strip()}\n\n"
+                "状态安全硬约束：如果状态来自受伤、划伤或战损，只表现为服装袖口破损、表面污渍、轻微红色擦痕和疲惫姿态；"
+                "禁止红色液体、明显创面、医疗创伤细节、暴力过程或疼痛特写。"
+            )
     if asset_type == "location" and "场景单图硬约束" not in image_prompt:
         image_prompt = (
             f"{image_prompt.strip()}\n\n"
@@ -817,6 +883,76 @@ async def _run_asset_image_generation_job(pid: str, aid: str, body: dict, job_id
         db.commit()
     finally:
         db.close()
+
+
+async def _run_voice_design_generation_job(pid: str, aid: str, body: dict, job_id: str):
+    """后台生成 MiniMax 音色样本，并把成功/失败状态写回声音资产。"""
+    db = SessionLocal()
+    try:
+        job = db.query(Job).filter_by(id=job_id).first()
+        if job:
+            job.result = json.dumps({
+                "stage": "generating",
+                "asset_id": aid,
+                "message": "正在生成音色样本...",
+            }, ensure_ascii=False)
+            db.commit()
+
+        result = await generate_voice_design_sample(pid, aid, body, db)
+
+        job = db.query(Job).filter_by(id=job_id).first()
+        if job:
+            job.status = "success"
+            job.result = json.dumps({
+                "stage": "done",
+                "asset_id": aid,
+                "asset": result.get("asset"),
+                "voice_id": result.get("voice_id", ""),
+            }, ensure_ascii=False)
+        add_operation_log(
+            db,
+            project_id=pid,
+            action="asset.voice.complete",
+            message=f"音色样本生成完成：{aid}",
+            detail={"asset_id": aid, "job_id": job_id, "voice_id": result.get("voice_id", "")},
+        )
+        db.commit()
+    except Exception as exc:
+        detail = getattr(exc, "detail", None) or str(exc) or "音色样本生成失败"
+
+        def _mark_failed(asset_latest: dict) -> None:
+            if asset_latest.get("renderJobId") == job_id:
+                asset_latest.update({
+                    "generation_status": "failed",
+                    "generation_error": str(detail),
+                    "renderJobId": "",
+                })
+
+        try:
+            _atomic_asset_update(pid, aid, _mark_failed, db)
+        except Exception:
+            db.rollback()
+
+        job = db.query(Job).filter_by(id=job_id).first()
+        if job:
+            job.status = "failed"
+            job.error = str(detail)
+            job.result = json.dumps({
+                "stage": "error",
+                "asset_id": aid,
+            }, ensure_ascii=False)
+        add_operation_log(
+            db,
+            project_id=pid,
+            action="asset.voice.failed",
+            status="failed",
+            message=f"音色样本生成失败：{aid}",
+            detail={"asset_id": aid, "job_id": job_id, "error": str(detail)},
+        )
+        db.commit()
+    finally:
+        db.close()
+
 
 @router.get("/files/{project_id}/{relative_path:path}")
 def serve_file(project_id: str, relative_path: str):

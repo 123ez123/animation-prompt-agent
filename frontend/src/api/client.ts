@@ -100,6 +100,11 @@ export const generateAssetVoiceDesign = (
   aid: string,
   body?: { prompt?: string; preview_text?: string }
 ) => api.post(`/projects/${pid}/assets/${aid}/voice-design`, body || {}).then((r) => r.data);
+export const generateAssetVoiceDesignJob = (
+  pid: string,
+  aid: string,
+  body?: { prompt?: string; preview_text?: string }
+) => api.post(`/projects/${pid}/assets/${aid}/voice-design-job`, body || {}).then((r) => r.data);
 
 // ── AI ──
 export const analyzeScript = (pid: string) =>
@@ -197,6 +202,7 @@ export interface AppSettings {
   ark_api_key: string;
   ark_api_base: string;
   ark_video_model: string;
+  ark_video_price_per_mtok: number;
   asset_gen_style: string;
   asset_gen_system_prompt: string;
 }

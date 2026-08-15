@@ -127,6 +127,8 @@ type CanvasMediaVersion = {
   resolution?: string;
   createdAt: number;
   status: "ready";
+  usage?: Record<string, number>;
+  estimatedCost?: { tokens: number; price_per_mtok: number; estimated_cost: number } | null;
 };
 
 const MAX_NODE_VERSIONS = 20;
@@ -831,7 +833,7 @@ function InnerCanvas({
       const detail = (event as CustomEvent).detail || {};
       const ids = Array.isArray(detail.nodeIds) ? detail.nodeIds : [];
       if (ids.length === 0) return;
-      const targetNodes = nodes.filter((n) => ids.includes(n.id));
+      const targetNodes = nodes.filter((n) => ids.includes(n.id) || ids.includes(String((n.data as any)?.segmentId || "")));
       if (targetNodes.length > 0) {
         fitView({ padding: 0.22, duration: 500, nodes: targetNodes });
       }
@@ -3418,6 +3420,8 @@ export default function StoryboardCanvasPage() {
             if (job.status === "success") {
               const result = typeof job.result === "string" ? JSON.parse(job.result || "{}") : (job.result || {});
               const videoUrl = result.video_url || "";
+              const usage = result.usage || {};
+              const cost = result.estimated_cost || null;
               setCanvasNodes((nds) => {
                 const updated = nds.map((n: any) =>
                   n.id === nodeId
@@ -3437,6 +3441,8 @@ export default function StoryboardCanvasPage() {
                               status: "ready",
                               duration,
                               resolution: "480p",
+                              usage,
+                              estimatedCost: cost,
                             },
                             "videoUrl",
                             !n.data?.renderJobId || n.data.renderJobId === jobId,
@@ -3451,7 +3457,10 @@ export default function StoryboardCanvasPage() {
                 debouncedSave(pid, updated, currentEdges, saveTimerRef);
                 return updated;
               });
-              message.success(`${nodeId} 视频已生成`);
+              const costText = cost && typeof cost.estimated_cost === "number"
+                ? `，约 ¥${cost.estimated_cost.toFixed(2)}（${Number(cost.tokens || 0).toLocaleString()} tokens）`
+                : "";
+              message.success(`${nodeId} 视频已生成${costText}`);
             } else {
               setCanvasNodes((nds) =>
                 nds.map((n: any) =>
@@ -3556,7 +3565,7 @@ export default function StoryboardCanvasPage() {
                       if (imageUrl) {
                         setCanvasNodes((nds) =>
                           nds.map((n: any) =>
-                            n.id === j.segmentId
+                            n.id === j.segmentId || String((n.data as any)?.segmentId || "") === j.segmentId
                               ? {
                                   ...n,
                                   data: {
@@ -3596,10 +3605,16 @@ export default function StoryboardCanvasPage() {
 
       const sbData = await getStoryboard(pid);
       const backendNodes = sbData.nodes || [];
-      const backendById = new Map(backendNodes.map((n: any) => [n.id, n]));
+      const backendByKey = new Map<string, any>();
+      backendNodes.forEach((n: any) => {
+        backendByKey.set(String(n.id), n);
+        const sid = String(n.data?.segmentId || "");
+        if (sid) backendByKey.set(sid, n);
+      });
       setCanvasNodes((nds) =>
         nds.map((n: any) => {
-          const fresh = backendById.get(n.id) as any;
+          const sid = String(n.data?.segmentId || "");
+          const fresh = (backendByKey.get(String(n.id)) || (sid ? backendByKey.get(sid) : null)) as any;
           return fresh ? { ...n, data: { ...n.data, ...fresh.data } } : n;
         }),
       );

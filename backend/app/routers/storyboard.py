@@ -33,7 +33,35 @@ def _get_storyboard_lock(pid: str) -> threading.Lock:
     with _storyboard_locks_guard:
         if pid not in _storyboard_locks:
             _storyboard_locks[pid] = threading.Lock()
-        return _storyboard_locks[pid]
+    return _storyboard_locks[pid]
+
+
+def _normalize_video_duration(model: str | None, duration: int) -> int:
+    """按火山 Seedance 模型支持范围校正时长。
+
+    中文说明：Seedance 2.0 Mini 官方支持 4-15 秒；用户片段如果少于 4 秒，
+    这里自动提到 4 秒，避免提交后被火山接口拒绝。
+    """
+    model_name = (model or ark_video_client.default_model or "").lower()
+    max_duration = 30 if "2-5" in model_name or "2.5" in model_name else 15
+    return max(4, min(int(duration or 5), max_duration))
+
+
+def _estimate_video_cost(usage: dict[str, int]) -> dict | None:
+    """把 usage 换算成本地估算金额（元）。
+
+    单价来自设置面板 ark_video_price_per_mtok（元/百万 tokens，输入不含视频），
+    可随火山限时折扣调整；仅用于本地估算，精确值以账单为准。
+    """
+    tokens = usage.get("completion_tokens") or usage.get("total_tokens")
+    if not tokens:
+        return None
+    price = float(getattr(settings, "ark_video_price_per_mtok", 9.2) or 9.2)
+    return {
+        "tokens": int(tokens),
+        "price_per_mtok": price,
+        "estimated_cost": round(int(tokens) / 1_000_000 * price, 4),
+    }
 
 
 def _append_node_version(data: dict, version: dict, current_field: str, current_url: str):
@@ -258,11 +286,10 @@ async def render_video_node(pid: str, body: dict, db: Session = Depends(get_db))
     if not ark_video_client.is_configured:
         raise HTTPException(400, "火山方舟 ARK_API_KEY 未配置")
 
-    duration = int(body.get("duration") or 5)
-    duration = max(3, min(duration, 15))
     resolution = str(body.get("resolution") or "480p")
     ratio = str(body.get("ratio") or "16:9")
     model = str(body.get("model") or "") or None
+    duration = _normalize_video_duration(model, int(body.get("duration") or 5))
 
     content, ref_stats = _build_video_content(pid, prompt, reference_media)
 
@@ -291,6 +318,7 @@ async def render_video_node(pid: str, body: dict, db: Session = Depends(get_db))
         pid=pid,
         job_id=job_id,
         node_id=node_id,
+        prompt=prompt,
         content=content,
         model=model,
         duration=duration,
@@ -563,10 +591,22 @@ async def _render_image(
 
         # 最终 image prompt：先声明“构图检查图”的产品目标，再接视频提示词。
         # 中文说明：这里不是生成一张普通氛围图，而是给后续视频生成做逐镜头关键帧检查。
-        storyboard_grid_instruction = """请根据下面的视频提示词，生成该片段的镜头关键帧宫格图。
-核心要求：一个镜头对应一个关键帧格子；每个格子内部都必须是完整 16:9 电影画幅，不要裁切主体；如果视频提示词只有 1 个镜头，就生成单张完整 16:9 关键帧；如果有 2-6 个镜头，就把多个 16:9 关键帧整齐拼成网格。
+        shot_count_match = re.search(r"(\d+)\s*个镜头", visual_prompt)
+        shot_count = int(shot_count_match.group(1)) if shot_count_match else 0
+        if shot_count <= 1:
+            layout_rule = (
+                "本片段明确只有 1 个镜头：必须只生成一张完整 16:9 电影关键帧，"
+                "禁止九宫格、禁止多格漫画、禁止把同一个动作过程拆成多个小画面。"
+            )
+        else:
+            layout_rule = (
+                f"本片段明确有 {shot_count} 个镜头：必须只生成 {shot_count} 个关键帧格子，"
+                "一个镜头一个 16:9 格子，不要额外增加动作过程格。"
+            )
+        storyboard_grid_instruction = f"""请根据下面的视频提示词，生成该片段的镜头关键帧构图检查图。
+核心要求：一个镜头对应一个关键帧；每个关键帧内部都必须是完整 16:9 电影画幅，不要裁切主体。{layout_rule}
 每个关键帧必须锁定对应镜头的景别、机位、人物站位/坐位、道具位置、动作起止状态、灯光方向和空间连续性。
-宫格只用于视觉检查，画面中绝对不要出现文字、编号、字幕、标签、分隔说明、箭头、水印或 UI；可以用干净细黑边或留白区分格子，但不要写任何字。"""
+构图检查图只用于视觉检查，画面中绝对不要出现文字、编号、字幕、标签、分隔说明、箭头、水印或 UI；多镜头时可以用干净细黑边或留白区分格子，但不要写任何字。"""
 
         image_prompt = f"""{storyboard_grid_instruction}
 
@@ -743,6 +783,7 @@ async def _render_video(
     pid: str,
     job_id: str,
     node_id: str,
+    prompt: str,
     content: list[dict],
     model: str | None,
     duration: int,
@@ -794,6 +835,8 @@ async def _render_video(
         if not video_url:
             raise RuntimeError(f"火山方舟视频任务超时或未返回视频 URL，最后状态={last_status}")
 
+        usage = ark_video_client.extract_usage(last_raw)
+
         relative_url = f"videos/{node_id}-{job_id}.mp4"
         from ..services.storage_backend import get_storage
         storage = get_storage()
@@ -811,7 +854,7 @@ async def _render_video(
                         "id": f"{job_id}-video",
                         "kind": "video",
                         "url": saved_url,
-                        "prompt": final_prompt,
+                        "prompt": prompt,
                         "jobId": job_id,
                         "provider": "volcengine",
                         "arkTaskId": ark_task_id,
@@ -840,7 +883,7 @@ async def _render_video(
                             "id": f"{job_id}-video",
                             "kind": "video",
                             "url": saved_url,
-                            "prompt": final_prompt,
+                            "prompt": prompt,
                             "jobId": job_id,
                             "provider": "volcengine",
                             "arkTaskId": ark_task_id,
@@ -865,6 +908,8 @@ async def _render_video(
                 "node_id": node_id,
                 "ark_task_id": ark_task_id,
                 "video_url": saved_url,
+                "usage": usage,
+                "estimated_cost": _estimate_video_cost(usage),
             }, ensure_ascii=False)
         db.commit()
     except Exception as e:

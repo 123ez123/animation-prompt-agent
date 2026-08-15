@@ -177,7 +177,7 @@ def _ensure_context_state_assets(parsed: dict) -> None:
 
     state_rules = [
         ("hospital", re.compile(r"病号服|住院服|病房|住院|医院|病床|手术"), "病号服状态", "换成病号服/住院服，保留同一身份、脸型、体型比例和核心辨识特征"),
-        ("swim", re.compile(r"泳衣|泳装|泳池|游泳|下水|湿身"), "泳池训练状态", "换成保守运动训练服或下水训练服，加入湿发、衣物水痕和发梢水滴，保留同一身份、脸型和体型比例；不要强调皮肤和身体曲线"),
+        ("swim", re.compile(r"泳衣|泳装|泳池|游泳|海边下水|潜水|湿身"), "泳池训练状态", "换成保守运动训练服或下水训练服，加入湿发、衣物水痕和发梢水滴，保留同一身份、脸型和体型比例；不要强调皮肤和身体曲线"),
     ]
 
     existing = {
@@ -228,6 +228,28 @@ def _ensure_context_state_assets(parsed: dict) -> None:
 ASSET_TYPE_CN: dict[str, str] = {
     "character": "角色", "location": "场景", "prop": "道具", "vehicle": "载具", "sound": "声音",
 }
+
+
+def _safe_visual_asset_text(value: object) -> str:
+    """把会触发图像安全审核的伤害词，改成可画的非血腥表面状态。"""
+    text = str(value or "")
+    replacements = {
+        "受伤状态": "服装破损和轻微擦痕状态",
+        "受伤": "服装破损和轻微擦痕",
+        "伤口": "擦痕",
+        "被划伤": "出现擦痕",
+        "划伤": "擦痕",
+        "血迹": "红色擦痕",
+        "血痕": "红色擦痕",
+        "血水": "红色水痕",
+        "流血": "出现红色擦痕",
+        "少量血": "少量红色擦痕",
+        "疼痛表情": "紧张疲惫表情",
+        "战损": "表面磨损",
+    }
+    for src, dst in replacements.items():
+        text = text.replace(src, dst)
+    return text
 
 
 def _asset_to_data_uri(pid: str, asset: dict, max_px: int = 1536) -> str | None:
@@ -342,14 +364,16 @@ def _build_batch_multimodal_prompt(
             continue
         atype = a.get("type", "other")
         type_cn = ASSET_TYPE_CN.get(atype, "资产")
-        name = a.get("name", aid)
+        name = _safe_visual_asset_text(a.get("name", aid))
         line = f"@资产 {name} [{type_cn}] id={aid}"
         if image_tag_by_aid.get(aid):
             line += f"；参考图={image_tag_by_aid[aid]}"
         if voice_tag_by_aid.get(aid):
             line += f"；角色音色={voice_tag_by_aid[aid]}"
         if a.get("notes"):
-            line += f" — {a['notes']}"
+            line += f" — {_safe_visual_asset_text(a['notes'])}"
+        if a.get("state_changes"):
+            line += f"；状态变化={_safe_visual_asset_text(a.get('state_changes'))}"
         if a.get("type") == "sound" and a.get("voice_profile"):
             line += f"；voice_profile={a.get('voice_profile')}"
         if a.get("type") == "sound" and a.get("sample_text"):
@@ -384,7 +408,7 @@ def _build_batch_multimodal_prompt(
             a = asset_map.get(aid)
             if a:
                 tag = image_tag_by_aid.get(aid) or voice_tag_by_aid.get(aid) or "无参考图"
-                seg_asset_names.append(f"@资产 {a.get('name', aid)}({tag})")
+                seg_asset_names.append(f"@资产 {_safe_visual_asset_text(a.get('name', aid))}({tag})")
         asset_refs = "、".join(seg_asset_names) if seg_asset_names else "（无）"
 
         block = f"""### 分段 {i+1}/{total}：{seg_id}
@@ -520,14 +544,16 @@ def _build_single_multimodal_prompt(
             continue
         atype = a.get("type", "other")
         type_cn = ASSET_TYPE_CN.get(atype, "资产")
-        name = a.get("name", aid)
+        name = _safe_visual_asset_text(a.get("name", aid))
         line = f"@资产 {name} [{type_cn}] id={aid}"
         if image_tag_by_aid.get(aid):
             line += f"；参考图={image_tag_by_aid[aid]}"
         if voice_tag_by_aid.get(aid):
             line += f"；角色音色={voice_tag_by_aid[aid]}"
         if a.get("notes"):
-            line += f" — {a['notes']}"
+            line += f" — {_safe_visual_asset_text(a['notes'])}"
+        if a.get("state_changes"):
+            line += f"；状态变化={_safe_visual_asset_text(a.get('state_changes'))}"
         if a.get("type") == "sound" and a.get("voice_profile"):
             line += f"；voice_profile={a.get('voice_profile')}"
         if a.get("type") == "sound" and a.get("sample_text"):
@@ -566,7 +592,7 @@ def _build_single_multimodal_prompt(
 
     for aid, tag, type_cn, data_uri in image_refs:
         a = asset_map.get(aid) or {}
-        name = a.get("name", aid)
+        name = _safe_visual_asset_text(a.get("name", aid))
         user_content.append({
             "type": "text",
             "text": f"📷 {tag} = @资产「{name}」({type_cn}) 参考图：",
@@ -891,8 +917,8 @@ async def _run_analysis(pid: str, job_id: str, script_text: str):
 - 资产类型仅限 character/location/prop/vehicle/sound；基础视觉资产先列普通/干净/默认状态
 - 角色只要有对白、旁白、哭笑、喊叫、呼吸声或其他可听表演，就必须为该角色新增角色音色资产：type=sound、sound_kind=voice、character_asset_id=对应角色ID、voice_profile=年龄感/音色质地/语速/情绪尺度/口音或语言特征、sample_text=可用于试音的一句短对白；id 建议 V01、V02
 - 含对白的分段 asset_ids 必须同时引用可见角色资产和对应角色音色资产，例如 C01 与 V01；没有对白但有明显呼吸/哭笑/喊叫时也引用音色资产
-- 同一角色、地点、道具或载具出现任何会影响画面的可见状态变化时，必须新增状态资产，而不是把多个状态混在同一个资产 notes 里；角色状态包括湿身、血迹、伤口、换装、病号服、泳衣、校服、睡衣、制服、战斗服、礼服、防护服、职业装、囚服、妆容/发型变化、年龄阶段变化、战损；场景/道具状态包括修复、破损、发光、雨夜场景、火灾场景、被破坏道具
-- 状态识别必须根据剧本文字里的可见结果推导：如果剧本写住院/手术/病房且角色会入镜，需拆“病号服/住院状态”；写游泳/泳池/海边下水，需拆“泳衣/湿身状态”；写上学/训练/比赛/婚礼/执行任务等，需判断校服、训练服、比赛服、礼服、制服或防护服是否成为当前可见状态
+- 同一角色、地点、道具或载具出现任何会影响画面的可见状态变化时，必须新增状态资产，而不是把多个状态混在同一个资产 notes 里；角色状态包括湿身、服装破损、轻微擦痕、换装、病号服、泳衣、校服、睡衣、制服、战斗服、礼服、防护服、职业装、囚服、妆容/发型变化、年龄阶段变化、表面磨损；场景/道具状态包括修复、破损、发光、雨夜场景、火灾场景、被破坏道具。涉及受伤/划伤时，资产 notes 和 state_changes 必须写成“服装破损、轻微擦痕、疲惫姿态”，禁止写血迹、伤口、流血或暴力过程细节
+- 状态识别必须根据剧本文字里的可见结果推导：如果剧本写住院/手术/病房且角色会入镜，需拆“病号服/住院状态”；写游泳/泳池/泳馆/海边下水/潜水，需拆“泳衣/湿身状态”；“地下水、积水、水位、水雾、雨水、洪水”只能作为环境状态，不得误判为角色游泳/下水状态；写上学/训练/比赛/婚礼/执行任务等，需判断校服、训练服、比赛服、礼服、制服或防护服是否成为当前可见状态
 - 状态资产仍使用原资产 type，并填写 state_variant=true、base_asset_id=主资产ID、state_name=状态名、state_changes=只变化的服装/发型/妆容/部位/材质/污损/天气/损伤；notes 必须说明“同一身份/脸型/体型比例/基础结构/场地几何，只改变指定状态”
 - 所有状态资产都必须从主资产母图分叉派生，禁止状态套状态；例如 C01_mother -> C01_hospital、C01_mother -> C01_swimsuit、C01_mother -> C01_injured，禁止 C01_wet -> C01_wet_injured 这种连续变体链
 - 分段 asset_ids 只引用当前画面实际状态：普通状态引用主资产，湿身/受伤/战损画面引用对应状态资产，不要同时引用主资产和状态资产造成状态污染

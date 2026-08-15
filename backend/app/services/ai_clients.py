@@ -513,6 +513,27 @@ class ArkVideoClient:
         return walk(data)
 
     @staticmethod
+    def extract_usage(data: dict[str, Any]) -> dict[str, int]:
+        """从查询任务返回里提取 usage（completion_tokens/total_tokens）。
+
+        计费对账依据是 usage.completion_tokens；视频生成不统计输入 token，
+        故 total_tokens == completion_tokens。任务完成后该字段才会出现。
+        """
+        usage = data.get("usage")
+        if not isinstance(usage, dict):
+            usage = data.get("data", {})
+            if isinstance(usage, dict):
+                usage = usage.get("usage")
+        if not isinstance(usage, dict):
+            return {}
+        out: dict[str, int] = {}
+        for key in ("completion_tokens", "total_tokens"):
+            val = usage.get(key)
+            if isinstance(val, (int, float)):
+                out[key] = int(val)
+        return out
+
+    @staticmethod
     def task_status(data: dict[str, Any]) -> str:
         return str(data.get("status") or data.get("data", {}).get("status") or "").lower()
 

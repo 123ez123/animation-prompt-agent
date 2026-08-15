@@ -350,6 +350,13 @@ export default function SettingsModal({ open, onClose, initialTab = "basic" }: P
       <Form.Item label="默认视频模型" name="ark_video_model">
         <Input placeholder="doubao-seedance-2-0-mini-260615" />
       </Form.Item>
+      <Form.Item
+        label="计费单价（元/百万 tokens）"
+        name="ark_video_price_per_mtok"
+        extra="用于本地估算视频费用。刊例价 23.00，限时 4 折为 9.2；折扣到期后请改回 23.00。"
+      >
+        <Input type="number" step="0.1" min="0" placeholder="9.2" />
+      </Form.Item>
     </div>
   );
 

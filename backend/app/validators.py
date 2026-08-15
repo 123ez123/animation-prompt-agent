@@ -33,7 +33,7 @@ TEMPLATE_SPLIT_REASON_RE = re.compile(
 )
 CHARACTER_STATE_REQUIREMENTS: tuple[tuple[re.Pattern[str], re.Pattern[str], str], ...] = (
     (re.compile(r"住院|病房|手术|病床|医院"), re.compile(r"病号服|住院服|手术服|住院状态"), "病号服/住院状态"),
-    (re.compile(r"游泳|泳池|泳馆|海边下水|下水|潜水"), re.compile(r"泳衣|泳装|潜水服|湿身"), "泳衣/湿身状态"),
+    (re.compile(r"游泳|泳池|泳馆|海边下水|潜水"), re.compile(r"泳衣|泳装|潜水服|湿身"), "泳衣/湿身状态"),
     (re.compile(r"上学|教室|校园|学生|开学"), re.compile(r"校服|学生装"), "校服状态"),
     (re.compile(r"睡觉|卧室|起床|睡衣"), re.compile(r"睡衣|居家服"), "睡衣状态"),
     (re.compile(r"婚礼|晚宴|舞会|颁奖"), re.compile(r"礼服|正装"), "礼服/正装状态"),

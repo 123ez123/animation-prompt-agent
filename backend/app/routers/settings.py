@@ -58,6 +58,7 @@ class AppSettings(BaseModel):
     ark_api_key: str = ""
     ark_api_base: str = "https://ark.cn-beijing.volces.com/api/v3"
     ark_video_model: str = "doubao-seedance-2-0-mini-260615"
+    ark_video_price_per_mtok: float = 9.2
     # 资产概念图生成
     asset_gen_style: str = "高端 3D 动画电影资产参考图，PBR 材质，电影级布光，真实三维体积，非二维插画"  # 资产概念图默认视觉风格
     asset_gen_system_prompt: str = ASSET_GEN_SYSTEM_PROMPT_V2
@@ -147,6 +148,7 @@ def get_settings() -> AppSettings:
         ark_api_key=_mask_key(saved.get("ark_api_key", "") or settings.ark_api_key),
         ark_api_base=saved.get("ark_api_base") or settings.ark_api_base,
         ark_video_model=saved.get("ark_video_model") or settings.ark_video_model,
+        ark_video_price_per_mtok=float(saved.get("ark_video_price_per_mtok") or settings.ark_video_price_per_mtok),
         asset_gen_style=saved.get("asset_gen_style") or "高端 3D 动画电影资产参考图，PBR 材质，电影级布光，真实三维体积，非二维插画",
         asset_gen_system_prompt=_asset_prompt_or_builtin(saved.get("asset_gen_system_prompt", "")),
     )
@@ -188,6 +190,7 @@ def update_settings(body: AppSettings) -> AppSettings:
         "ark_api_key": resolve(body.ark_api_key, "ark_api_key", settings.ark_api_key),
         "ark_api_base": body.ark_api_base,
         "ark_video_model": body.ark_video_model,
+        "ark_video_price_per_mtok": body.ark_video_price_per_mtok,
         "asset_gen_style": body.asset_gen_style,
         "asset_gen_system_prompt": body.asset_gen_system_prompt,
     }

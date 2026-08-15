@@ -79,6 +79,8 @@ class Settings:
     ark_api_key: str = _env("ARK_API_KEY", "")
     ark_api_base: str = _env("ARK_API_BASE", "https://ark.cn-beijing.volces.com/api/v3")
     ark_video_model: str = _env("ARK_VIDEO_MODEL", "doubao-seedance-2-0-mini-260615")
+    # 视频计费单价（元/百万 tokens，输入不含视频）。刊例价 23.00，限时 4 折 9.2。
+    ark_video_price_per_mtok: float = float(_env("ARK_VIDEO_PRICE_PER_MTOK", "9.2"))
 
     # ── 存储后端 ──
     storage_backend: str = _env("STORAGE_BACKEND", "local")   # "local" | "cos"
@@ -106,7 +108,7 @@ _field_names = [
     "image_api_key", "image_api_base",
     "image_endpoint", "image_to_image_endpoint", "image_to_image_alt_endpoint",
     "minimax_api_key", "minimax_api_base",
-    "ark_api_key", "ark_api_base", "ark_video_model",
+    "ark_api_key", "ark_api_base", "ark_video_model", "ark_video_price_per_mtok",
     "storage_backend", "cos_secret_id", "cos_secret_key", "cos_bucket", "cos_region",
 ]
 for _k in _field_names:

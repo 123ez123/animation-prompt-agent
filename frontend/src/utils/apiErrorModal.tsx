@@ -1,7 +1,7 @@
 import { Modal, Space, Button, Typography } from "antd";
 
 type ProviderKind = "llm" | "image" | "voice" | "video" | "vision" | "unknown";
-type ErrorKind = "missing_key" | "invalid_key" | "insufficient_balance" | "rate_limit" | "unknown";
+type ErrorKind = "missing_key" | "invalid_key" | "insufficient_balance" | "model_limit" | "rate_limit" | "unknown";
 
 interface FriendlyApiError {
   kind: ErrorKind;
@@ -10,9 +10,10 @@ interface FriendlyApiError {
   message: string;
   rechargeUrl?: string;
   apiKeyUrl?: string;
+  activationUrl?: string;
 }
 
-const PROVIDER_LINKS: Record<ProviderKind, { name: string; rechargeUrl?: string; apiKeyUrl?: string }> = {
+const PROVIDER_LINKS: Record<ProviderKind, { name: string; rechargeUrl?: string; apiKeyUrl?: string; activationUrl?: string }> = {
   llm: {
     name: "文本模型",
     rechargeUrl: "https://platform.moonshot.cn/console/account",
@@ -37,6 +38,7 @@ const PROVIDER_LINKS: Record<ProviderKind, { name: string; rechargeUrl?: string;
     name: "火山方舟视频生成",
     rechargeUrl: "https://console.volcengine.com/ark/region:ark+cn-beijing/billing",
     apiKeyUrl: "https://console.volcengine.com/ark/region:ark+cn-beijing/apiKey",
+    activationUrl: "https://console.volcengine.com/ark/region:cn-beijing/openManagement",
   },
   unknown: { name: "AI 服务" },
 };
@@ -74,6 +76,9 @@ function inferErrorKind(text: string): ErrorKind {
   if (/余额|欠费|充值|quota|insufficient|balance|billing|credit|payment|额度不足|余额不足/.test(raw)) {
     return "insufficient_balance";
   }
+  if (/setlimitexceeded|safe experience mode|安心体验|推理调用限制|inference limit|model activation/.test(raw)) {
+    return "model_limit";
+  }
   if (/429|rate limit|too many requests|限流|频率/.test(raw)) return "rate_limit";
   return "unknown";
 }
@@ -94,6 +99,7 @@ export function classifyApiError(error: unknown, providerHint?: ProviderKind): F
     missing_key: `${providerName} API Key 未配置`,
     invalid_key: `${providerName} API Key 可能无效`,
     insufficient_balance: `${providerName} 余额或额度不足`,
+    model_limit: `${providerName} 模型调用限制已触发`,
     rate_limit: `${providerName} 请求太频繁`,
     unknown: `${providerName} 调用失败`,
   };
@@ -101,6 +107,7 @@ export function classifyApiError(error: unknown, providerHint?: ProviderKind): F
     missing_key: "请先在设置里填写对应 API Key，再重新生成。",
     invalid_key: "请检查 API Key 是否复制完整、是否启用、是否填在了正确服务里。",
     insufficient_balance: "请先到服务商后台充值或开通额度，再回到这里重新生成。",
+    model_limit: "模型服务已被平台的安心体验模式或推理限额暂停，请到火山方舟开通管理里调整或关闭限制。",
     rate_limit: "服务商暂时限流，可以稍等一会儿再试；如果频繁出现，建议检查套餐额度。",
     unknown: "服务商返回了错误，下面保留原始信息，方便排查。",
   };
@@ -112,6 +119,7 @@ export function classifyApiError(error: unknown, providerHint?: ProviderKind): F
     message: messageMap[kind],
     rechargeUrl: links.rechargeUrl,
     apiKeyUrl: links.apiKeyUrl,
+    activationUrl: links.activationUrl,
   };
 }
 
@@ -152,6 +160,11 @@ export function showApiErrorModal(error: unknown, providerHint?: ProviderKind, f
           {friendly.apiKeyUrl && (
             <Button onClick={() => window.open(friendly.apiKeyUrl, "_blank", "noopener,noreferrer")}>
               获取 API Key
+            </Button>
+          )}
+          {friendly.activationUrl && (
+            <Button onClick={() => window.open(friendly.activationUrl, "_blank", "noopener,noreferrer")}>
+              模型开通管理
             </Button>
           )}
         </Space>

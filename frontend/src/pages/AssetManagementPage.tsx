@@ -25,7 +25,7 @@ import {
   uploadAssetFile,
   uploadAssetImage,
   markAssetNone,
-  generateAssetVoiceDesign,
+  generateAssetVoiceDesignJob,
   generateAssetImageJob,
   getJob,
   createStateAsset,
@@ -96,8 +96,8 @@ function formatResolution(dim?: { width: number; height: number }) {
   return `${dim.width}×${dim.height}`;
 }
 
-function isAssetImageGenerating(asset?: AssetItem | null) {
-  return !!asset && asset.type !== "sound" && asset.generation_status === "generating" && !!asset.renderJobId;
+function isAssetGenerating(asset?: AssetItem | null) {
+  return !!asset && asset.generation_status === "generating" && !!asset.renderJobId;
 }
 
 export default function AssetManagementPage() {
@@ -259,13 +259,17 @@ export default function AssetManagementPage() {
             load();
           }
           setGenLoading((prev) => ({ ...prev, [aid]: false }));
-          message.success(`${aid} AI 概念图已生成`);
+          setVoiceLoading((prev) => ({ ...prev, [aid]: false }));
+          const assetType = nextAsset?.type || assets.find((a) => a.id === aid)?.type;
+          message.success(`${aid} ${assetType === "sound" ? "音色样本" : "AI 概念图"}已生成`);
         } else if (job.status === "failed") {
           stopAssetJobPoll(aid);
           const errorText = job.error || "生成失败，请检查 API 配置或余额";
           mergeAssetState(aid, { generation_status: "failed", generation_error: errorText, renderJobId: "" });
           setGenLoading((prev) => ({ ...prev, [aid]: false }));
-          if (!showApiErrorModal(errorText, "image", "生成失败")) {
+          setVoiceLoading((prev) => ({ ...prev, [aid]: false }));
+          const assetType = assets.find((a) => a.id === aid)?.type;
+          if (!showApiErrorModal(errorText, assetType === "sound" ? "voice" : "image", "生成失败")) {
             message.error(errorText);
           }
         }
@@ -280,8 +284,9 @@ export default function AssetManagementPage() {
 
   useEffect(() => {
     assets.forEach((asset) => {
-      if (isAssetImageGenerating(asset)) {
+      if (isAssetGenerating(asset)) {
         setGenLoading((prev) => ({ ...prev, [asset.id]: true }));
+        if (asset.type === "sound") setVoiceLoading((prev) => ({ ...prev, [asset.id]: true }));
         pollAssetJob(asset.id, asset.renderJobId!);
       }
     });
@@ -322,28 +327,33 @@ export default function AssetManagementPage() {
     }
     setVoiceLoading((prev) => ({ ...prev, [asset.id]: true }));
     try {
-      const res = await generateAssetVoiceDesign(pid!, asset.id, {
+      const res = await generateAssetVoiceDesignJob(pid!, asset.id, {
         prompt,
         preview_text: previewText,
       });
-      const mergedAsset = {
+      const runningAsset = {
         ...asset,
         ...res.asset,
         voice_profile: res.asset?.voice_profile || prompt,
         voice_design_prompt: res.asset?.voice_design_prompt || prompt,
         sample_text: res.asset?.sample_text || previewText,
       };
-      setAssets((prev) => prev.map((a) => (a.id === asset.id ? { ...a, ...mergedAsset } : a)));
-      setVoiceEditAsset((prev) => (prev?.id === asset.id ? { ...prev, ...mergedAsset } : prev));
+      setAssets((prev) => prev.map((a) => (a.id === asset.id ? { ...a, ...runningAsset } : a)));
+      setVoiceEditAsset((prev) => (prev?.id === asset.id ? { ...prev, ...runningAsset } : prev));
       setVoicePrompt((res.asset?.voice_design_prompt || res.asset?.voice_profile || prompt) as string);
       setVoicePreviewText((res.asset?.sample_text || previewText) as string);
-      message.success(`${asset.id} MiniMax 音色样本已生成并写入资产库`);
+      if (res.job_id) {
+        pollAssetJob(asset.id, res.job_id);
+        message.success(`${asset.id} 已提交音色生成，离开页面后进度也会保留`);
+      }
     } catch (e: any) {
       if (!showApiErrorModal(e, "voice", "MiniMax 音色生成失败")) {
         message.error(getApiErrorMessage(e) || "MiniMax 音色生成失败");
       }
     } finally {
-      setVoiceLoading((prev) => ({ ...prev, [asset.id]: false }));
+      if (!isAssetGenerating(asset)) {
+        setVoiceLoading((prev) => ({ ...prev, [asset.id]: false }));
+      }
     }
   };
 
@@ -453,7 +463,7 @@ export default function AssetManagementPage() {
         const isReusedAsset = asset.reuse_status === "reused" || !!asset.reused_from_project_id;
 	        const isReady = asset.status === "ready" && !!asset.path;
 	        const isSoundAsset = asset.type === "sound";
-	        const isGenerating = isAssetImageGenerating(asset) || !!genLoading[asset.id];
+	        const isGenerating = isAssetGenerating(asset) || !!genLoading[asset.id] || !!voiceLoading[asset.id];
 	        const linkedCharacter = assets.find((a) => a.id === asset.character_asset_id);
         return (
         <Card
@@ -698,7 +708,7 @@ export default function AssetManagementPage() {
 	                </Dragger>
 	              </div>
 	            )}
-	            {isGenerating && !isSoundAsset && (
+	            {isGenerating && (
 	              <div
 	                style={{
 	                  position: "absolute",
@@ -720,7 +730,7 @@ export default function AssetManagementPage() {
 	              >
 	                <Spin size="small" />
 	                <Typography.Text strong style={{ fontSize: 12, color: "var(--text-primary)" }}>
-	                  资产图片生成中
+	                  {isSoundAsset ? "音色样本生成中" : "资产图片生成中"}
 	                </Typography.Text>
 	                <Typography.Text style={{ fontSize: 11, color: "var(--text-secondary)" }}>
 	                  可离开页面，回来后状态会继续保留
@@ -748,10 +758,11 @@ export default function AssetManagementPage() {
                   size="small"
                   type="primary"
                   icon={<AudioOutlined />}
-                  loading={voiceLoading[asset.id]}
+                  loading={isGenerating}
+                  disabled={isGenerating}
                   onClick={() => openVoiceEditor(asset)}
                 >
-                  编辑音色
+                  {isGenerating ? "生成中…" : "编辑音色"}
                 </Button>
               </Tooltip>
             )}
@@ -944,7 +955,7 @@ export default function AssetManagementPage() {
 	                  <PictureOutlined style={{ fontSize: 48, color: "var(--text-muted)" }} />
 	                </div>
 	              )}
-	              {(isAssetImageGenerating(viewAsset) || !!genLoading[viewAsset.id]) && (
+	              {(isAssetGenerating(viewAsset) || !!genLoading[viewAsset.id]) && (
 	                <div
 	                  style={{
 	                    position: "absolute",
@@ -987,11 +998,11 @@ export default function AssetManagementPage() {
 	                <Button
 	                  type="primary"
 	                  icon={<RobotOutlined />}
-	                  loading={isAssetImageGenerating(viewAsset) || !!genLoading[viewAsset.id]}
-	                  disabled={isAssetImageGenerating(viewAsset) || !!genLoading[viewAsset.id]}
+	                  loading={isAssetGenerating(viewAsset) || !!genLoading[viewAsset.id]}
+	                  disabled={isAssetGenerating(viewAsset) || !!genLoading[viewAsset.id]}
 	                  onClick={() => handleGenerateAsset(viewAsset.id, editPrompt || undefined)}
 	                >
-	                  {isAssetImageGenerating(viewAsset) || !!genLoading[viewAsset.id] ? "生成中…" : editPrompt ? "用此提示词生成" : "AI 自动生成"}
+	                  {isAssetGenerating(viewAsset) || !!genLoading[viewAsset.id] ? "生成中…" : editPrompt ? "用此提示词生成" : "AI 自动生成"}
 	                </Button>
                 {viewAsset.path && (
                   <Button
@@ -1163,8 +1174,8 @@ export default function AssetManagementPage() {
             <Button
               type="primary"
               icon={<AudioOutlined />}
-              loading={voiceLoading[voiceEditAsset.id]}
-              disabled={!voicePrompt.trim()}
+              loading={voiceLoading[voiceEditAsset.id] || isAssetGenerating(voiceEditAsset)}
+              disabled={!voicePrompt.trim() || isAssetGenerating(voiceEditAsset)}
               onClick={() => handleGenerateVoiceDesign(voiceEditAsset)}
             >
               重新生成并覆盖

@@ -6,7 +6,7 @@ const JOB_STORAGE_KEY = "animation_prompt_agent_active_job";
 export interface JobState {
   jobId: string | null;
   kind: string | null;
-  status: "pending" | "running" | "success" | "failed" | null;
+  status: "pending" | "running" | "success" | "failed" | "canceled" | null;
   result: any;
   error: string | null;
 }
@@ -75,7 +75,7 @@ export const useJobStore = create<JobStore>((set, get) => ({
     // 每 3 秒轮询
     const timer = setInterval(() => {
       const { active } = get();
-      if (!active.jobId || active.status === "success" || active.status === "failed") {
+      if (!active.jobId || active.status === "success" || active.status === "failed" || active.status === "canceled") {
         clearInterval(timer);
         set({ _timer: null });
         return;
@@ -109,12 +109,12 @@ export const useJobStore = create<JobStore>((set, get) => ({
       };
       saveStoredJob(nextActive);
       set({ active: nextActive });
-      if (job.status === "success" || job.status === "failed") {
+      if (job.status === "success" || job.status === "failed" || job.status === "canceled") {
         get().stopTracking();
       } else if (!get()._timer) {
         const timer = setInterval(() => {
           const { active } = get();
-          if (!active.jobId || active.status === "success" || active.status === "failed") {
+          if (!active.jobId || active.status === "success" || active.status === "failed" || active.status === "canceled") {
             clearInterval(timer);
             set({ _timer: null });
             return;

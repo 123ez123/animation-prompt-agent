@@ -13,13 +13,14 @@ import {
   Badge,
   Tooltip,
 } from "antd";
-import { RobotOutlined, CopyOutlined, CheckCircleOutlined, LoadingOutlined, FormOutlined, ReloadOutlined } from "@ant-design/icons";
+import { RobotOutlined, CopyOutlined, CheckCircleOutlined, LoadingOutlined, FormOutlined, ReloadOutlined, StopOutlined } from "@ant-design/icons";
 import {
   getProject,
   getDocument,
   saveDocument,
   generatePrompts,
   regeneratePrompt,
+  cancelJob,
 } from "../api/client";
 import { useJobStore } from "../store/jobStore";
 import { usePromptRegenStore } from "../store/promptRegenStore";
@@ -63,11 +64,20 @@ export default function PromptGenerationPage() {
   const activeJob = useJobStore((s) => s.active);
   const startTracking = useJobStore((s) => s.startTracking);
   const refreshStatus = useJobStore((s) => s.refreshStatus);
+  const setActiveJob = useJobStore((s) => s.setActive);
 
   const jobRunning = activeJob.status === "running" && activeJob.kind === "generate_prompts";
   const progress = activeJob.result?.progress || 0;
   const total = activeJob.result?.total || 0;
   const currentSeg = activeJob.result?.current_segment || "";
+  const jobStage = activeJob.result?.stage || "";
+  const jobMessage = activeJob.result?.message || "";
+  const promptStageText: Record<string, string> = {
+    generating: "正在读取剧本、导演阐述和资产参考，生成视频提示词",
+    done: "提示词生成完成",
+    canceled: "任务已取消",
+    error: "任务失败",
+  };
 
   const load = useCallback(async () => {
     if (!pid) return;
@@ -112,6 +122,8 @@ export default function PromptGenerationPage() {
       if (!showApiErrorModal(activeJob.error || "未知错误", "llm", "生成失败")) {
         message.error(`生成失败: ${activeJob.error || "未知错误"}`);
       }
+    } else if (activeJob.status === "canceled" && activeJob.kind === "generate_prompts") {
+      message.warning("已取消提示词生成任务");
     }
   }, [activeJob.status]);
 
@@ -124,6 +136,21 @@ export default function PromptGenerationPage() {
       if (!showApiErrorModal(e, "llm", "启动生成失败")) {
         message.error(getApiErrorMessage(e) || "启动生成失败");
       }
+    }
+  };
+
+  const handleCancelGenerate = async () => {
+    if (!activeJob.jobId) return;
+    try {
+      await cancelJob(activeJob.jobId);
+      setActiveJob({
+        status: "canceled",
+        result: { ...(activeJob.result || {}), stage: "canceled", message: "用户已取消任务" },
+        error: "用户取消任务",
+      });
+      message.warning("已发送取消请求");
+    } catch (e: any) {
+      message.error(e?.response?.data?.detail || "取消失败");
     }
   };
 
@@ -188,6 +215,11 @@ export default function PromptGenerationPage() {
             <Button icon={<RobotOutlined />} onClick={handleGenerate} loading={jobRunning} disabled={jobRunning}>
               {jobRunning ? "AI 生成中..." : "生成提示词"}
             </Button>
+            {jobRunning && (
+              <Button danger icon={<StopOutlined />} onClick={handleCancelGenerate}>
+                取消
+              </Button>
+            )}
             <Button
               type="primary"
               icon={<CheckCircleOutlined />}
@@ -207,15 +239,29 @@ export default function PromptGenerationPage() {
         <div className="status-banner running">
           <LoadingOutlined />
           <div style={{ flex: 1 }}>
-            <strong>AI 正在生成提示词... {progress}/{total}</strong>
-            {currentSeg && <span> 当前: {currentSeg}</span>}
+            <strong>AI 正在生成提示词</strong>
+            <span> — {promptStageText[jobStage] || jobMessage || "正在准备任务..."}</span>
+            <div style={{ color: "var(--text-secondary)", fontSize: 12, marginTop: 2 }}>
+              {total > 0 ? `进度 ${progress}/${total}` : "正在读取分段和资产信息"}
+              {currentSeg ? ` · 当前 ${currentSeg}` : ""}
+              {jobMessage && ` · ${jobMessage}`}
+            </div>
             <Progress
-              percent={total > 0 ? Math.round((progress / total) * 100) : 0}
+              percent={total > 0 ? Math.max(8, Math.round((progress / total) * 100)) : 18}
               status="active"
               strokeColor="var(--color-warning)"
               style={{ marginTop: 4 }}
             />
+            <Typography.Text style={{ color: "var(--text-muted)", fontSize: 12 }}>
+              取消后会停止写入结果；如果外部模型请求已经发出，可能需要等它返回后才完全结束。
+            </Typography.Text>
           </div>
+        </div>
+      )}
+
+      {!jobRunning && activeJob.status === "canceled" && activeJob.kind === "generate_prompts" && (
+        <div className="status-banner failed">
+          <span>已取消提示词生成，已有内容不会被覆盖。</span>
         </div>
       )}
 

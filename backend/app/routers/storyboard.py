@@ -10,7 +10,7 @@ import threading
 import time
 from pathlib import Path
 
-from fastapi import APIRouter, Depends, HTTPException
+from fastapi import APIRouter, Depends, HTTPException, Query
 from sqlalchemy.orm import Session
 
 from ..config import settings
@@ -62,7 +62,7 @@ def get_storyboard(pid: str, db: Session = Depends(get_db)):
 
 
 @router.put("")
-def save_storyboard(pid: str, body: dict, db: Session = Depends(get_db)):
+def save_storyboard(pid: str, body: dict, silent: bool = Query(False), db: Session = Depends(get_db)):
     doc = db.query(Document).filter_by(project_id=pid, kind="storyboard").first()
     data_str = json.dumps(body, ensure_ascii=False)
     if doc:
@@ -71,13 +71,14 @@ def save_storyboard(pid: str, body: dict, db: Session = Depends(get_db)):
     else:
         doc = Document(project_id=pid, kind="storyboard", data=data_str, version=1)
         db.add(doc)
-    add_operation_log(
-        db,
-        project_id=pid,
-        action="storyboard.save",
-        message="保存画布",
-        detail={"nodes": len(body.get("nodes", [])), "edges": len(body.get("edges", []))},
-    )
+    if not silent:
+        add_operation_log(
+            db,
+            project_id=pid,
+            action="storyboard.save",
+            message="手动保存画布",
+            detail={"nodes": len(body.get("nodes", [])), "edges": len(body.get("edges", []))},
+        )
     db.commit()
     version = doc.version if doc else 1
     return {"ok": True, "version": version}
@@ -698,6 +699,13 @@ Style: 3D anime cinematic keyframe, 16:9 widescreen, cinematic lighting, rich co
                         "gen_mode": gen_mode,
                         "ref_assets": ref_labels,
                     }, ensure_ascii=False)
+                add_operation_log(
+                    db,
+                    project_id=pid,
+                    action="storyboard.render.complete",
+                    message=f"构图生成完成：{segment_id}",
+                    detail={"segment_id": segment_id, "job_id": job_id, "image_url": image_url_full},
+                )
             else:
                 raise RuntimeError("Runninghub 任务成功但未返回图片 URL")
         else:
@@ -715,6 +723,14 @@ Style: 3D anime cinematic keyframe, 16:9 widescreen, cinematic lighting, rich co
                     "stage": "error", "segment_id": segment_id,
                     "error": str(e)[:500],
                 }, ensure_ascii=False)
+            add_operation_log(
+                db,
+                project_id=pid,
+                action="storyboard.render.failed",
+                status="failed",
+                message=f"构图生成失败：{segment_id}",
+                detail={"segment_id": segment_id, "job_id": job_id, "error": str(e)[:500]},
+            )
             db.commit()
         except Exception:
             pass

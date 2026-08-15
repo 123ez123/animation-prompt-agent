@@ -188,35 +188,6 @@ html, body, #root {
 }
 
 /* ═══════════════════════════════════════════════════════
-   Agent FAB — 悬浮按钮
-   ═══════════════════════════════════════════════════════ */
-
-.agent-fab {
-  position: fixed;
-  bottom: 24px;
-  right: 24px;
-  z-index: 1000;
-  width: 56px;
-  height: 56px;
-  border-radius: 50%;
-  background: linear-gradient(135deg, var(--color-primary), #8b7cf0);
-  color: #fff;
-  border: none;
-  font-size: 24px;
-  cursor: pointer;
-  box-shadow: var(--shadow-fab);
-  display: flex;
-  align-items: center;
-  justify-content: center;
-  transition: transform var(--transition-fast), box-shadow var(--transition-fast);
-}
-
-.agent-fab:hover {
-  transform: scale(1.08);
-  box-shadow: 0 6px 28px rgba(108, 159, 255, 0.55);
-}
-
-/* ═══════════════════════════════════════════════════════
    PageHeader — 统一页面头部
    ═══════════════════════════════════════════════════════ */
 

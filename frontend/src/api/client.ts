@@ -110,12 +110,14 @@ export const regeneratePrompt = (pid: string, segmentId: string) =>
   api.post(`/projects/${pid}/ai/regenerate-prompt`, { segment_id: segmentId }).then((r) => r.data);
 export const getJob = (jobId: string) =>
   api.get(`/jobs/${jobId}`).then((r) => r.data);
+export const cancelJob = (jobId: string) =>
+  api.post(`/jobs/${jobId}/cancel`).then((r) => r.data);
 
 // ── 画布 ──
 export const getStoryboard = (pid: string) =>
   api.get(`/projects/${pid}/storyboard`).then((r) => r.data);
-export const saveStoryboard = (pid: string, data: unknown) =>
-  api.put(`/projects/${pid}/storyboard`, data).then((r) => r.data);
+export const saveStoryboard = (pid: string, data: unknown, options?: { silent?: boolean }) =>
+  api.put(`/projects/${pid}/storyboard`, data, { params: options?.silent ? { silent: true } : undefined }).then((r) => r.data);
 
 /** 参考图描述（前端 → 后端） */
 export interface RenderReference {

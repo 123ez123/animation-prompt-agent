@@ -397,6 +397,7 @@ async function saveCanvasNow(
   edges: Edge[],
   timerRef: React.MutableRefObject<ReturnType<typeof setTimeout> | null>,
   viewport?: CanvasViewport | null,
+  silent = true,
 ) {
   if (timerRef.current) {
     clearTimeout(timerRef.current);
@@ -404,7 +405,7 @@ async function saveCanvasNow(
   }
   if (viewport) viewportCache.set(pid, viewport);
   window.dispatchEvent(new CustomEvent("canvas-save-status", { detail: "saving" }));
-  await saveStoryboard(pid, serializeCanvasPayload(nodes, edges, viewport || viewportCache.get(pid)));
+  await saveStoryboard(pid, serializeCanvasPayload(nodes, edges, viewport || viewportCache.get(pid)), { silent });
   window.dispatchEvent(new CustomEvent("canvas-save-status", { detail: "saved" }));
 }
 
@@ -422,7 +423,7 @@ function debouncedSave(
     try {
       window.dispatchEvent(new CustomEvent("canvas-save-status", { detail: "saving" }));
       const payload = serializeCanvasPayload(nodes, edges, viewport || viewportCache.get(pid));
-      await saveStoryboard(pid, payload);
+      await saveStoryboard(pid, payload, { silent: true });
       window.dispatchEvent(new CustomEvent("canvas-save-status", { detail: "saved" }));
     } catch {
       window.dispatchEvent(new CustomEvent("canvas-save-status", { detail: "failed" }));
@@ -824,6 +825,20 @@ function InnerCanvas({
   const [isLocked, setIsLocked] = useState(false);
   const [panMode, setPanMode] = useState(false);
   const initialViewportRef = useRef<CanvasViewport | undefined>(savedViewport);
+
+  useEffect(() => {
+    const handler = (event: Event) => {
+      const detail = (event as CustomEvent).detail || {};
+      const ids = Array.isArray(detail.nodeIds) ? detail.nodeIds : [];
+      if (ids.length === 0) return;
+      const targetNodes = nodes.filter((n) => ids.includes(n.id));
+      if (targetNodes.length > 0) {
+        fitView({ padding: 0.22, duration: 500, nodes: targetNodes });
+      }
+    };
+    window.addEventListener("canvas-fit-nodes", handler);
+    return () => window.removeEventListener("canvas-fit-nodes", handler);
+  }, [fitView, nodes]);
 
   useEffect(() => {
     const handler = (event: Event) => {
@@ -3516,6 +3531,8 @@ export default function StoryboardCanvasPage() {
 
       // Poll each job
       let completed = 0;
+      const successIds: string[] = [];
+      const failedItems: Array<{ segmentId: string; error: string }> = [];
       await Promise.all(
         jobList.map(
           (j) =>
@@ -3534,11 +3551,9 @@ export default function StoryboardCanvasPage() {
                     });
 
                     if (job.status === "success") {
-                      const sbData = await getStoryboard(pid);
-                      const nodeData = sbData.nodes?.find(
-                        (n: any) => n.id === j.segmentId,
-                      );
-                      if (nodeData?.data?.imageUrl) {
+                      const imageUrl = job.result?.image_url || "";
+                      successIds.push(j.segmentId);
+                      if (imageUrl) {
                         setCanvasNodes((nds) =>
                           nds.map((n: any) =>
                             n.id === j.segmentId
@@ -3546,13 +3561,10 @@ export default function StoryboardCanvasPage() {
                                   ...n,
                                   data: {
                                     ...n.data,
-                                    imageUrl: nodeData.data.imageUrl,
+                                    imageUrl,
                                     status: "ready",
                                     isRendering: false,
                                     renderJobId: null,
-                                    versions: nodeData.data.versions || n.data?.versions,
-                                    currentVersionId: nodeData.data.currentVersionId || n.data?.currentVersionId,
-                                    approvedVersionId: nodeData.data.approvedVersionId || n.data?.approvedVersionId,
                                   },
                                 }
                               : n,
@@ -3561,7 +3573,7 @@ export default function StoryboardCanvasPage() {
                         setNodesVersion((v) => v + 1);
                       }
                     } else {
-                      showApiErrorModal(job.error || "图片生成失败", "image", "图片生成失败");
+                      failedItems.push({ segmentId: j.segmentId, error: job.error || "图片生成失败" });
                     }
                     resolve();
                   }
@@ -3574,6 +3586,7 @@ export default function StoryboardCanvasPage() {
                     next.delete(j.segmentId);
                     return next;
                   });
+                  failedItems.push({ segmentId: j.segmentId, error: "查询任务状态失败" });
                   resolve();
                 }
               }, 3000);
@@ -3581,7 +3594,36 @@ export default function StoryboardCanvasPage() {
         ),
       );
 
-      message.success(`批量生成完成: ${completed}/${renderList.length} 张构图图`);
+      const sbData = await getStoryboard(pid);
+      const backendNodes = sbData.nodes || [];
+      const backendById = new Map(backendNodes.map((n: any) => [n.id, n]));
+      setCanvasNodes((nds) =>
+        nds.map((n: any) => {
+          const fresh = backendById.get(n.id) as any;
+          return fresh ? { ...n, data: { ...n.data, ...fresh.data } } : n;
+        }),
+      );
+      setCanvasEdges(sbData.edges || canvasEdgesRef.current);
+      setNodesVersion((v) => v + 1);
+      if (successIds.length > 0) {
+        window.setTimeout(() => {
+          window.dispatchEvent(new CustomEvent("canvas-fit-nodes", { detail: { nodeIds: successIds } }));
+        }, 100);
+      }
+
+      if (failedItems.length > 0) {
+        message.warning(
+          `批量出图完成：成功 ${successIds.length} 张，失败 ${failedItems.length} 张（${failedItems.map((item) => item.segmentId).join("、")}）`,
+          10,
+        );
+        showApiErrorModal(
+          failedItems.map((item) => `${item.segmentId}: ${item.error}`).join("\n"),
+          "image",
+          "部分构图生成失败",
+        );
+      } else {
+        message.success(`批量出图完成：成功 ${successIds.length}/${renderList.length} 张，已自动定位到构图节点`);
+      }
     } catch (e: any) {
       if (!showApiErrorModal(e, "image", "批量生成请求失败")) {
         message.error(getApiErrorMessage(e) || "批量生成请求失败");

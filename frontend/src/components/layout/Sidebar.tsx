@@ -1,10 +1,10 @@
 import { type Dispatch, type SetStateAction, useEffect, useState } from "react";
 import { useNavigate, useParams, useLocation } from "react-router-dom";
-import { Layout, Menu, Button, Typography, Space, Tooltip } from "antd";
+import { Layout, Menu, Button, Typography, Space, Tooltip, Drawer, List, Tag, Spin, Empty } from "antd";
 import type { MenuProps } from "antd";
 import {
   PlusOutlined,
-  ProjectOutlined,
+  HomeOutlined,
   FileTextOutlined,
   PictureOutlined,
   FormOutlined,
@@ -12,12 +12,13 @@ import {
   SettingOutlined,
   MenuFoldOutlined,
   MenuUnfoldOutlined,
-  FolderOpenOutlined,
-  SwapOutlined,
+  HistoryOutlined,
+  RobotOutlined,
 } from "@ant-design/icons";
 import { useQuery } from "@tanstack/react-query";
-import { listProjects } from "../../api/client";
+import { listOperationLogs, listProjects, OperationLogItem } from "../../api/client";
 import SettingsModal from "./SettingsModal";
+import { useProjectStore } from "../../store/projectStore";
 
 const { Sider } = Layout;
 
@@ -32,6 +33,8 @@ export default function Sidebar({ collapsed, setCollapsed }: SidebarProps) {
   const location = useLocation();
   const [settingsOpen, setSettingsOpen] = useState(false);
   const [settingsInitialTab, setSettingsInitialTab] = useState("basic");
+  const [logsOpen, setLogsOpen] = useState(false);
+  const setAgentOpen = useProjectStore((s) => s.setAgentOpen);
 
   useEffect(() => {
     const handler = (event: Event) => {
@@ -56,30 +59,27 @@ export default function Sidebar({ collapsed, setCollapsed }: SidebarProps) {
     queryFn: listProjects,
   });
   const currentProject = pid ? projects.find((p) => p.id === pid) : null;
+  const { data: operationLogs = [], isLoading: logsLoading } = useQuery<OperationLogItem[]>({
+    queryKey: ["operation-logs"],
+    queryFn: () => listOperationLogs({ limit: 160 }),
+    enabled: logsOpen,
+  });
 
   // Determine active menu key
   const currentPage = pid
     ? location.pathname.split("/").pop() || "analyze"
     : "home";
 
-  const items: MenuProps["items"] = [
-    pid
-      ? {
-          key: "analyze",
-          icon: <FileTextOutlined />,
-          label: "剧本分析",
-          onClick: () => navigate(`/projects/${pid}/analyze`),
-        }
-      : {
-          key: "home",
-          icon: <ProjectOutlined />,
-          label: "项目列表",
-          onClick: () => navigate("/"),
-        },
-  ];
+  const items: MenuProps["items"] = [];
 
   if (pid) {
     items.push(
+      {
+        key: "analyze",
+        icon: <FileTextOutlined />,
+        label: "剧本分析",
+        onClick: () => navigate(`/projects/${pid}/analyze`),
+      },
       {
         key: "assets",
         icon: <PictureOutlined />,
@@ -109,7 +109,7 @@ export default function Sidebar({ collapsed, setCollapsed }: SidebarProps) {
       collapsed={collapsed}
       onCollapse={setCollapsed}
       trigger={null}
-      width={240}
+      width={168}
       collapsedWidth={56}
       style={{
         background: sidebarBg,
@@ -146,18 +146,22 @@ export default function Sidebar({ collapsed, setCollapsed }: SidebarProps) {
           </Tooltip>
         ) : (
           <>
-            <Typography.Text
-              strong
-              style={{
-                fontSize: 15,
-                background: "linear-gradient(135deg, #6c9fff, #8b7cf0)",
-                WebkitBackgroundClip: "text",
-                WebkitTextFillColor: "transparent",
-                letterSpacing: 1,
-              }}
-            >
-              动画制作 Agent
-            </Typography.Text>
+            <Tooltip title={currentProject?.name || "制作台"} placement="right">
+              <Typography.Text
+                strong
+                style={{
+                  display: "block",
+                  minWidth: 0,
+                  overflow: "hidden",
+                  textOverflow: "ellipsis",
+                  whiteSpace: "nowrap",
+                  fontSize: 14,
+                  color: "#dbeafe",
+                }}
+              >
+                {pid ? currentProject?.name || "当前项目" : "制作台"}
+              </Typography.Text>
+            </Tooltip>
             <Space size={4}>
               <Tooltip title="收起侧栏" placement="right">
                 <Button
@@ -176,94 +180,31 @@ export default function Sidebar({ collapsed, setCollapsed }: SidebarProps) {
         )}
       </div>
 
-      {/* ── Project switch / new project area ── */}
-      <div style={{ padding: collapsed ? "0 8px 10px" : "0 16px 14px", flexShrink: 0 }}>
-        {pid && !collapsed && (
-          <div
-            style={{
-              marginBottom: 10,
-              padding: "10px 12px",
-              borderRadius: 8,
-              background: "rgba(108,159,255,0.08)",
-              border: "1px solid rgba(108,159,255,0.18)",
-            }}
-          >
-            <Typography.Text style={{ display: "block", color: "var(--text-muted)", fontSize: 11, marginBottom: 4 }}>
-              当前项目
-            </Typography.Text>
-            <div style={{ display: "flex", alignItems: "center", gap: 6, width: "100%", minWidth: 0 }}>
-              <FolderOpenOutlined style={{ color: "#8bb4f8", flex: "0 0 auto" }} />
-              <Typography.Text
-                strong
-                title={currentProject?.name || pid}
-                style={{
-                  display: "block",
-                  color: "var(--text-primary)",
-                  flex: "1 1 auto",
-                  minWidth: 0,
-                  overflow: "hidden",
-                  textOverflow: "ellipsis",
-                  whiteSpace: "nowrap",
-                }}
-              >
-                {currentProject?.name || "当前项目"}
-              </Typography.Text>
-            </div>
-          </div>
-        )}
-
-        {pid && collapsed && (
-          <Tooltip title={currentProject?.name || "当前项目"} placement="right">
+      {/* ── 高频项目动作：回项目列表 / 新建项目 ── */}
+      <div style={{ padding: collapsed ? "0 8px 10px" : "0 10px 12px", flexShrink: 0 }}>
+        <Space direction={collapsed ? "vertical" : "horizontal"} size={8} style={{ width: "100%", justifyContent: "center" }}>
+          <Tooltip title="项目主页" placement="right">
             <Button
-              icon={<FolderOpenOutlined />}
-              block
-              onClick={() => setCollapsed(false)}
-              style={{ marginBottom: 8 }}
+              aria-label="项目主页"
+              icon={<HomeOutlined />}
+              type={currentPage === "home" ? "primary" : "text"}
+              onClick={() => navigate("/")}
+              style={{
+                width: collapsed ? 40 : 44,
+                color: currentPage === "home" ? undefined : "#8bb4f8",
+              }}
             />
           </Tooltip>
-        )}
-
-        {pid && (
-          collapsed ? (
-            <Tooltip title="切换项目" placement="right">
-              <Button
-                icon={<SwapOutlined />}
-                block
-                onClick={() => navigate("/")}
-                style={{ marginBottom: 8 }}
-              />
-            </Tooltip>
-          ) : (
-            <Button
-              icon={<SwapOutlined />}
-              block
-              onClick={() => navigate("/")}
-              style={{ marginBottom: 8 }}
-            >
-              切换项目
-            </Button>
-          )
-        )}
-
-        {collapsed ? (
           <Tooltip title="新建项目" placement="right">
             <Button
-              type="primary"
+              aria-label="新建项目"
+              type="text"
               icon={<PlusOutlined />}
-              block
               onClick={() => navigate("/projects/new")}
+              style={{ width: collapsed ? 40 : 44, color: "#8bb4f8" }}
             />
           </Tooltip>
-        ) : (
-          <Button
-            type="primary"
-            icon={<PlusOutlined />}
-            block
-            onClick={() => navigate("/projects/new")}
-          >
-            新建项目
-          </Button>
-        )}
+        </Space>
       </div>
 
       {/* ── Navigation menu ── */}
@@ -280,7 +221,7 @@ export default function Sidebar({ collapsed, setCollapsed }: SidebarProps) {
         }}
       />
 
-      {/* ── Bottom tools: settings should stay visible even when there are many project items. ── */}
+      {/* ── Bottom tools: 日志和设置属于排障/配置，高频但不打断主流程。 ── */}
       <div
         style={{
           padding: collapsed ? "8px" : "10px 14px",
@@ -288,39 +229,108 @@ export default function Sidebar({ collapsed, setCollapsed }: SidebarProps) {
           flexShrink: 0,
         }}
       >
-        {collapsed ? (
+        <Space direction="vertical" size={6} style={{ width: "100%" }}>
+          {pid && (
+            <Tooltip title="AI 导演助手" placement="right">
+              <Button
+                type="text"
+                block
+                aria-label="AI 导演助手"
+                icon={<RobotOutlined />}
+                onClick={() => setAgentOpen(true)}
+                style={{
+                  color: "#8bb4f8",
+                  justifyContent: collapsed ? "center" : "flex-start",
+                }}
+              >
+                {collapsed ? null : "助手"}
+              </Button>
+            </Tooltip>
+          )}
+          <Tooltip title="操作日志" placement="right">
+            <Button
+              type="text"
+              block
+              aria-label="操作日志"
+              icon={<HistoryOutlined />}
+              onClick={() => setLogsOpen(true)}
+              style={{
+                color: "#8bb4f8",
+                justifyContent: collapsed ? "center" : "flex-start",
+              }}
+            >
+              {collapsed ? null : "日志"}
+            </Button>
+          </Tooltip>
           <Tooltip title="设置" placement="right">
             <Button
               type="text"
               block
+              aria-label="设置"
               icon={<SettingOutlined />}
               onClick={() => {
                 setSettingsInitialTab("basic");
                 setSettingsOpen(true);
               }}
-              style={{ color: "#8bb4f8" }}
-            />
+              style={{
+                color: "#8bb4f8",
+                justifyContent: collapsed ? "center" : "flex-start",
+              }}
+            >
+              {collapsed ? null : "设置"}
+            </Button>
           </Tooltip>
-        ) : (
-          <Button
-            type="text"
-            block
-            icon={<SettingOutlined />}
-            onClick={() => {
-              setSettingsInitialTab("basic");
-              setSettingsOpen(true);
-            }}
-            style={{
-              color: "#8bb4f8",
-              justifyContent: "flex-start",
-            }}
-          >
-            设置
-          </Button>
-        )}
+        </Space>
       </div>
 
       <SettingsModal open={settingsOpen} onClose={() => setSettingsOpen(false)} initialTab={settingsInitialTab} />
+      <Drawer
+        title="操作日志"
+        open={logsOpen}
+        onClose={() => setLogsOpen(false)}
+        width={680}
+      >
+        {logsLoading ? (
+          <Spin style={{ display: "block", margin: "48px auto" }} />
+        ) : operationLogs.length === 0 ? (
+          <Empty description="暂无操作日志" />
+        ) : (
+          <List
+            dataSource={operationLogs}
+            renderItem={(log) => {
+              const color = log.status === "failed" ? "red" : log.status === "warning" ? "orange" : log.status === "running" ? "blue" : "green";
+              return (
+                <List.Item>
+                  <List.Item.Meta
+                    title={
+                      <Space wrap size={6}>
+                        <Tag color={color} style={{ margin: 0 }}>{log.status}</Tag>
+                        <Typography.Text strong>{log.message || log.action}</Typography.Text>
+                      </Space>
+                    }
+                    description={
+                      <Space direction="vertical" size={4} style={{ width: "100%" }}>
+                        <Typography.Text type="secondary">
+                          {new Date(log.created_at).toLocaleString()} · {log.action}
+                          {log.project_id ? ` · ${log.project_id}` : ""}
+                        </Typography.Text>
+                        {log.detail && Object.keys(log.detail).length > 0 && (
+                          <Typography.Text
+                            type="secondary"
+                            style={{ fontSize: 12, wordBreak: "break-all" }}
+                          >
+                            {JSON.stringify(log.detail)}
+                          </Typography.Text>
+                        )}
+                      </Space>
+                    }
+                  />
+                </List.Item>
+              );
+            }}
+          />
+        )}
+      </Drawer>
     </Sider>
   );
 }

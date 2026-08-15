@@ -796,6 +796,43 @@ def get_job(job_id: str, db: Session = Depends(get_db)) -> JobResponse:
     )
 
 
+@router.post("/jobs/{job_id}/cancel")
+def cancel_job(job_id: str, db: Session = Depends(get_db)):
+    """取消长任务。
+
+    中文说明：外部大模型请求一旦发出，通常不能被本地立即强杀；
+    这里把任务标记为 canceled，后台任务返回后会检查这个状态，不再保存成功结果。
+    """
+    job = db.query(Job).filter_by(id=job_id).first()
+    if not job:
+        raise HTTPException(404, "任务不存在")
+    if job.status in {"success", "failed", "canceled"}:
+        return {"ok": True, "job_id": job.id, "status": job.status}
+    job.status = "canceled"
+    job.error = "用户取消任务"
+    try:
+        result = json.loads(job.result) if job.result else {}
+    except (json.JSONDecodeError, TypeError):
+        result = {}
+    result.update({"stage": "canceled", "message": "用户已取消任务"})
+    job.result = json.dumps(result, ensure_ascii=False)
+    add_operation_log(
+        db,
+        project_id=job.project_id,
+        action="job.cancel",
+        status="warning",
+        message=f"取消任务：{job.kind}",
+        detail={"job_id": job.id, "kind": job.kind},
+    )
+    db.commit()
+    return {"ok": True, "job_id": job.id, "status": job.status}
+
+
+def _is_job_canceled(db: Session, job_id: str) -> bool:
+    job = db.query(Job).filter_by(id=job_id).first()
+    return bool(job and job.status == "canceled")
+
+
 async def _run_analysis(pid: str, job_id: str, script_text: str):
     """后台执行剧本分析。"""
     from ..database import SessionLocal
@@ -808,6 +845,8 @@ async def _run_analysis(pid: str, job_id: str, script_text: str):
         db.commit()
 
         # 单段时长上限：与校验器保持一致（Seedance 2.5 → 30s，其余 → 15s）
+        if _is_job_canceled(db, job_id):
+            return
         project = db.query(Project).filter_by(id=pid).first()
         target_model = (project.target_model or "") if project else ""
         hard_max = 30 if "2.5" in target_model else 15
@@ -867,6 +906,8 @@ async def _run_analysis(pid: str, job_id: str, script_text: str):
         ]
 
         result_text = await llm_client.chat(messages, max_tokens=16384, reasoning_effort="low")
+        if _is_job_canceled(db, job_id):
+            return
 
         # 更新 job — 正在解析
         job = db.query(Job).filter_by(id=job_id).first()
@@ -924,6 +965,8 @@ async def _run_analysis(pid: str, job_id: str, script_text: str):
         # 用完整 episode 结构校验，避免扁平 AI 返回导致模型版本/总阐述读取错误。
         from ..validators import preproduction_errors
         errors = preproduction_errors(validation_payload, script_text)
+        if _is_job_canceled(db, job_id):
+            return
 
         # 保存结果
         if doc:
@@ -945,7 +988,7 @@ async def _run_analysis(pid: str, job_id: str, script_text: str):
     except Exception as e:
         try:
             job2 = db.query(Job).filter_by(id=job_id).first()
-            if job2:
+            if job2 and job2.status != "canceled":
                 job2.status = "failed"
                 job2.error = str(e)
                 job2.result = json.dumps({"stage": "error", "error": str(e)}, ensure_ascii=False)
@@ -1085,6 +1128,8 @@ async def _run_prompt_generation(pid: str, job_id: str, episode_data: dict):
         db.commit()
 
         # ── 一次调用 Kimi，输出全部段落 ──
+        if _is_job_canceled(db, job_id):
+            return
         messages = _build_batch_multimodal_prompt(
             skill_text=skill_text,
             full_script=full_script,
@@ -1102,6 +1147,8 @@ async def _run_prompt_generation(pid: str, job_id: str, episode_data: dict):
             logger.warning("批量多模态提示词生成失败，降级为纯文本资产说明生成: %s", e)
             fallback_text_only = True
             raw = await llm_client.chat(_messages_without_images(messages), max_tokens=16384, reasoning_effort="low")
+        if _is_job_canceled(db, job_id):
+            return
         cleaned = _clean_prompt_output(raw)
 
         # 检测思考泄漏 → 重试
@@ -1113,6 +1160,8 @@ async def _run_prompt_generation(pid: str, job_id: str, episode_data: dict):
             ]
             raw2 = await llm_client.chat(strict_messages, max_tokens=16384, reasoning_effort="low")
             cleaned = _clean_prompt_output(raw2)
+            if _is_job_canceled(db, job_id):
+                return
 
         # ── 解析分隔标记，拆分为各段 ──
         parsed = _parse_batch_output(cleaned, segments)
@@ -1150,6 +1199,8 @@ async def _run_prompt_generation(pid: str, job_id: str, episode_data: dict):
 
         skipped = [p for p in results if p.get("_skipped")]
         ok_count = len(results) - len(skipped)
+        if _is_job_canceled(db, job_id):
+            return
         job = db.query(Job).filter_by(id=job_id).first()
         if job:
             job.status = "success"
@@ -1163,7 +1214,7 @@ async def _run_prompt_generation(pid: str, job_id: str, episode_data: dict):
     except Exception as e:
         try:
             job2 = db.query(Job).filter_by(id=job_id).first()
-            if job2:
+            if job2 and job2.status != "canceled":
                 job2.status = "failed"
                 job2.error = str(e)
                 job2.result = json.dumps({"stage": "error", "error": str(e)}, ensure_ascii=False)

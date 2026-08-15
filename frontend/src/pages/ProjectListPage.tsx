@@ -1,7 +1,7 @@
 import { useState } from "react";
 import { useNavigate } from "react-router-dom";
-import { Card, Button, Typography, Popconfirm, App, Empty, Tag, Spin, Modal, Input, Drawer, List, Space, Tooltip } from "antd";
-import { PlusOutlined, DeleteOutlined, EditOutlined, FolderOpenOutlined, HistoryOutlined, RollbackOutlined } from "@ant-design/icons";
+import { Card, Button, Typography, Popconfirm, App, Empty, Spin, Modal, Input, Drawer, List, Space, Tooltip } from "antd";
+import { PlusOutlined, DeleteOutlined, EditOutlined, FolderOpenOutlined, RollbackOutlined } from "@ant-design/icons";
 import { useQuery, useQueryClient } from "@tanstack/react-query";
 import {
   listProjects,
@@ -9,19 +9,10 @@ import {
   updateProject,
   listDeletedProjects,
   restoreProject,
-  listOperationLogs,
   ProjectItem,
-  OperationLogItem,
 } from "../api/client";
 import { resolveUrl } from "../api/utils";
 import PageHeader from "../components/layout/PageHeader";
-
-const MODEL_COLORS: Record<string, string> = {
-  "Seedance 2.0": "#6c9fff",
-  "Seedance 2.5": "#8b7cf0",
-  "Kling 1.6": "#f4b847",
-  "可灵 2.0": "#4ecf8b",
-};
 
 function formatDate(value: string) {
   if (!value) return "未知时间";
@@ -38,7 +29,6 @@ export default function ProjectListPage() {
   const [renameValue, setRenameValue] = useState("");
   const [renaming, setRenaming] = useState(false);
   const [trashOpen, setTrashOpen] = useState(false);
-  const [logsOpen, setLogsOpen] = useState(false);
   const [restoringId, setRestoringId] = useState("");
 
   const { data: projects = [], isLoading } = useQuery<ProjectItem[]>({
@@ -50,12 +40,6 @@ export default function ProjectListPage() {
     queryKey: ["projects", "trash"],
     queryFn: listDeletedProjects,
     enabled: trashOpen,
-  });
-
-  const { data: operationLogs = [], isLoading: logsLoading } = useQuery<OperationLogItem[]>({
-    queryKey: ["operation-logs"],
-    queryFn: () => listOperationLogs({ limit: 160 }),
-    enabled: logsOpen,
   });
 
   const handleDelete = async (id: string) => {
@@ -114,11 +98,6 @@ export default function ProjectListPage() {
         subtitle="选择项目继续制作"
         extra={
           <Space size={8}>
-            <Tooltip title="查看最近操作和错误线索">
-              <Button icon={<HistoryOutlined />} onClick={() => setLogsOpen(true)}>
-                操作日志
-              </Button>
-            </Tooltip>
             <Tooltip title="查看已删除项目，可恢复">
               <Button icon={<DeleteOutlined />} onClick={() => setTrashOpen(true)}>
                 回收站
@@ -154,7 +133,6 @@ export default function ProjectListPage() {
           }}
         >
           {projects.map((p) => {
-            const modelColor = MODEL_COLORS[p.target_model] || "#6c9fff";
             const thumbnailUrl = p.thumbnail_url ? resolveUrl(p.thumbnail_url, p.id) : "";
             return (
           <Card
@@ -169,7 +147,7 @@ export default function ProjectListPage() {
               style={{
                 position: "relative",
                 aspectRatio: "16 / 9",
-                background: `linear-gradient(135deg, rgba(15,19,27,0.98), ${modelColor}33)`,
+                background: "linear-gradient(135deg, rgba(15,19,27,0.98), rgba(35,45,59,0.72))",
                 borderBottom: "1px solid var(--border-default)",
                 display: "flex",
                 alignItems: "center",
@@ -184,7 +162,7 @@ export default function ProjectListPage() {
                   style={{ width: "100%", height: "100%", objectFit: "cover" }}
                 />
               ) : (
-                <FolderOpenOutlined style={{ fontSize: 28, color: modelColor, opacity: 0.9 }} />
+                <FolderOpenOutlined style={{ fontSize: 28, color: "var(--text-muted)", opacity: 0.9 }} />
               )}
               {thumbnailUrl && (
                 <div
@@ -256,13 +234,7 @@ export default function ProjectListPage() {
               >
                   {p.name}
               </Typography.Text>
-              <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 8 }}>
-                <Tag
-                  color={modelColor}
-                  style={{ margin: 0, fontSize: 10, maxWidth: 92, overflow: "hidden", textOverflow: "ellipsis" }}
-                >
-                  {p.target_model}
-                </Tag>
+              <div style={{ display: "flex", alignItems: "center", justifyContent: "flex-start" }}>
                 <Typography.Text style={{ fontSize: 11, color: "var(--text-muted)", whiteSpace: "nowrap" }}>
                   {formatDate(p.created_at)}
                 </Typography.Text>
@@ -333,54 +305,6 @@ export default function ProjectListPage() {
                 />
               </List.Item>
             )}
-          />
-        )}
-      </Drawer>
-
-      <Drawer
-        title="操作日志"
-        open={logsOpen}
-        onClose={() => setLogsOpen(false)}
-        width={680}
-      >
-        {logsLoading ? (
-          <Spin style={{ display: "block", margin: "48px auto" }} />
-        ) : operationLogs.length === 0 ? (
-          <Empty description="暂无操作日志" />
-        ) : (
-          <List
-            dataSource={operationLogs}
-            renderItem={(log) => {
-              const color = log.status === "failed" ? "red" : log.status === "warning" ? "orange" : log.status === "running" ? "blue" : "green";
-              return (
-                <List.Item>
-                  <List.Item.Meta
-                    title={
-                      <Space wrap size={6}>
-                        <Tag color={color} style={{ margin: 0 }}>{log.status}</Tag>
-                        <Typography.Text strong>{log.message || log.action}</Typography.Text>
-                      </Space>
-                    }
-                    description={
-                      <Space direction="vertical" size={4} style={{ width: "100%" }}>
-                        <Typography.Text type="secondary">
-                          {new Date(log.created_at).toLocaleString()} · {log.action}
-                          {log.project_id ? ` · ${log.project_id}` : ""}
-                        </Typography.Text>
-                        {log.detail && Object.keys(log.detail).length > 0 && (
-                          <Typography.Text
-                            type="secondary"
-                            style={{ fontSize: 12, wordBreak: "break-all" }}
-                          >
-                            {JSON.stringify(log.detail)}
-                          </Typography.Text>
-                        )}
-                      </Space>
-                    }
-                  />
-                </List.Item>
-              );
-            }}
           />
         )}
       </Drawer>

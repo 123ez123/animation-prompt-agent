@@ -647,6 +647,7 @@ async def _generate_asset_image_now(pid: str, aid: str, body: dict, db: Session,
     state_changes = str(asset.get("state_changes", "")).strip()
 
     custom_prompt = (body.get("prompt") or "").strip()
+    print(f"[资产生成] {aid} body.prompt={custom_prompt[:60]!r}", flush=True)
 
     if custom_prompt:
         # 用户手动编辑了提示词 → 跳过 LLM，直发 Runninghub
@@ -779,6 +780,8 @@ async def _generate_asset_image_now(pid: str, aid: str, body: dict, db: Session,
         if not image_prompt:
             raise HTTPException(500, "LLM 未返回有效提示词,请重试")
 
+    # 保存用户/LLM 的核心提示词（不含固定硬约束），下次编辑时展示这个，而不是带固定规则的长文本
+    prompt_core = image_prompt.strip()
     image_prompt = _soften_image_safety_terms(image_prompt)
     fixed_negative_rules = (
         "\n\n固定硬约束：画面绝对无文字、无标签、无标题、无编号、无水印、无签名、无UI、无标尺、无箭头、无说明线、无注释框。"
@@ -895,7 +898,7 @@ async def _generate_asset_image_now(pid: str, aid: str, body: dict, db: Session,
             "path": image_url,
             "status": "ready",
             "original_filename": f"{asset_name}.png",
-            "gen_prompt": final_prompt,
+            "gen_prompt": prompt_core,
             "generation_status": "ready",
             "generation_error": "",
         })

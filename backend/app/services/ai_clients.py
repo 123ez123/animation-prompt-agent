@@ -236,8 +236,10 @@ class ImageGenClient:
             "Content-Type": "application/json",
         }
         url = f"{self.base_url}/openapi/v2/{endpoint}"
-        async with httpx.AsyncClient(timeout=30) as client:
+        # write 超时放大：图生图会传 base64 参考图，body 大，默认 5s 写超时会 WriteTimeout
+        async with httpx.AsyncClient(timeout=httpx.Timeout(connect=15, read=120, write=120, pool=15)) as client:
             resp = await client.post(url, headers=headers, json=payload)
+            print(f"[submit_task] {endpoint} status={resp.status_code} body={resp.text[:200]}", flush=True)
             if resp.status_code >= 400:
                 detail = resp.text[:500]
                 raise RuntimeError(f"Runninghub API 返回 {resp.status_code}: {detail}")

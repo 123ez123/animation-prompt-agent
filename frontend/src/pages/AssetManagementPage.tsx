@@ -123,9 +123,16 @@ export default function AssetManagementPage() {
         listAssets(pid),
       ]);
       setProject(proj);
-      setEpisodeData(doc.data || {});
+      const epData = doc.data || {};
+      setEpisodeData(epData);
       setDocVersion(doc.version || 0);
       setAssets(asts);
+      setOverviewText(epData?.episode?.director_overview || "");
+      const dirMap: Record<string, string> = {};
+      for (const s of epData?.segments || []) {
+        if (s.segment_id) dirMap[s.segment_id] = s.director_description || "";
+      }
+      setSegDirectorMap(dirMap);
     } catch {}
     setLoading(false);
   }, [pid]);
@@ -192,6 +199,8 @@ export default function AssetManagementPage() {
   const [createSampleText, setCreateSampleText] = useState("");
   const [createSegmentIds, setCreateSegmentIds] = useState<string[]>([]);
   const [batchGenerating, setBatchGenerating] = useState(false);
+  const [overviewText, setOverviewText] = useState("");
+  const [segDirectorMap, setSegDirectorMap] = useState<Record<string, string>>({});
 
   const openEditor = (asset: AssetItem) => {
     setViewAsset(asset);
@@ -483,6 +492,13 @@ export default function AssetManagementPage() {
     if (!pid || !episodeData) return;
     setSaving(true);
     const data = { ...episodeData };
+    // 保存导演阐述编辑（整集 + 每段），后续 AI 按最新执行
+    data.episode = { ...(data.episode || {}), director_overview: overviewText };
+    data.segments = (data.segments || []).map((s: any) =>
+      s.segment_id && segDirectorMap[s.segment_id] !== undefined
+        ? { ...s, director_description: segDirectorMap[s.segment_id] }
+        : s,
+    );
     data.assets = assets.map((a) => ({
       ...a,
       id: a.id,
@@ -917,23 +933,14 @@ export default function AssetManagementPage() {
         title="整集导演总阐述"
         style={{ marginBottom: 14, border: "1px solid var(--border-default)", background: "var(--bg-card)" }}
       >
-        <div
-          className="director-content"
-          style={{
-            padding: 12,
-            background: "var(--bg-input)",
-            borderRadius: "var(--radius-sm)",
-            minHeight: 100,
-            fontSize: 14,
-            lineHeight: 1.8,
-            color: "var(--text-primary)",
-            whiteSpace: "pre-wrap",
-            wordBreak: "break-word",
-            border: "1px solid var(--border-default)",
-          }}
-        >
-          {overview || <span style={{ color: "var(--text-muted)" }}>暂无导演总阐述</span>}
-        </div>
+        <ExpandableTextArea
+          value={overviewText}
+          onChange={(e) => setOverviewText(e.target.value)}
+          rows={6}
+          expandTitle="放大编辑导演总阐述"
+          placeholder="整集导演总阐述（可编辑，保存后 AI 会按最新执行）..."
+          style={{ fontSize: 14, lineHeight: 1.8 }}
+        />
       </Card>
       {segments.map((seg: any) => (
         <Card
@@ -964,18 +971,14 @@ export default function AssetManagementPage() {
             </div>
             <div>
               <Typography.Text strong>导演阐述</Typography.Text>
-              <div
-                className="director-content"
-                style={{
-                  padding: 10, background: "var(--bg-input)",
-                  borderRadius: "var(--radius-sm)", marginTop: 4,
-                  fontSize: 13, lineHeight: 1.8, color: "var(--text-primary)",
-                  minHeight: 100, whiteSpace: "pre-wrap", wordBreak: "break-word",
-                  border: "1px solid var(--border-default)",
-                }}
-              >
-                {seg.director_description || <span style={{ color: "var(--text-muted)" }}>暂无导演阐述</span>}
-              </div>
+              <ExpandableTextArea
+                value={segDirectorMap[seg.segment_id] || ""}
+                onChange={(e) => setSegDirectorMap((prev) => ({ ...prev, [seg.segment_id]: e.target.value }))}
+                rows={5}
+                expandTitle="放大编辑导演阐述"
+                placeholder="本段导演阐述（可编辑，保存后 AI 会按最新执行）..."
+                style={{ marginTop: 4, fontSize: 13, lineHeight: 1.8 }}
+              />
             </div>
           </div>
         </Card>

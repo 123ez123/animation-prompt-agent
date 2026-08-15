@@ -369,19 +369,14 @@ def _asset_to_data_uri(pid: str, asset_rel_path: str) -> str | None:
         import io
         img = Image.open(full_path)
         w, h = img.size
-        if max(w, h) > 2048:
-            ratio = 2048 / max(w, h)
+        # 参考图压缩到 1024px + JPEG 70：图生图 body 是 base64，5 张 2K 原图约 24MB 会上传超时
+        if max(w, h) > 1024:
+            ratio = 1024 / max(w, h)
             img = img.resize((int(w * ratio), int(h * ratio)), Image.LANCZOS)
-        if img.mode in ("RGBA", "P", "LA"):
-            img = img.convert("RGBA")
-            buf = io.BytesIO()
-            img.save(buf, format="PNG", optimize=True)
-            return f"data:image/png;base64,{base64.b64encode(buf.getvalue()).decode()}"
-        else:
-            img = img.convert("RGB")
-            buf = io.BytesIO()
-            img.save(buf, format="JPEG", quality=85, optimize=True)
-            return f"data:image/jpeg;base64,{base64.b64encode(buf.getvalue()).decode()}"
+        img = img.convert("RGB")
+        buf = io.BytesIO()
+        img.save(buf, format="JPEG", quality=70, optimize=True)
+        return f"data:image/jpeg;base64,{base64.b64encode(buf.getvalue()).decode()}"
     except Exception:
         ext = full_path.suffix.lower()
         mime = _MIME_MAP.get(ext, "image/png")
@@ -419,13 +414,13 @@ def _local_file_to_data_uri(pid: str, url: str, allowed_prefix: str = "") -> str
 
 def _strip_auto_reference_text(prompt: str) -> str:
     """清理旧的自动素材引用，避免残留编号和当前画布连线重新编号冲突。"""
-    cleaned = re.sub(r'^@(?:image|voice|图)\d+[：:].*(?:\n|$)', '', prompt or '', flags=re.MULTILINE)
+    cleaned = re.sub(r'^@(?:audio|voice|image|图)\d+[^\n]*(?:\n|$)', '', prompt or '', flags=re.MULTILINE | re.IGNORECASE)
     cleaned = re.sub(r'^@资产[：:].*(?:\n|$)', '', cleaned, flags=re.MULTILINE)
     cleaned = re.sub(
-        r'当前参考素材\s*\n(?:^@(?:image|voice|图)\d+[：:].*(?:\n|$)|^@资产[：:].*(?:\n|$))+',
+        r'当前参考素材\s*\n(?:^@(?:audio|voice|image|图)\d+[^\n]*(?:\n|$)|^@资产[：:].*(?:\n|$))+',
         '',
         cleaned,
-        flags=re.MULTILINE,
+        flags=re.MULTILINE | re.IGNORECASE,
     )
     cleaned = re.sub(r'^当前参考素材\s*$', '', cleaned, flags=re.MULTILINE)
     return re.sub(r'\n{3,}', '\n\n', cleaned).strip()
@@ -452,7 +447,11 @@ def _build_video_content(pid: str, prompt: str, reference_media: list[dict]) -> 
                 stats["skipped"] += 1
                 continue
             voice_count += 1
-            ref_lines.append(f"@voice{voice_count}：{role or '角色音色参考'} — {name}")
+            # 明确告诉 Seedance：这是谁的角色音色，用这个音色给该角色配音（对白/旁白都用它）
+            ref_lines.append(
+                f"@Audio{voice_count} 是「{name}」的角色音色参考。"
+                f"请用这个音色给该角色配音，对白和旁白都用这个音色，不要生成其他人的声音。"
+            )
             content.append({"type": "audio_url", "audio_url": {"url": uri}, "role": "reference_audio"})
             stats["audio"] += 1
         else:
@@ -754,14 +753,16 @@ Style: 3D anime cinematic keyframe, 16:9 widescreen, cinematic lighting, rich co
 
         db.commit()
     except Exception as e:
+        err_text = (str(e) or repr(e) or type(e).__name__)[:500]
+        print(f"[构图失败] {segment_id}: type={type(e).__name__} str={str(e)!r} repr={repr(e)[:300]}", flush=True)
         try:
             job = db.query(Job).filter_by(id=job_id).first()
             if job:
                 job.status = "failed"
-                job.error = str(e)[:500]
+                job.error = err_text
                 job.result = json.dumps({
                     "stage": "error", "segment_id": segment_id,
-                    "error": str(e)[:500],
+                    "error": err_text,
                 }, ensure_ascii=False)
             add_operation_log(
                 db,
@@ -769,7 +770,7 @@ Style: 3D anime cinematic keyframe, 16:9 widescreen, cinematic lighting, rich co
                 action="storyboard.render.failed",
                 status="failed",
                 message=f"构图生成失败：{segment_id}",
-                detail={"segment_id": segment_id, "job_id": job_id, "error": str(e)[:500]},
+                detail={"segment_id": segment_id, "job_id": job_id, "error": err_text},
             )
             db.commit()
         except Exception:

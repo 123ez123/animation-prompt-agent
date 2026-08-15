@@ -436,10 +436,24 @@ export default function AssetManagementPage() {
     setBatchGenerating(true);
     try {
       const res = await batchGenerateAssets(pid);
+      // 本地标记待生成资产为 generating，卡片立即显示毛玻璃动画
+      if (res.todo?.length) {
+        const todoSet = new Set(res.todo);
+        setAssets((prev) => prev.map((a) =>
+          todoSet.has(a.id) ? { ...a, generation_status: "generating", generation_error: "", renderJobId: res.job_id } : a,
+        ));
+      }
       message.success(`已提交批量生成，共 ${res.total} 个资产待生成`);
       const pollBatch = setInterval(async () => {
         try {
           const job = await getJob(res.job_id);
+          // 实时拉取资产状态，让每个资产生成完立即显示「成功/失败」
+          try {
+            const asts = await listAssets(pid);
+            setAssets(asts);
+          } catch {
+            // 拉取失败不打断轮询
+          }
           if (job.status === "success" || job.status === "failed") {
             clearInterval(pollBatch);
             setBatchGenerating(false);

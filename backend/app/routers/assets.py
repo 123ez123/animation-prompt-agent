@@ -854,7 +854,14 @@ async def _generate_asset_image_now(pid: str, aid: str, body: dict, db: Session,
         raise HTTPException(500, f"图片生成失败: {e}")
 
     if result.get("status") != "SUCCESS":
-        raise HTTPException(500, f"图片生成失败: {result.get('errorMessage', '未知错误')}")
+        reason = (
+            result.get("failedReason")
+            or result.get("errorMessage")
+            or result.get("errorMsg")
+            or result.get("message")
+            or f"状态={result.get('status')}"
+        )
+        raise HTTPException(500, f"图片生成失败: {reason}")
 
     # 下载图片 → 保存
     urls = [r.get("url") for r in result.get("results", []) if r.get("url")]
@@ -1078,6 +1085,25 @@ async def batch_generate_assets(pid: str, db: Session = Depends(get_db)):
         "total": len(todo),
     }, ensure_ascii=False)
     db.add(job)
+
+    # 标记待生成资产为 generating，前端卡片立即显示毛玻璃动画，切页回来也能恢复轮询
+    todo_set = set(todo)
+    lock = _get_project_write_lock(pid)
+    with lock:
+        doc = db.query(Document).filter_by(project_id=pid, kind="episode").first()
+        if doc:
+            db.refresh(doc)
+            data2 = json.loads(doc.data)
+            for a in data2.get("assets", []):
+                if a.get("id") in todo_set:
+                    a["generation_status"] = "generating"
+                    a["generation_error"] = ""
+                    a["renderJobId"] = job_id
+                    a["generation_started_at"] = datetime.now().isoformat(timespec="seconds")
+            doc.data = json.dumps(data2, ensure_ascii=False)
+            doc.version = doc.version + 1
+            doc.updated_at = datetime.now().isoformat(timespec="seconds")
+
     add_operation_log(
         db,
         project_id=pid,
@@ -1113,6 +1139,17 @@ async def _run_batch_generate(pid: str, job_id: str):
                 return {"asset_id": aid, "status": "succeeded", "error": ""}
             except Exception as exc:
                 detail = getattr(exc, "detail", None) or str(exc) or "生成失败"
+                def _mark_failed(a: dict) -> None:
+                    if a.get("renderJobId") == job_id:
+                        a.update({
+                            "generation_status": "failed",
+                            "generation_error": str(detail),
+                            "renderJobId": "",
+                        })
+                try:
+                    _atomic_asset_update(pid, aid, _mark_failed, s)
+                except Exception:
+                    s.rollback()
                 return {"asset_id": aid, "status": "failed", "error": str(detail)[:300]}
             finally:
                 s.close()

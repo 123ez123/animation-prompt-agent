@@ -2872,11 +2872,22 @@ export default function StoryboardCanvasPage() {
       if (hasSavedPositions && sbData.nodes?.length) {
         const existingIds = new Set(sbData.nodes.map((n: any) => n.id));
         // Restore saved nodes, enriching segment nodes with assetChips + latest prompt
+        const seenAssetIds = new Set<string>();
+        const assetColumnX: Record<string, number> = { sound: 0, location: 230, character: 460, prop: 690, vehicle: 690, other: 690 };
+        const assetColumnY: Record<string, number> = {};
+        const nextAssetPos = (kind?: string) => {
+          const key = ["sound", "location", "character", "prop", "vehicle"].includes(kind || "") ? (kind as string) : "other";
+          const y = assetColumnY[key] ?? 0;
+          assetColumnY[key] = y + ASSET_H + 36;
+          return { x: assetColumnX[key] ?? 690, y };
+        };
         nodesToSet = sbData.nodes.map((n: any) => {
           const nodeType = n.type || "storyboardNode";
           // Asset node
           if (nodeType === "assetNode") {
             const aid = n.data?.assetId || n.id.replace("asset-", "");
+            if (seenAssetIds.has(aid)) return null; // 去重：同一资产被多分段引用时只保留一个节点
+            seenAssetIds.add(aid);
             const latestAsset = assetMap.get(aid);
             return {
               id: n.id,
@@ -2969,7 +2980,7 @@ export default function StoryboardCanvasPage() {
               })),
             },
           };
-        });
+        }).filter((n: any) => n !== null);
         // Add new segment nodes
         for (const f of frameList) {
           if (!existingIds.has(f.segmentId)) {
@@ -2996,19 +3007,15 @@ export default function StoryboardCanvasPage() {
           }
         }
         // Add new asset nodes (not in saved data)
-        const allSavedIds = new Set(sbData.nodes.map((n: any) => n.id));
         for (const [segId, assets] of segAssets) {
           for (const a of assets) {
             const assetNodeId = `asset-${a.id}`;
-            if (!allSavedIds.has(assetNodeId)) {
-              // Position near the segment
-              const segNode = nodesToSet.find((n) => n.id === segId);
-              const px = segNode ? segNode.position.x : nodesToSet.length * 320;
-              const py = segNode ? segNode.position.y - ASSET_H - 40 : -200;
+            if (!seenAssetIds.has(a.id)) {
+              seenAssetIds.add(a.id);
               nodesToSet.push({
                 id: assetNodeId,
                 type: "assetNode",
-                position: { x: px, y: py },
+                position: nextAssetPos(a.kind),
                 draggable: true,
                 data: {
                   assetId: a.id,
@@ -3084,6 +3091,47 @@ export default function StoryboardCanvasPage() {
                   width: 14,
                   height: 14,
                 },
+              });
+            }
+          }
+        }
+        // Add missing segment→video and asset→video edges
+        const existingEdgeKeys = new Set(edgesToSet.map((e: any) => `${e.source}->${e.target}`));
+        const videoNodes = nodesToSet.filter((n: any) => n.type === "videoNode");
+        for (const vn of videoNodes) {
+          const rawSeg = (vn.data as any)?.segmentId || vn.id;
+          const segId = String(rawSeg).replace(/^(vid|video)-/, "");
+          const segNode = nodesToSet.find((n: any) =>
+            n.type === "storyboardNode" && ((n.data as any)?.segmentId === segId || n.id === segId || (n.data as any)?.segmentId === rawSeg),
+          );
+          if (!segNode) continue;
+          // segment → video
+          const segVideoKey = `${segNode.id}->${vn.id}`;
+          if (!existingEdgeKeys.has(segVideoKey)) {
+            existingEdgeKeys.add(segVideoKey);
+            edgesToSet.push({
+              id: `ve-${segNode.id}-${vn.id}`,
+              source: segNode.id,
+              target: vn.id,
+              type: "gradient",
+              animated: false,
+              style: { stroke: "#70a7ff", strokeWidth: 2 },
+              markerEnd: { type: MarkerType.ArrowClosed, color: "#70a7ff", width: 10, height: 10 },
+            });
+          }
+          // asset → video
+          const segAssetsList = segAssets.get(segNode.id) || segAssets.get(segId) || [];
+          for (const a of segAssetsList) {
+            const assetVideoKey = `asset-${a.id}->${vn.id}`;
+            if (!existingEdgeKeys.has(assetVideoKey)) {
+              existingEdgeKeys.add(assetVideoKey);
+              edgesToSet.push({
+                id: `ave-${a.id}-${vn.id}`,
+                source: `asset-${a.id}`,
+                target: vn.id,
+                type: "assetEdge",
+                style: { strokeDasharray: "6 4" },
+                markerEnd: { type: MarkerType.ArrowClosed, color: "#a78bfa", width: 14, height: 14 },
               });
             }
           }

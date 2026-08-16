@@ -9,6 +9,7 @@ def test_video_prompt_review_preserves_production_tokens() -> None:
     assert "不读取、不修改项目数据" in prompt
     assert "时长" in prompt
     assert "@image/@voice/@资产引用" in prompt
+    assert "不要输出 JSON" in prompt
     assert "修订版：" in prompt
 
 

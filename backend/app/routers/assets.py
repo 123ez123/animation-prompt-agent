@@ -58,10 +58,12 @@ def _archive_current_asset_version(asset: dict) -> None:
     """将当前图片放入版本历史，供手动替换、AI 重生成与撤销误操作时回看。"""
     old_path = str(asset.get("path") or "")
     old_prompt = str(asset.get("gen_prompt") or "")
-    if not old_path and not old_prompt:
+    # 只有真实媒体文件才是可回看的版本；旧数据中可能残留“只有提示词、没有路径”的空记录。
+    history = [item for item in list(asset.get("gen_history") or []) if item.get("path")]
+    if not old_path:
+        asset["gen_history"] = history[:20]
         return
     previous = {"path": old_path, "prompt": old_prompt}
-    history = list(asset.get("gen_history") or [])
     # 同一张图不重复记录，避免反复点操作把版本列表塞满。
     history = [item for item in history if item.get("path") != old_path]
     asset["gen_history"] = [previous, *history][:20]
@@ -310,8 +312,12 @@ async def upload_asset_file(
         except Exception:
             raise HTTPException(400, "上传内容不是有效图片")
 
-    # 计算存储路径（仅用于校验扩展名和路径格式）
-    target, relative = asset_disk_path(pid, asset, original)
+    # 手动替换图片也必须保留真实旧文件：第一次上传保持兼容文件名，之后使用独立版本路径。
+    has_previous_image = bool(asset.get("path")) or any(item.get("path") for item in asset.get("gen_history") or [])
+    manual_version = ""
+    if asset_type != "sound" and has_previous_image:
+        manual_version = f"manual-{datetime.now().strftime('%Y%m%d-%H%M%S')}-{secrets.token_hex(3)}"
+    target, relative = asset_disk_path(pid, asset, original, version=manual_version)
 
     # 通过存储后端保存（本地/云）
     from ..services.storage_backend import get_storage

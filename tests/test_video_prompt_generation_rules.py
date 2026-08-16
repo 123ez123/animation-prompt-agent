@@ -5,6 +5,7 @@
 """
 from __future__ import annotations
 
+import inspect
 import shutil
 from pathlib import Path
 
@@ -12,12 +13,25 @@ from PIL import Image
 
 from backend.app.config import settings
 from backend.app.routers.ai import _build_batch_multimodal_prompt, _messages_without_images, _prompt_declares_wrong_duration
+from backend.app.routers.storyboard import _is_input_image_privacy_rejection, _render_video
 
 
 def test_prompt_duration_check_detects_model_retiming() -> None:
     assert _prompt_declares_wrong_duration("生成规格\n总时长：8 秒", 13)
     assert not _prompt_declares_wrong_duration("生成规格\n总时长：13 秒", 13)
     assert not _prompt_declares_wrong_duration("没有总时长声明", 13)
+
+
+def test_video_privacy_rejection_can_trigger_reference_fallback() -> None:
+    error = RuntimeError("InputImageSensitiveContentDetected.PrivacyInformation: may contain real person")
+    assert _is_input_image_privacy_rejection(error)
+    assert not _is_input_image_privacy_rejection(RuntimeError("请求超时"))
+
+
+def test_video_task_writes_completion_and_failure_logs() -> None:
+    source = inspect.getsource(_render_video)
+    assert 'action="video.render.complete"' in source
+    assert 'action="video.render.failed"' in source
 
 
 def test_batch_prompt_carries_asset_images_and_geo_rules() -> None:

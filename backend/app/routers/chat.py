@@ -21,9 +21,11 @@ def build_text_review_system_prompt(text_type: str) -> str:
 
 任务：修正错别字、病句、指代不清和重复表达；让镜头、人物动作和表演节拍更易读。
 硬规则：不得改变任何剧情事实、时长、镜头编号、画幅、模型参数、资产 ID、@image/@voice/@资产引用、角色名称、空间位置、动作结果或音频要求；不得凭空添加镜头、资产或技术参数。
+输入可能包含多个“【段落 ID】”区块。请按原段落顺序逐段输出，不要输出 JSON、数组、字段名或代码块。
 请只按以下格式输出：
 修订版：
-（可直接复制使用的完整提示词）
+【段落 S001】
+（可直接复制使用的该段完整提示词）
 
 检查说明：
 - （列出实际改动；若没有问题写“未发现明显错别字或语病”）"""
@@ -67,31 +69,28 @@ async def review_project_text(pid: str, body: TextReviewRequest, db: Session = D
         if not doc:
             raise HTTPException(400, "请先完成剧本分析")
         episode = json.loads(doc.data)
-        source = {
-            "总导演阐述": episode.get("episode", {}).get("director_overview", ""),
-            "分段导演阐述": [
-                {
-                    "段落": segment.get("segment_id", ""),
-                    "导演阐述": segment.get("director_description", ""),
-                    "导演字段": segment.get("director_fields", {}),
-                }
-                for segment in episode.get("segments", [])
-            ],
-        }
+        blocks = [f"【总导演阐述】\n{episode.get('episode', {}).get('director_overview', '')}"]
+        for segment in episode.get("segments", []):
+            blocks.append(
+                f"【段落 {segment.get('segment_id', '')}】\n"
+                f"导演阐述：{segment.get('director_description', '')}\n"
+                f"导演字段：{json.dumps(segment.get('director_fields', {}), ensure_ascii=False)}"
+            )
+        source_text = "\n\n".join(blocks)
     else:
         doc = db.query(Document).filter_by(project_id=pid, kind="prompts").first()
         if not doc:
             raise HTTPException(400, "当前项目还没有视频提示词")
         prompt_data = json.loads(doc.data)
-        source = [
-            {"段落": item.get("segment_id", ""), "提示词": item.get("prompt", "")}
-            for item in prompt_data.get("prompts", [])
-        ]
-        if not source:
+        prompt_items = prompt_data.get("prompts", [])
+        if not prompt_items:
             raise HTTPException(400, "当前项目还没有视频提示词")
+        source_text = "\n\n".join(
+            f"【段落 {item.get('segment_id', '')}】\n{item.get('prompt', '')}"
+            for item in prompt_items
+        )
 
     # 只把当前项目可检查的文本送给模型；此接口不写回任何文档或聊天记录。
-    source_text = json.dumps(source, ensure_ascii=False, indent=2)
     if len(source_text) > 60000:
         raise HTTPException(413, "当前项目文本过长，请先减少分段后再检查")
     reply = await llm_client.chat([

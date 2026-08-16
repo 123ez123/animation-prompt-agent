@@ -394,6 +394,20 @@ async def render_video_node(pid: str, body: dict, db: Session = Depends(get_db))
     duration = _normalize_video_duration(model, int(body.get("duration") or 5))
 
     content, ref_stats = _build_video_content(pid, prompt, reference_media)
+    # 构图图通常已经包含人物站位与画面关系；发生真人误判时可作为视觉兜底，声音参考继续保留。
+    fallback_media = [
+        item for item in reference_media
+        if str(item.get("media_type") or item.get("mediaType") or "image") == "audio"
+        or "构图" in str(item.get("role") or "")
+    ]
+    fallback_content: list[dict] | None = None
+    fallback_stats: dict | None = None
+    has_fallback_image = any(
+        str(item.get("media_type") or item.get("mediaType") or "image") != "audio"
+        for item in fallback_media
+    )
+    if has_fallback_image and len(fallback_media) < len(reference_media):
+        fallback_content, fallback_stats = _build_video_content(pid, prompt, fallback_media)
 
     job_id = f"job_{secrets.token_hex(6)}"
     job = Job(id=job_id, project_id=pid, kind="render_video", status="running")
@@ -427,6 +441,8 @@ async def render_video_node(pid: str, body: dict, db: Session = Depends(get_db))
         resolution=resolution,
         ratio=ratio,
         reference_stats=ref_stats,
+        fallback_content=fallback_content,
+        fallback_reference_stats=fallback_stats,
     ))
     return {"job_id": job_id}
 
@@ -568,6 +584,12 @@ def _build_video_content(pid: str, prompt: str, reference_media: list[dict]) -> 
         final_prompt = f"{cleaned}\n\n当前参考素材\n" + "\n".join(ref_lines)
     content.insert(0, {"type": "text", "text": final_prompt[:4000]})
     return content, stats
+
+
+def _is_input_image_privacy_rejection(error: Exception) -> bool:
+    """判断方舟是否把 AI 角色参考图误判为真人隐私图，供一次安全降级重试使用。"""
+    text = str(error)
+    return "InputImageSensitiveContentDetected.PrivacyInformation" in text or "may contain real person" in text
 
 
 async def _render_image(
@@ -812,12 +834,22 @@ Style: 3D anime cinematic keyframe, 16:9 widescreen, cinematic lighting, rich co
                                 break
 
                         if not found:
+                            episode_doc = db.query(Document).filter_by(project_id=pid, kind="episode").first()
+                            episode_data = json.loads(episode_doc.data) if episode_doc else {}
+                            segment = next(
+                                (item for item in episode_data.get("segments", []) if item.get("segment_id") == segment_id),
+                                {},
+                            )
                             storyboard.setdefault("nodes", []).append({
                                 "id": segment_id,
                                 "type": "storyboardNode",
                                 "position": {"x": len(storyboard["nodes"]) * 300, "y": 0},
                                 "data": {
                                     "segmentId": segment_id,
+                                    "scene": segment.get("scene", ""),
+                                    "duration": segment.get("duration", 0),
+                                    "prompt": prompt,
+                                    "preview": prompt,
                                     "imageUrl": image_url_full,
                                     "status": "ready",
                                     "promptUsed": image_prompt[:200],
@@ -907,21 +939,41 @@ async def _render_video(
     resolution: str,
     ratio: str,
     reference_stats: dict,
+    fallback_content: list[dict] | None = None,
+    fallback_reference_stats: dict | None = None,
 ):
     """后台生成视频：提交火山方舟任务 → 轮询 → 下载视频 → 回写 videoNode。"""
     from ..database import SessionLocal
     db = SessionLocal()
     ark_task_id = ""
     try:
-        create_result = await ark_video_client.create_video_task(
-            content=content,
-            model=model,
-            resolution=resolution,
-            ratio=ratio,
-            duration=duration,
-            watermark=True,
-            generate_audio=True,
-        )
+        try:
+            create_result = await ark_video_client.create_video_task(
+                content=content,
+                model=model,
+                resolution=resolution,
+                ratio=ratio,
+                duration=duration,
+                watermark=True,
+                generate_audio=True,
+            )
+        except Exception as exc:
+            # 部分 3D 角色图会被方舟误判为真人隐私图。保留构图图和声音参考后仅重试一次。
+            if not fallback_content or not _is_input_image_privacy_rejection(exc):
+                raise
+            create_result = await ark_video_client.create_video_task(
+                content=fallback_content,
+                model=model,
+                resolution=resolution,
+                ratio=ratio,
+                duration=duration,
+                watermark=True,
+                generate_audio=True,
+            )
+            reference_stats = {
+                **(fallback_reference_stats or {}),
+                "fallback": "移除可能被误判为真人的单角色参考图后重试",
+            }
         ark_task_id = create_result["task_id"]
 
         job = db.query(Job).filter_by(id=job_id).first()
@@ -988,12 +1040,22 @@ async def _render_video(
                     found = True
                     break
             if not found:
+                segment_id = re.sub(r"^(?:video-)+", "", node_id)
+                episode_doc = db.query(Document).filter_by(project_id=pid, kind="episode").first()
+                episode_data = json.loads(episode_doc.data) if episode_doc else {}
+                segment = next(
+                    (item for item in episode_data.get("segments", []) if item.get("segment_id") == segment_id),
+                    {},
+                )
                 storyboard.setdefault("nodes", []).append({
                     "id": node_id,
                     "type": "videoNode",
                     "position": {"x": len(storyboard["nodes"]) * 320, "y": 120},
                     "data": {
-                        "segmentId": node_id,
+                        "segmentId": segment_id,
+                        "scene": segment.get("scene", ""),
+                        "duration": duration,
+                        "prompt": prompt,
                         "videoUrl": saved_url,
                         "status": "ready",
                         "arkTaskId": ark_task_id,
@@ -1031,6 +1093,21 @@ async def _render_video(
                 "estimated_cost": _estimate_video_cost(usage),
                 "reference_media": reference_stats,
             }, ensure_ascii=False)
+        add_operation_log(
+            db,
+            project_id=pid,
+            action="video.render.complete",
+            message=f"视频生成完成：{node_id}",
+            detail={
+                "node_id": node_id,
+                "job_id": job_id,
+                "ark_task_id": ark_task_id,
+                "duration": duration,
+                "resolution": resolution,
+                "reference_media": reference_stats,
+                "video_url": saved_url,
+            },
+        )
         db.commit()
     except Exception as e:
         try:
@@ -1045,6 +1122,19 @@ async def _render_video(
                     "reference_media": reference_stats,
                     "error": str(e)[:500],
                 }, ensure_ascii=False)
+            add_operation_log(
+                db,
+                project_id=pid,
+                action="video.render.failed",
+                status="failed",
+                message=f"视频生成失败：{node_id}",
+                detail={
+                    "node_id": node_id,
+                    "job_id": job_id,
+                    "ark_task_id": ark_task_id,
+                    "error": str(e)[:500],
+                },
+            )
             db.commit()
         except Exception:
             pass

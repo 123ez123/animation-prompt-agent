@@ -3,12 +3,12 @@ import { useParams } from "react-router-dom";
 import {
   Typography,
   Card,
-  Tabs,
   Input,
   Button,
   Tag,
   Upload,
   App,
+  Dropdown,
   Spin,
   Space,
   Empty,
@@ -17,7 +17,8 @@ import {
   Divider,
   Select,
 } from "antd";
-import { AudioOutlined, DownloadOutlined, EditOutlined, FullscreenOutlined, HistoryOutlined, InboxOutlined, PictureOutlined, CheckCircleOutlined, CloseCircleOutlined, RobotOutlined } from "@ant-design/icons";
+import { AppstoreOutlined, AudioOutlined, DownloadOutlined, EditOutlined, FullscreenOutlined, HistoryOutlined, InboxOutlined, CheckCircleOutlined, CloseCircleOutlined, MoreOutlined, RobotOutlined } from "@ant-design/icons";
+import type { MenuProps } from "antd";
 import {
   getProject,
   getDocument,
@@ -26,6 +27,7 @@ import {
   uploadAssetFile,
   uploadAssetImage,
   markAssetNone,
+  restoreAssetFromNone,
   generateAssetVoiceDesignJob,
   generateAssetImageJob,
   getJob,
@@ -112,6 +114,7 @@ export default function AssetManagementPage() {
   const [assets, setAssets] = useState<AssetItem[]>([]);
   const [loading, setLoading] = useState(true);
   const [saving, setSaving] = useState(false);
+  const [isDirty, setIsDirty] = useState(false);
 
   const load = useCallback(async () => {
     if (!pid) return;
@@ -127,12 +130,7 @@ export default function AssetManagementPage() {
       setEpisodeData(epData);
       setDocVersion(doc.version || 0);
       setAssets(asts);
-      setOverviewText(epData?.episode?.director_overview || "");
-      const dirMap: Record<string, string> = {};
-      for (const s of epData?.segments || []) {
-        if (s.segment_id) dirMap[s.segment_id] = s.director_description || "";
-      }
-      setSegDirectorMap(dirMap);
+      setIsDirty(false);
     } catch {}
     setLoading(false);
   }, [pid]);
@@ -143,6 +141,7 @@ export default function AssetManagementPage() {
     setAssets((prev) =>
       prev.map((a) => (a.id === aid ? { ...a, name, name_edited: true } : a))
     );
+    setIsDirty(true);
   };
 
   const handleUpload = async (aid: string, file: File) => {
@@ -176,6 +175,23 @@ export default function AssetManagementPage() {
     }
   };
 
+  const handleRestoreNone = async (aid: string) => {
+    try {
+      const res = await restoreAssetFromNone(pid!, aid);
+      setAssets((prev) => prev.map((a) => (a.id === aid ? { ...a, ...res.asset } : a)));
+      message.success(`${aid} 已撤销无资产标记，可以拖入新素材`);
+    } catch {
+      message.error("撤销无资产标记失败");
+    }
+  };
+
+  const handleImageDrop = (aid: string, event: React.DragEvent<HTMLDivElement>) => {
+    event.preventDefault();
+    setDropTargetId("");
+    const file = event.dataTransfer.files?.[0];
+    if (file) void handleUpload(aid, file);
+  };
+
   const [genLoading, setGenLoading] = useState<Record<string, boolean>>({});
   const [voiceLoading, setVoiceLoading] = useState<Record<string, boolean>>({});
   const assetJobTimers = useRef<Record<string, ReturnType<typeof setInterval>>>({});
@@ -186,6 +202,7 @@ export default function AssetManagementPage() {
   const [versionAsset, setVersionAsset] = useState<AssetItem | null>(null);
   const [imageDims, setImageDims] = useState<Record<string, { width: number; height: number }>>({});
   const [hoveredImageId, setHoveredImageId] = useState("");
+  const [dropTargetId, setDropTargetId] = useState("");
   const [editPrompt, setEditPrompt] = useState("");
   const [voiceEditAsset, setVoiceEditAsset] = useState<AssetItem | null>(null);
   const [voicePrompt, setVoicePrompt] = useState("");
@@ -201,12 +218,19 @@ export default function AssetManagementPage() {
   const [createSampleText, setCreateSampleText] = useState("");
   const [createSegmentIds, setCreateSegmentIds] = useState<string[]>([]);
   const [batchGenerating, setBatchGenerating] = useState(false);
-  const [overviewText, setOverviewText] = useState("");
-  const [segDirectorMap, setSegDirectorMap] = useState<Record<string, string>>({});
 
   const openEditor = (asset: AssetItem) => {
     setViewAsset(asset);
     setEditPrompt((asset as any).gen_prompt || "");
+  };
+
+  const handleAssetPromptChange = (prompt: string) => {
+    setEditPrompt(prompt);
+    if (!viewAsset) return;
+    const updated = { ...viewAsset, gen_prompt: prompt };
+    setViewAsset(updated);
+    setAssets((prev) => prev.map((asset) => (asset.id === updated.id ? updated : asset)));
+    setIsDirty(true);
   };
 
   const openImagePreview = (asset: AssetItem) => {
@@ -503,17 +527,11 @@ export default function AssetManagementPage() {
     }
   };
 
-  const handleSave = async () => {
+  const handleSave = async (silent = false) => {
     if (!pid || !episodeData) return;
     setSaving(true);
     const data = { ...episodeData };
-    // 保存导演阐述编辑（整集 + 每段），后续 AI 按最新执行
-    data.episode = { ...(data.episode || {}), director_overview: overviewText };
-    data.segments = (data.segments || []).map((s: any) =>
-      s.segment_id && segDirectorMap[s.segment_id] !== undefined
-        ? { ...s, director_description: segDirectorMap[s.segment_id] }
-        : s,
-    );
+    // 资产设定页只更新资产清单；导演阐述已经拆到独立页面，避免在这里误覆盖。
     data.assets = assets.map((a) => ({
       ...a,
       id: a.id,
@@ -557,7 +575,8 @@ export default function AssetManagementPage() {
     try {
       const res = await saveDocument(pid, "episode", data, docVersion);
       setDocVersion(res.version);
-      message.success("已保存");
+      setIsDirty(false);
+      if (!silent) message.success("已保存");
     } catch (e: any) {
       if (e?.response?.status === 409) message.warning("数据已被他人修改，请刷新");
       else message.error("保存失败");
@@ -565,10 +584,16 @@ export default function AssetManagementPage() {
     setSaving(false);
   };
 
+  // 静默防抖保存：仅把当前编辑数据提交到后端，不刷新或重新加载页面。
+  useEffect(() => {
+    if (!isDirty || saving || !episodeData) return;
+    const timer = window.setTimeout(() => void handleSave(true), 800);
+    return () => window.clearTimeout(timer);
+  }, [isDirty, saving, episodeData, assets, docVersion, pid]);
+
   if (loading) return <Spin size="large" style={{ display: "block", margin: "100px auto" }} />;
 
   const segments = episodeData?.segments || [];
-  const overview = episodeData?.episode?.director_overview || "";
   const readyCount = assets.filter((a) => a.status === "ready").length;
   const noneCount = assets.filter((a) => a.status === "none").length;
   const reusedCount = assets.filter((a) => a.reuse_status === "reused" || a.reused_from_project_id).length;
@@ -577,8 +602,8 @@ export default function AssetManagementPage() {
   const assetGrid = (
     <div className="responsive-grid" style={{
       display: "grid",
-      gridTemplateColumns: "repeat(auto-fill, minmax(250px, 1fr))",
-      gap: 14,
+      gridTemplateColumns: "repeat(auto-fill, minmax(270px, 1fr))",
+      gap: 16,
     }}>
       {assets.map((asset) => {
         const cfg = TYPE_CONFIG[asset.type] || { label: asset.type, color: "var(--text-muted)", bg: "transparent" };
@@ -589,11 +614,32 @@ export default function AssetManagementPage() {
 	        const isSoundAsset = asset.type === "sound";
 	        const isGenerating = isAssetGenerating(asset) || !!genLoading[asset.id] || !!voiceLoading[asset.id];
 	        const linkedCharacter = assets.find((a) => a.id === asset.character_asset_id);
+        const moreItems: MenuProps["items"] = [
+          ...(isSoundAsset ? [{
+            key: "minimax",
+            icon: <DownloadOutlined />,
+            label: "去 MiniMax 设计",
+            onClick: () => window.open("https://www.minimaxi.com/audio/voice-design", "_blank", "noopener,noreferrer"),
+          }] : []),
+          ...(!isStateAsset && !isSoundAsset ? [{
+            key: "state",
+            icon: <AppstoreOutlined />,
+            label: "新增状态",
+            onClick: () => openStateCreator(asset),
+          }] : []),
+          {
+            key: "none",
+            icon: <CloseCircleOutlined />,
+            danger: asset.status !== "ready",
+            label: asset.status === "none" ? "撤销无资产标记" : "标记无资产",
+            onClick: () => asset.status === "none" ? handleRestoreNone(asset.id) : handleMarkNone(asset.id),
+          },
+        ];
         return (
         <Card
           key={asset.id}
           size="small"
-          className={`card-lift card-accent ${asset.type}`}
+          className={`asset-card card-lift card-accent ${asset.type}`}
           title={
             <Space size={6}>
               <span className="status-dot" style={{
@@ -711,6 +757,9 @@ export default function AssetManagementPage() {
                 style={{ textAlign: "center", width: "100%", position: "relative" }}
                 onMouseEnter={() => setHoveredImageId(asset.id)}
                 onMouseLeave={() => setHoveredImageId("")}
+                onDragOver={(event) => { event.preventDefault(); setDropTargetId(asset.id); }}
+                onDragLeave={() => setDropTargetId("")}
+                onDrop={(event) => handleImageDrop(asset.id, event)}
               >
                 <img
                   src={resolveUrl(asset.path, pid!)}
@@ -798,6 +847,11 @@ export default function AssetManagementPage() {
                   <Tag color="warning" style={{ fontSize: 10 }}>图片加载失败</Tag>
                 </div>
                 <Tag color="green" style={{ marginTop: 4 }}>已上传</Tag>
+                {dropTargetId === asset.id && (
+                  <div style={{ position: "absolute", inset: 0, zIndex: 4, display: "flex", alignItems: "center", justifyContent: "center", background: "rgba(5, 11, 20, 0.76)", color: "#fff", fontSize: 13, fontWeight: 600, border: "1px dashed var(--color-primary)", borderRadius: "var(--radius-sm)", pointerEvents: "none" }}>
+                    松开以替换为新版本
+                  </div>
+                )}
               </div>
             ) : asset.status === "none" ? (
               <div style={{
@@ -810,6 +864,7 @@ export default function AssetManagementPage() {
               }}>
                 <CloseCircleOutlined style={{ fontSize: 24, color: "var(--text-muted)" }} />
                 <div style={{ color: "var(--text-muted)", fontSize: 12, marginTop: 6 }}>已确认无资产</div>
+                <Button size="small" style={{ marginTop: 10 }} onClick={() => handleRestoreNone(asset.id)}>撤销标记并导入素材</Button>
               </div>
             ) : (
               <div style={{ width: "100%", textAlign: "center" }}>
@@ -863,19 +918,8 @@ export default function AssetManagementPage() {
 	            )}
 	          </div>
 
-          {/* Action buttons */}
-          <Space style={{ justifyContent: "flex-end", width: "100%", marginTop: "auto" }}>
-            {isSoundAsset && (
-              <Tooltip title="到 MiniMax 网页端设计音色，下载音频后回到这里导入当前资产">
-                <Button
-                  size="small"
-                  icon={<DownloadOutlined />}
-                  onClick={() => window.open("https://www.minimaxi.com/audio/voice-design", "_blank", "noopener,noreferrer")}
-                >
-                  MiniMax 设计
-                </Button>
-              </Tooltip>
-            )}
+          {/* 卡片底部只放主操作，低频操作放进“更多”，减少按钮噪音。 */}
+          <Space.Compact block className="compact-actions" style={{ marginTop: "auto" }}>
             {isSoundAsset && (
               <Tooltip title="编辑音色提示词和试听文本，再调用 MiniMax API 覆盖当前声音资产">
                 <Button
@@ -885,6 +929,7 @@ export default function AssetManagementPage() {
                   loading={isGenerating}
                   disabled={isGenerating}
                   onClick={() => openVoiceEditor(asset)}
+                  className="asset-card-primary-action"
                 >
                   {isGenerating ? "生成中…" : "编辑音色"}
                 </Button>
@@ -894,30 +939,21 @@ export default function AssetManagementPage() {
               <Tooltip title={isReady ? "已有可用资产，会自动跳过普通生成；只有需要更新时才点这里重生成" : isStateAsset ? "AI 会读取主资产图，用图生图派生当前状态" : "AI 根据资产名称和描述自动生成概念设计图"}>
                 <Button
                   size="small"
-                  type="dashed"
-	                  icon={<RobotOutlined />}
-	                  loading={isGenerating}
-	                  disabled={isGenerating}
-	                  onClick={() => handleGenerateAsset(asset.id)}
-	                >
-	                  {isGenerating ? "生成中…" : isReady ? "重新生成" : isStateAsset ? "派生生成" : "AI 生成"}
-	                </Button>
+                  type={isReady ? "default" : "primary"}
+		                  icon={<RobotOutlined />}
+		                  loading={isGenerating}
+		                  disabled={isGenerating}
+		                  onClick={() => handleGenerateAsset(asset.id)}
+                  className="asset-card-primary-action"
+		                >
+		                  {isGenerating ? "生成中…" : isReady ? "重新生成" : isStateAsset ? "派生生成" : "AI 生成"}
+		                </Button>
               </Tooltip>
             )}
-            {!isStateAsset && !isSoundAsset && (
-              <Button size="small" onClick={() => openStateCreator(asset)}>
-                新增状态
-              </Button>
-            )}
-            {asset.status === "ready" && (
-              <Button size="small" onClick={() => handleMarkNone(asset.id)}>标记无资产</Button>
-            )}
-            {asset.status !== "ready" && (
-              <Button size="small" danger onClick={() => handleMarkNone(asset.id)}>
-                {asset.status === "none" ? "撤销标记" : "无资产"}
-              </Button>
-            )}
-          </Space>
+            <Dropdown menu={{ items: moreItems }} trigger={["click"]}>
+              <Button size="small" icon={<MoreOutlined />} aria-label={`${asset.name} 更多操作`} />
+            </Dropdown>
+          </Space.Compact>
         </Card>
       );})}
         <Card
@@ -941,101 +977,28 @@ export default function AssetManagementPage() {
     </div>
   );
 
-  // ── Director tab ──
-  const directorTab = (
-    <div>
-      <Card
-        title="整集导演总阐述"
-        style={{ marginBottom: 14, border: "1px solid var(--border-default)", background: "var(--bg-card)" }}
-      >
-        <ExpandableTextArea
-          value={overviewText}
-          onChange={(e) => setOverviewText(e.target.value)}
-          rows={6}
-          expandTitle="放大编辑导演总阐述"
-          placeholder="整集导演总阐述（可编辑，保存后 AI 会按最新执行）..."
-          style={{ fontSize: 14, lineHeight: 1.8 }}
-        />
-      </Card>
-      {segments.map((seg: any) => (
-        <Card
-          key={seg.segment_id}
-          size="small"
-          title={
-            <Space size={8}>
-              <Tag color="blue">{seg.segment_id}</Tag>
-              <span style={{ color: "var(--text-secondary)", fontSize: 13 }}>
-                {seg.scene} · {seg.duration}s
-              </span>
-            </Space>
-          }
-          style={{ marginBottom: 8, border: "1px solid var(--border-default)", background: "var(--bg-card)" }}
-        >
-          <div style={{ display: "grid", gridTemplateColumns: "1fr 1fr", gap: 16 }}>
-            <div>
-              <Typography.Text strong>剧本原文</Typography.Text>
-              <div style={{
-                whiteSpace: "pre-wrap", padding: 8,
-                background: "var(--bg-input)", borderRadius: "var(--radius-sm)",
-                marginTop: 4, fontSize: 13, color: "var(--text-primary)",
-                maxHeight: 150, overflow: "auto",
-                border: "1px solid var(--border-default)",
-              }}>
-                {seg.original_script_text}
-              </div>
-            </div>
-            <div>
-              <Typography.Text strong>导演阐述</Typography.Text>
-              <ExpandableTextArea
-                value={segDirectorMap[seg.segment_id] || ""}
-                onChange={(e) => setSegDirectorMap((prev) => ({ ...prev, [seg.segment_id]: e.target.value }))}
-                rows={5}
-                expandTitle="放大编辑导演阐述"
-                placeholder="本段导演阐述（可编辑，保存后 AI 会按最新执行）..."
-                style={{ marginTop: 4, fontSize: 13, lineHeight: 1.8 }}
-              />
-            </div>
-          </div>
-        </Card>
-      ))}
-    </div>
-  );
-
   return (
-    <div className="page-enter" style={{ maxWidth: 1200, margin: "0 auto" }}>
+    <div className="page-enter workspace-page">
       <PageHeader
-        icon={<PictureOutlined />}
-        title={project?.name + " · 前期设定"}
-        subtitle={`导演阐述与资产清单 · ${assets.length} 项资产，${readyCount} 已就绪，${reusedCount} 已复用，${noneCount} 已确认无资产`}
+        icon={<AppstoreOutlined />}
+        title={project?.name + " · 资产设定"}
+        subtitle={`资产清单 · ${assets.length} 项资产，${readyCount} 已就绪，${reusedCount} 已复用，${noneCount} 已确认无资产`}
         breadcrumb={[{ label: "项目列表", path: "/" }, { label: project?.name }]}
         extra={
           <Space>
             <Button icon={<RobotOutlined />} onClick={handleBatchGenerate} loading={batchGenerating}>
               批量生成
             </Button>
-            <Button type="primary" icon={<CheckCircleOutlined />} onClick={handleSave} loading={saving}>
-              保存修改
+            <Button type="primary" icon={<CheckCircleOutlined />} onClick={() => handleSave()} loading={saving}>
+              {saving ? "保存中…" : isDirty ? "立即保存 *" : "已保存"}
             </Button>
           </Space>
         }
       />
 
-      <Tabs
-        items={[
-          {
-            key: "assets",
-            label: `资产清单 (${assets.length})`,
-            children: assets.length === 0
-              ? <Empty description="暂无资产，请先完成剧本分析" style={{ marginTop: 40 }} />
-              : assetGrid,
-          },
-          {
-            key: "director",
-            label: "导演阐述",
-            children: directorTab,
-          },
-        ]}
-      />
+      {assets.length === 0
+        ? <Empty description="暂无资产，请先完成剧本分析" style={{ marginTop: 40 }} />
+        : assetGrid}
 
       {/* ── 资产编辑器 Modal ── */}
       <Modal
@@ -1086,7 +1049,7 @@ export default function AssetManagementPage() {
                   alignItems: "center", justifyContent: "center",
                   border: "1px dashed var(--border-default)",
                 }}>
-	                  <PictureOutlined style={{ fontSize: 48, color: "var(--text-muted)" }} />
+		                  <AppstoreOutlined style={{ fontSize: 48, color: "var(--text-muted)" }} />
 	                </div>
 	              )}
 	              {(isAssetGenerating(viewAsset) || !!genLoading[viewAsset.id]) && (
@@ -1122,7 +1085,7 @@ export default function AssetManagementPage() {
               </Typography.Text>
               <ExpandableTextArea
                 value={editPrompt}
-                onChange={(e) => setEditPrompt(e.target.value)}
+                onChange={(e) => handleAssetPromptChange(e.target.value)}
                 rows={10}
                 expandTitle="放大编辑资产提示词"
                 placeholder="输入提示词，留空则 AI 自动生成..."

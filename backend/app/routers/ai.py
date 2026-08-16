@@ -32,6 +32,15 @@ logger = logging.getLogger(__name__)
 
 router = APIRouter(prefix="/api", tags=["ai"])
 
+# 视频提示词的事实裁决规则。它必须同时进入批量和单条重生成功能，
+# 否则同一个项目第一次生成与之后修订的行为会不一致。
+PROMPT_SOURCE_PRIORITY = """\
+职责优先级（必须严格遵守）：
+1. 剧本原文锁定剧情事实：人物做什么、说什么、发生什么、时间地点、人物关系、因果与结果都不得改写。
+2. 本段已关联的资产和参考图锁定角色/场景/道具的身份、外形、服装或状态、比例与音色；不得串脸、换身份或忽略已关联的状态资产。
+3. 导演阐述拥有表演与摄影的最高决定权：本段导演阐述优先于整集导演总阐述，决定景别、镜头角度、运镜、剪辑、调度、表演尺度、节奏、光线和氛围；整集导演总阐述提供世界观、长期角色性格、总体风格和全局情绪基调。
+冲突处理：剧本中出现的“特写、广角、全景、俯拍、主观镜头”等属于编剧的镜头建议，不是剧情事实；与导演阐述冲突时，执行导演阐述。例如剧本写“特写”、导演阐述写“广角”时，执行广角。导演也不得借此改写对白、事件、地点、时间、人物关系或结局。"""
+
 
 def _pid() -> str:
     return f"job_{secrets.token_hex(6)}"
@@ -502,6 +511,7 @@ def _build_batch_multimodal_prompt(
 （以此类推，共 {total} 个分段）
 
 要求：
+- {PROMPT_SOURCE_PRIORITY}
 - 每段必须包含“当前参考素材”区块，逐条写清本段使用的 @imageN 与 @资产名，例如“@image1 @资产林夏：红发、金黄色上衣，锁定脸型和体型比例”
 - 如果本段有角色对白，必须在“当前参考素材”区块写入该角色的 @voiceN 音色资产，例如“@voice1 @资产林夏音色：清亮但克制的少女声线，锁定音色、语速和情绪尺度”
 - 结合参考图的视觉特征，用 @imageN + @资产名 标注各资产的关键视觉描述；不要把多个角色共用同一个 @imageN
@@ -636,6 +646,7 @@ def _build_single_multimodal_prompt(
 请根据以上 Skill 规则、完整剧本、分段信息，以及资产参考图，为当前分段生成视频生成提示词。
 
 要求：
+- {PROMPT_SOURCE_PRIORITY}
 - 时长硬约束：当前分段的既定时长是 {seg.get('duration', '')} 秒。提示词中的“总时长”和所有时间轴的最终落点必须与这个时长一致，绝不自行缩短、延长或改写时长。
 - 必须包含“当前参考素材”区块，逐条写清本段使用的 @imageN 与 @资产名，例如“@image1 @资产林夏：红发、金黄色上衣，锁定脸型和体型比例”
 - 如果本段有角色对白，必须在“当前参考素材”区块写入该角色的 @voiceN 音色资产，例如“@voice1 @资产林夏音色：清亮但克制的少女声线，锁定音色、语速和情绪尺度”
@@ -732,7 +743,7 @@ async def generate_prompts(pid: str, db: Session = Depends(get_db)):
 @router.post("/projects/{pid}/ai/regenerate-prompt")
 async def regenerate_single_prompt(pid: str, body: dict, db: Session = Depends(get_db)):
     """重新生成单条视频提示词。"""
-    from ..routers.settings import load_skill_text
+    from ..routers.settings import compose_prompt_skill, load_skill_text
 
     segment_id = (body.get("segment_id") or "").strip()
     if not segment_id:
@@ -756,7 +767,9 @@ async def regenerate_single_prompt(pid: str, body: dict, db: Session = Depends(g
         raise HTTPException(404, f"分段 {segment_id} 不存在")
 
     seg = segments[idx]
-    skill_text = load_skill_text()
+    style_doc = db.query(Document).filter_by(project_id=pid, kind="directing_style").first()
+    style_data = json.loads(style_doc.data) if style_doc else {}
+    skill_text = compose_prompt_skill(load_skill_text(), str(style_data.get("style_skill_id", "")))
 
     # ── 读取完整剧本原文 ──
     project = db.query(Project).filter_by(id=pid).first()
@@ -1248,7 +1261,7 @@ async def _run_prompt_generation(pid: str, job_id: str, episode_data: dict):
     的开销，又保留单次超时/失败的天然重试边界。
     """
     from ..database import SessionLocal
-    from ..routers.settings import load_skill_text
+    from ..routers.settings import compose_prompt_skill, load_skill_text
 
     db = SessionLocal()
     try:
@@ -1260,7 +1273,9 @@ async def _run_prompt_generation(pid: str, job_id: str, episode_data: dict):
         assets = episode_data.get("assets", [])
         asset_map: dict[str, dict] = {a.get("id", ""): a for a in assets}
 
-        skill_text = load_skill_text()
+        style_doc = db.query(Document).filter_by(project_id=pid, kind="directing_style").first()
+        style_data = json.loads(style_doc.data) if style_doc else {}
+        skill_text = compose_prompt_skill(load_skill_text(), str(style_data.get("style_skill_id", "")))
 
         project = db.query(Project).filter_by(id=pid).first()
         full_script = project.script_text if project else ""

@@ -3,7 +3,8 @@ import { useNavigate } from "react-router-dom";
 import { Card, Form, Input, Select, Button, Typography, App } from "antd";
 import { PlusCircleOutlined } from "@ant-design/icons";
 import { useQueryClient } from "@tanstack/react-query";
-import { createProject } from "../api/client";
+import { analyzeScript, createProject } from "../api/client";
+import { useJobStore } from "../store/jobStore";
 import PageHeader from "../components/layout/PageHeader";
 import ExpandableTextArea from "../components/common/ExpandableTextArea";
 
@@ -12,6 +13,7 @@ export default function NewProjectPage() {
   const queryClient = useQueryClient();
   const { message } = App.useApp();
   const [loading, setLoading] = useState(false);
+  const startTracking = useJobStore((s) => s.startTracking);
 
   async function onFinish(values: {
     name: string;
@@ -23,12 +25,15 @@ export default function NewProjectPage() {
     try {
       const project = await createProject(values);
       queryClient.invalidateQueries({ queryKey: ["projects"] });
-      message.success("项目创建成功！");
+      const analyzeJob = await analyzeScript(project.id);
+      startTracking(analyzeJob.job_id, "analyze");
+      message.success("项目创建成功，已开始分析！");
       navigate(`/projects/${project.id}/analyze`);
-    } catch {
-      message.error("创建失败，请重试");
+    } catch (error: any) {
+      message.error(error?.response?.data?.detail || "创建或启动分析失败，请重试");
+    } finally {
+      setLoading(false);
     }
-    setLoading(false);
   }
 
   return (

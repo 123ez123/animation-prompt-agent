@@ -4,52 +4,52 @@
 
 :root {
   /* ── 主色调 ── */
-  --color-primary: #6c9fff;
-  --color-primary-soft: rgba(108, 159, 255, 0.12);
-  --color-primary-glow: rgba(108, 159, 255, 0.25);
+  --color-primary: #7aa7ff;
+  --color-primary-soft: rgba(122, 167, 255, 0.13);
+  --color-primary-glow: rgba(122, 167, 255, 0.22);
 
   /* ── 语义色 ── */
-  --color-success: #4ecf8b;
-  --color-success-soft: rgba(78, 207, 139, 0.12);
-  --color-success-border: #1e4d35;
-  --color-warning: #f4b847;
-  --color-warning-soft: rgba(244, 184, 71, 0.12);
-  --color-warning-border: #5a3e1a;
-  --color-danger: #f3706a;
-  --color-danger-soft: rgba(243, 112, 106, 0.12);
-  --color-info: #5ec5d4;
-  --color-info-soft: rgba(94, 197, 212, 0.12);
+  --color-success: #75d9a9;
+  --color-success-soft: rgba(117, 217, 169, 0.12);
+  --color-success-border: #27513d;
+  --color-warning: #e9bf68;
+  --color-warning-soft: rgba(233, 191, 104, 0.13);
+  --color-warning-border: #5a4522;
+  --color-danger: #ef7f78;
+  --color-danger-soft: rgba(239, 127, 120, 0.12);
+  --color-info: #70ced4;
+  --color-info-soft: rgba(112, 206, 212, 0.12);
 
   /* ── 资产类型色 ── */
-  --color-character: #f59e0b;
-  --color-character-soft: rgba(245, 158, 11, 0.12);
-  --color-location: #06b6d4;
-  --color-location-soft: rgba(6, 182, 212, 0.12);
-  --color-prop: #a78bfa;
-  --color-prop-soft: rgba(167, 139, 250, 0.12);
-  --color-vehicle: #f472b6;
-  --color-vehicle-soft: rgba(244, 114, 182, 0.12);
-  --color-sound: #34d399;
-  --color-sound-soft: rgba(52, 211, 153, 0.12);
+  --color-character: #f6b35d;
+  --color-character-soft: rgba(246, 179, 93, 0.13);
+  --color-location: #5bd2cf;
+  --color-location-soft: rgba(91, 210, 207, 0.12);
+  --color-prop: #b99af7;
+  --color-prop-soft: rgba(185, 154, 247, 0.12);
+  --color-vehicle: #ee93bd;
+  --color-vehicle-soft: rgba(238, 147, 189, 0.12);
+  --color-sound: #7bdca8;
+  --color-sound-soft: rgba(123, 220, 168, 0.12);
 
   /* ── 背景层次 (深→浅) ── */
-  --bg-app: #0b0e14;
-  --bg-sidebar: #0f131b;
-  --bg-surface: #151a23;
-  --bg-card: #1a202b;
-  --bg-card-hover: #1e2633;
-  --bg-input: #11161e;
-  --bg-toolbar: rgba(15, 19, 25, 0.94);
+  --bg-app: #0b1113;
+  --bg-sidebar: #0d1216;
+  --bg-surface: #151c22;
+  --bg-card: #1a2229;
+  --bg-card-hover: #202b33;
+  --bg-input: #10171c;
+  --bg-toolbar: rgba(13, 18, 22, 0.94);
 
   /* ── 文字 ── */
-  --text-primary: #e8edf4;
-  --text-secondary: #94a3b8;
-  --text-muted: #5c6e84;
+  --text-primary: #edf2f4;
+  --text-secondary: #a4b0bd;
+  --text-muted: #657587;
 
   /* ── 边框 ── */
-  --border-default: #232d3b;
-  --border-strong: #2d3a4d;
-  --border-accent: rgba(108, 159, 255, 0.25);
+  --border-default: #25313a;
+  --border-strong: #34424e;
+  --border-accent: rgba(122, 167, 255, 0.24);
 
   /* ── 圆角 ── */
   --radius-sm: 6px;
@@ -58,9 +58,9 @@
 
   /* ── 阴影 ── */
   --shadow-card: 0 1px 3px rgba(0, 0, 0, 0.3), 0 0 0 1px rgba(255, 255, 255, 0.03);
-  --shadow-card-hover: 0 4px 16px rgba(0, 0, 0, 0.4), 0 0 0 1px rgba(108, 159, 255, 0.08);
-  --shadow-button: 0 2px 8px rgba(108, 159, 255, 0.2);
-  --shadow-fab: 0 4px 20px rgba(108, 159, 255, 0.35);
+  --shadow-card-hover: 0 4px 16px rgba(0, 0, 0, 0.4), 0 0 0 1px rgba(122, 167, 255, 0.08);
+  --shadow-button: 0 2px 8px rgba(122, 167, 255, 0.2);
+  --shadow-fab: 0 4px 20px rgba(122, 167, 255, 0.3);
 
   /* ── 过渡 ── */
   --transition-fast: 0.15s ease;
@@ -187,6 +187,151 @@ html, body, #root {
   animation: savedFlash 1.2s ease;
 }
 
+/* 左侧栏：让项目流程菜单占中间区域，助手 / 任务 / 设置固定贴在最底部。 */
+.app-sidebar .ant-layout-sider-children {
+  display: flex;
+  flex-direction: column;
+  min-height: 100vh;
+}
+
+/* 商业工作台基础样式：降低厚重边框，让页面更像稳定的生产平台。 */
+.workspace-page {
+  width: 100%;
+  max-width: 1200px;
+  margin: 0 auto;
+}
+
+.workspace-panel {
+  border: 1px solid var(--border-default) !important;
+  background: var(--bg-card) !important;
+  box-shadow: var(--shadow-card);
+}
+
+.workspace-panel-subtle {
+  border: 1px solid rgba(148, 163, 184, 0.12) !important;
+  background: rgba(26, 32, 43, 0.72) !important;
+}
+
+.compact-actions .ant-btn {
+  border-radius: 6px;
+}
+
+.asset-card {
+  min-height: 354px;
+}
+
+.asset-card .ant-card-head {
+  min-height: 42px;
+  padding: 0 12px;
+  border-bottom-color: rgba(148, 163, 184, 0.1);
+}
+
+.asset-card .ant-card-head-title {
+  padding: 10px 0;
+}
+
+.asset-card .ant-card-body {
+  padding: 12px !important;
+}
+
+.asset-card-primary-action {
+  width: 100%;
+  justify-content: center;
+}
+
+.prompt-list-layout {
+  display: grid;
+  grid-template-columns: minmax(180px, 240px) minmax(0, 1fr);
+  gap: 14px;
+  align-items: start;
+}
+
+.prompt-index-panel {
+  position: sticky;
+  top: 16px;
+  border: 1px solid var(--border-default);
+  background: rgba(20, 25, 34, 0.78);
+  border-radius: 8px;
+  overflow: hidden;
+}
+
+.prompt-index-row {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 10px 12px;
+  color: var(--text-secondary);
+  border-bottom: 1px solid rgba(148, 163, 184, 0.08);
+}
+
+.prompt-index-row:last-child {
+  border-bottom: none;
+}
+
+.prompt-card {
+  border: 1px solid var(--border-default) !important;
+  background: rgba(26, 32, 43, 0.82) !important;
+}
+
+.prompt-card .ant-card-head {
+  min-height: 44px;
+  border-bottom-color: rgba(148, 163, 184, 0.12);
+}
+
+.studio-drawer .ant-drawer-header {
+  border-bottom-color: var(--border-default);
+  background: var(--bg-surface);
+}
+
+.studio-drawer .ant-drawer-body {
+  background: var(--bg-app);
+}
+
+@media (max-width: 900px) {
+  .prompt-list-layout {
+    grid-template-columns: 1fr;
+  }
+
+  .prompt-index-panel {
+    position: static;
+  }
+}
+
+/* 设置抽屉：左侧分类固定，仅右侧设置内容滚动。 */
+.settings-tabs.ant-tabs-left {
+  overflow: hidden;
+}
+
+.settings-tabs.ant-tabs-left > .ant-tabs-nav {
+  flex: 0 0 150px;
+  width: 150px;
+  margin: 0;
+  overflow-y: auto;
+}
+
+.settings-tabs.ant-tabs-left > .ant-tabs-content-holder {
+  display: flex;
+  flex-direction: column;
+  flex: 1 1 auto;
+  min-height: 0;
+  min-width: 0;
+  overflow: hidden;
+}
+
+.settings-tabs .ant-tabs-content {
+  flex: 1 1 auto;
+  min-height: 0;
+}
+
+.settings-tabs .ant-tabs-tabpane {
+  height: 100%;
+  min-height: 0;
+}
+
+.settings-tabs .ant-tabs-tabpane-active {
+  overflow-y: auto;
+}
+
 /* ═══════════════════════════════════════════════════════
    PageHeader — 统一页面头部
    ═══════════════════════════════════════════════════════ */
@@ -195,7 +340,7 @@ html, body, #root {
   display: flex;
   justify-content: space-between;
   align-items: flex-start;
-  margin-bottom: 20px;
+  margin-bottom: 18px;
   flex-wrap: wrap;
   gap: 12px;
 }
@@ -209,24 +354,219 @@ html, body, #root {
 .page-header-title {
   display: flex;
   align-items: center;
-  gap: 10px;
+  gap: 9px;
 }
 
 .page-header-title .anticon {
-  font-size: 22px;
+  font-size: 20px;
   color: var(--color-primary);
 }
 
 .page-header-title h3 {
   margin: 0 !important;
   color: var(--text-primary) !important;
-  font-weight: 700;
+  font-size: 22px !important;
+  line-height: 1.22 !important;
+  font-weight: 650;
+  letter-spacing: 0;
 }
 
 .page-header-subtitle {
   color: var(--text-secondary);
   font-size: 13px;
-  margin-left: 32px;
+  margin-left: 29px;
+  line-height: 1.5;
+}
+
+.project-toolbar {
+  display: grid;
+  grid-template-columns: minmax(240px, 1fr) auto;
+  gap: 12px;
+  align-items: center;
+  margin-bottom: 16px;
+}
+
+.project-home-layout {
+  display: flex;
+  flex-direction: column;
+  gap: 14px;
+}
+
+.project-folder-bar {
+  border: 1px solid var(--border-default);
+  border-radius: 8px;
+  background: rgba(26, 34, 41, 0.72);
+  padding: 8px;
+  display: grid;
+  grid-template-columns: auto minmax(0, 1fr) auto;
+  align-items: center;
+  gap: 10px;
+}
+
+.project-folder-title {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  color: var(--text-secondary);
+  padding: 0 4px;
+  white-space: nowrap;
+}
+
+.project-folder-title .anticon {
+  color: var(--color-primary);
+}
+
+.project-folder-scroll {
+  display: flex;
+  gap: 7px;
+  overflow-x: auto;
+  scrollbar-width: thin;
+  padding: 1px;
+}
+
+.project-folder-item {
+  border: 0;
+  background: transparent;
+  color: var(--text-secondary);
+  display: inline-grid;
+  grid-template-columns: 16px minmax(0, auto) auto;
+  align-items: center;
+  gap: 6px;
+  max-width: 180px;
+  min-height: 30px;
+  padding: 5px 9px;
+  border-radius: 6px;
+  cursor: pointer;
+  text-align: left;
+  white-space: nowrap;
+  transition: background var(--transition-fast), color var(--transition-fast);
+}
+
+.project-folder-item:hover {
+  background: rgba(122, 167, 255, 0.08);
+  color: var(--text-primary);
+}
+
+.project-folder-item.active {
+  background: var(--color-primary-soft);
+  color: var(--text-primary);
+}
+
+.project-folder-item span {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.project-folder-item em {
+  color: var(--text-muted);
+  font-style: normal;
+  font-size: 11px;
+}
+
+.project-folder-more {
+  height: 30px;
+  border-radius: 6px !important;
+  color: var(--text-secondary) !important;
+  border-color: var(--border-default) !important;
+  background: rgba(255, 255, 255, 0.03) !important;
+}
+
+.project-folder-more:hover {
+  color: var(--text-primary) !important;
+  border-color: var(--border-accent) !important;
+}
+
+.project-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fill, minmax(190px, 1fr));
+  gap: 14px;
+}
+
+.project-card {
+  overflow: hidden;
+  border: 1px solid var(--border-default) !important;
+  background: var(--bg-card) !important;
+}
+
+.project-card-thumb {
+  position: relative;
+  aspect-ratio: 16 / 9;
+  background: linear-gradient(135deg, rgba(13, 18, 22, 0.98), rgba(37, 49, 58, 0.72));
+  border-bottom: 1px solid rgba(148, 163, 184, 0.1);
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  overflow: hidden;
+}
+
+.project-card-thumb img {
+  width: 100%;
+  height: 100%;
+  object-fit: cover;
+}
+
+.project-card-thumb::after {
+  content: "";
+  position: absolute;
+  inset: 0;
+  background: linear-gradient(180deg, rgba(0, 0, 0, 0.03), rgba(0, 0, 0, 0.32));
+  pointer-events: none;
+}
+
+.project-card-actions {
+  position: absolute;
+  top: 8px;
+  right: 8px;
+  z-index: 2;
+  display: flex;
+  gap: 6px;
+  opacity: 0;
+  transition: opacity var(--transition-fast);
+}
+
+.project-card:hover .project-card-actions {
+  opacity: 1;
+}
+
+.project-card-body {
+  padding: 10px 12px 12px;
+}
+
+.project-card-title {
+  display: block;
+  color: var(--text-primary);
+  font-size: 13px;
+  line-height: 1.4;
+  min-height: 36px;
+  margin-bottom: 8px;
+}
+
+.project-card-meta {
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+  gap: 8px;
+  color: var(--text-muted);
+  font-size: 11px;
+}
+
+@media (max-width: 720px) {
+  .project-folder-bar {
+    grid-template-columns: 1fr auto;
+  }
+
+  .project-toolbar {
+    grid-template-columns: 1fr;
+  }
+
+  .project-folder-title {
+    display: none;
+  }
+
+  .project-folder-scroll {
+    min-width: 0;
+  }
 }
 
 /* ═══════════════════════════════════════════════════════
@@ -372,7 +712,7 @@ html, body, #root {
 
 .react-flow__nodesselection-rect {
   background: var(--color-primary-soft) !important;
-  border: 1px solid rgba(108, 159, 255, 0.3) !important;
+  border: 1px solid var(--border-accent) !important;
 }
 
 .react-flow__edge-path {

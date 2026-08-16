@@ -15,6 +15,8 @@ class Project(Base):
     __tablename__ = "projects"
 
     id = Column(String, primary_key=True)
+    # 项目所在文件夹。空字符串表示未分类，避免旧项目迁移后出现空值判断混乱。
+    folder_id = Column(String, default="", index=True)
     name = Column(String, nullable=False)
     visual_style = Column(String, default="")
     target_model = Column(String, default="Seedance 2.0")
@@ -22,6 +24,14 @@ class Project(Base):
     created_at = Column(String, default=lambda: datetime.now().isoformat(timespec="seconds"))
     # 软删除标记：空字符串表示正常项目；有时间表示已进入回收状态。
     deleted_at = Column(String, default="")
+
+
+class ProjectFolder(Base):
+    __tablename__ = "project_folders"
+
+    id = Column(String, primary_key=True)
+    name = Column(String, nullable=False)
+    created_at = Column(String, default=lambda: datetime.now().isoformat(timespec="seconds"))
 
 
 class Document(Base):

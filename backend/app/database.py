@@ -37,6 +37,20 @@ def ensure_schema_migrations() -> None:
         }
         if "deleted_at" not in project_columns:
             conn.exec_driver_sql("ALTER TABLE projects ADD COLUMN deleted_at VARCHAR DEFAULT ''")
+        if "folder_id" not in project_columns:
+            conn.exec_driver_sql("ALTER TABLE projects ADD COLUMN folder_id VARCHAR DEFAULT ''")
+            conn.exec_driver_sql("CREATE INDEX IF NOT EXISTS ix_projects_folder_id ON projects(folder_id)")
+
+        # 文件夹是首页项目管理用的轻量结构；独立成表，才能保留空文件夹。
+        conn.exec_driver_sql(
+            """
+            CREATE TABLE IF NOT EXISTS project_folders (
+                id VARCHAR PRIMARY KEY,
+                name VARCHAR NOT NULL,
+                created_at VARCHAR
+            )
+            """
+        )
 
 
 def get_db() -> Session:

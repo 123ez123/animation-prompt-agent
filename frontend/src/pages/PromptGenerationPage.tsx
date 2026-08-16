@@ -12,6 +12,7 @@ import {
   Empty,
   Badge,
   Tooltip,
+  Select,
 } from "antd";
 import { RobotOutlined, CopyOutlined, CheckCircleOutlined, LoadingOutlined, FormOutlined, ReloadOutlined, StopOutlined } from "@ant-design/icons";
 import {
@@ -21,6 +22,8 @@ import {
   generatePrompts,
   regeneratePrompt,
   cancelJob,
+  listDirectingSkills,
+  type DirectingSkill,
 } from "../api/client";
 import { useJobStore } from "../store/jobStore";
 import { usePromptRegenStore } from "../store/promptRegenStore";
@@ -46,6 +49,9 @@ export default function PromptGenerationPage() {
   const [saving, setSaving] = useState(false);
   const [isDirty, setIsDirty] = useState(false);
   const [copiedId, setCopiedId] = useState<string | null>(null);
+  const [styleSkills, setStyleSkills] = useState<DirectingSkill[]>([]);
+  const [selectedStyleId, setSelectedStyleId] = useState("");
+  const [styleDocVersion, setStyleDocVersion] = useState(0);
   const { regenerating, setRegenerating } = usePromptRegenStore();
 
   // ── Unsaved changes warning ──
@@ -83,14 +89,19 @@ export default function PromptGenerationPage() {
     if (!pid) return;
     setLoading(true);
     try {
-      const [proj, doc] = await Promise.all([
+      const [proj, doc, styleDoc, styles] = await Promise.all([
         getProject(pid),
         getDocument(pid, "prompts"),
+        getDocument(pid, "directing_style"),
+        listDirectingSkills(),
       ]);
       setProject(proj);
       const data = doc.data || { prompts: [] };
       setPrompts(data.prompts || []);
       setDocVersion(doc.version || 0);
+      setStyleSkills(styles);
+      setSelectedStyleId(styleDoc.data?.style_skill_id || "");
+      setStyleDocVersion(styleDoc.version || 0);
       setIsDirty(false);
     } catch {}
     setLoading(false);
@@ -136,6 +147,19 @@ export default function PromptGenerationPage() {
       if (!showApiErrorModal(e, "llm", "启动生成失败")) {
         message.error(getApiErrorMessage(e) || "启动生成失败");
       }
+    }
+  };
+
+  const handleStyleChange = async (styleSkillId: string) => {
+    if (!pid) return;
+    const previous = selectedStyleId;
+    setSelectedStyleId(styleSkillId);
+    try {
+      const result = await saveDocument(pid, "directing_style", { style_skill_id: styleSkillId }, styleDocVersion);
+      setStyleDocVersion(result.version);
+    } catch {
+      setSelectedStyleId(previous);
+      message.error("保存风格 Skill 选择失败");
     }
   };
 
@@ -186,14 +210,14 @@ export default function PromptGenerationPage() {
     }
   };
 
-  const handleSave = async () => {
+  const handleSave = async (silent = false) => {
     if (!pid) return;
     setSaving(true);
     try {
       const res = await saveDocument(pid, "prompts", { prompts }, docVersion);
       setDocVersion(res.version);
       setIsDirty(false);
-      message.success("已保存");
+      if (!silent) message.success("已保存");
     } catch (e: any) {
       if (e?.response?.status === 409) message.warning("请刷新后重试");
       else message.error("保存失败");
@@ -201,10 +225,17 @@ export default function PromptGenerationPage() {
     setSaving(false);
   };
 
+  // 静默防抖保存：停止输入后才请求后端，不刷新或重新加载当前页面。
+  useEffect(() => {
+    if (!isDirty || saving) return;
+    const timer = window.setTimeout(() => void handleSave(true), 800);
+    return () => window.clearTimeout(timer);
+  }, [isDirty, prompts, saving, docVersion, pid]);
+
   if (loading) return <Spin size="large" style={{ display: "block", margin: "100px auto" }} />;
 
   return (
-    <div className="page-enter" style={{ maxWidth: 1000, margin: "0 auto" }}>
+    <div className="page-enter workspace-page">
       <PageHeader
         icon={<FormOutlined />}
         title={project?.name + " · 提示词生成"}
@@ -212,6 +243,15 @@ export default function PromptGenerationPage() {
         breadcrumb={[{ label: "项目列表", path: "/" }, { label: project?.name }]}
         extra={
           <Space>
+            <Select
+              value={selectedStyleId}
+              onChange={handleStyleChange}
+              style={{ width: 210 }}
+              options={[
+                { value: "", label: "无风格 Skill（默认）" },
+                ...styleSkills.map((skill) => ({ value: skill.id, label: skill.name })),
+              ]}
+            />
             <Button icon={<RobotOutlined />} onClick={handleGenerate} loading={jobRunning} disabled={jobRunning}>
               {jobRunning ? "AI 生成中..." : "生成提示词"}
             </Button>
@@ -223,12 +263,12 @@ export default function PromptGenerationPage() {
             <Button
               type="primary"
               icon={<CheckCircleOutlined />}
-              onClick={handleSave}
+              onClick={() => handleSave()}
               loading={saving}
               disabled={prompts.length === 0}
               danger={isDirty}
             >
-              {isDirty ? "保存提示词 *" : "保存提示词"}
+              {saving ? "保存中…" : isDirty ? "立即保存 *" : "已保存"}
             </Button>
           </Space>
         }
@@ -297,42 +337,46 @@ export default function PromptGenerationPage() {
           </Empty>
         </Card>
       ) : (
-        /* ── Timeline-style prompt list ── */
-        <div style={{ position: "relative" }}>
-          {prompts.map((item, idx) => {
-            const isCurrent = jobRunning && currentSeg === item.segment_id;
-            const wasJustDone = !jobRunning && activeJob.result?.progress && idx < activeJob.result.progress;
-            const isCopied = copiedId === item.segment_id;
+        <div className="prompt-list-layout">
+          <div className="prompt-index-panel">
+            {prompts.map((item, idx) => {
+              const isCurrent = jobRunning && currentSeg === item.segment_id;
+              const wasJustDone = !jobRunning && activeJob.result?.progress && idx < activeJob.result.progress;
+              return (
+                <a
+                  key={item.segment_id}
+                  href={`#prompt-${item.segment_id}`}
+                  className="prompt-index-row"
+                  style={{
+                    background: isCurrent ? "rgba(244, 184, 71, 0.08)" : "transparent",
+                    color: isCurrent ? "var(--text-primary)" : undefined,
+                  }}
+                >
+                  <Badge status={isCurrent ? "processing" : (wasJustDone ? "success" : "default")} />
+                  <Tag color="blue" style={{ margin: 0 }}>{item.segment_id}</Tag>
+                  <Typography.Text ellipsis style={{ flex: 1, color: "inherit", fontSize: 12 }}>
+                    {item.scene || `第 ${idx + 1} 段`}
+                  </Typography.Text>
+                  <Typography.Text style={{ color: "var(--text-muted)", fontSize: 12 }}>
+                    {item.duration}s
+                  </Typography.Text>
+                </a>
+              );
+            })}
+          </div>
 
-            return (
-              <div key={item.segment_id} style={{ display: "flex", gap: 16, marginBottom: 0 }}>
-                {/* Timeline spine */}
-                <div style={{ display: "flex", flexDirection: "column", alignItems: "center", width: 32, flexShrink: 0 }}>
-                  <div style={{
-                    width: 10, height: 10, borderRadius: "50%",
-                    background: isCurrent ? "var(--color-warning)" : wasJustDone ? "var(--color-success)" : "var(--color-primary)",
-                    boxShadow: isCurrent
-                      ? "0 0 8px rgba(244,184,71,0.5)"
-                      : wasJustDone
-                        ? "0 0 8px rgba(78,207,139,0.5)"
-                        : "0 0 4px rgba(108,159,255,0.3)",
-                    flexShrink: 0,
-                    marginTop: 18,
-                    zIndex: 1,
-                  }} />
-                  {idx < prompts.length - 1 && (
-                    <div style={{
-                      flex: 1, width: 2,
-                      background: "var(--border-default)",
-                      minHeight: 12,
-                    }} />
-                  )}
-                </div>
+          <div>
+            {prompts.map((item, idx) => {
+              const isCurrent = jobRunning && currentSeg === item.segment_id;
+              const wasJustDone = !jobRunning && activeJob.result?.progress && idx < activeJob.result.progress;
+              const isCopied = copiedId === item.segment_id;
 
-                {/* Card */}
+              return (
                 <Card
+                  id={`prompt-${item.segment_id}`}
+                  key={item.segment_id}
                   size="small"
-                  className="card-lift"
+                  className="prompt-card"
                   title={
                     <Space size={8}>
                       <Badge status={isCurrent ? "processing" : (wasJustDone ? "success" : "default")} />
@@ -366,24 +410,22 @@ export default function PromptGenerationPage() {
                     </Space>
                   }
                   style={{
-                    flex: 1,
                     marginBottom: 12,
                     borderColor: isCurrent ? "var(--color-warning-border)" : "var(--border-default)",
-                    background: "var(--bg-card)",
                   }}
                 >
                   <ExpandableTextArea
                     value={item.prompt}
                     onChange={(e) => handlePromptChange(item.segment_id, e.target.value)}
-                    autoSize={{ minRows: 3, maxRows: 8 }}
+                    autoSize={{ minRows: 5, maxRows: 10 }}
                     expandTitle={`${item.segment_id} · 放大编辑视频提示词`}
-                    style={{ fontFamily: "inherit", fontSize: 14, background: "var(--bg-input)" }}
+                    style={{ fontFamily: "inherit", fontSize: 13, lineHeight: 1.7, background: "var(--bg-input)" }}
                     placeholder={isCurrent ? "正在生成..." : ""}
                   />
                 </Card>
-              </div>
-            );
-          })}
+              );
+            })}
+          </div>
         </div>
       )}
     </div>

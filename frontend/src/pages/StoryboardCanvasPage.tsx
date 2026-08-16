@@ -822,6 +822,14 @@ function InnerCanvas({
   const [isLocked, setIsLocked] = useState(false);
   const [panMode, setPanMode] = useState(false);
   const initialViewportRef = useRef<CanvasViewport | undefined>(savedViewport);
+  const didInitialFitRef = useRef(false);
+
+  useEffect(() => {
+    if (didInitialFitRef.current || nodes.length === 0) return;
+    didInitialFitRef.current = true;
+    // 首次进入画布时做一次全局适配：已有保存视角仍可继续保存，但不会让用户一进来就迷失在空白区域。
+    window.setTimeout(() => fitView({ padding: 0.18, duration: 450 }), 80);
+  }, [fitView, nodes.length]);
 
   useEffect(() => {
     const handler = (event: Event) => {

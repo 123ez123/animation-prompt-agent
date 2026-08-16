@@ -8,10 +8,97 @@ from sqlalchemy.orm import Session
 
 from ..database import get_db
 from ..models import ChatMessage, Document, Project
-from ..schemas import ChatRequest, ChatResponse
+from ..schemas import ChatRequest, ChatResponse, TextReviewRequest, TextReviewResponse
 from ..services.ai_clients import llm_client
 
 router = APIRouter(prefix="/api/projects/{pid}/chat", tags=["chat"])
+
+
+def build_text_review_system_prompt(text_type: str) -> str:
+    """构建只读文本检查规则，避免润色时误改生产参数或项目数据。"""
+    if text_type == "video_prompt":
+        return """你是 AI 动画视频提示词校对助手。只校对用户粘贴的中文视频提示词，不读取、不修改项目数据。
+
+任务：修正错别字、病句、指代不清和重复表达；让镜头、人物动作和表演节拍更易读。
+硬规则：不得改变任何剧情事实、时长、镜头编号、画幅、模型参数、资产 ID、@image/@voice/@资产引用、角色名称、空间位置、动作结果或音频要求；不得凭空添加镜头、资产或技术参数。
+请只按以下格式输出：
+修订版：
+（可直接复制使用的完整提示词）
+
+检查说明：
+- （列出实际改动；若没有问题写“未发现明显错别字或语病”）"""
+    return """你是动画导演阐述校对助手。只校对用户粘贴的导演阐述，不读取、不修改项目数据。
+
+任务：修正错别字、病句、指代不清和重复表达，让镜头、构图、调度、表演和情绪要求更清楚。不得凭空添加剧情事实、角色、资产、动作或镜头要求；原文存在矛盾时应在检查说明中指出，不能擅自决定。
+请只按以下格式输出：
+修订版：
+（可直接复制使用的完整导演阐述）
+
+检查说明：
+- （列出实际改动、表达不通顺处或潜在矛盾；若没有问题写“未发现明显错别字或语病”）"""
+
+
+@router.post("/review-text")
+async def review_text(pid: str, body: TextReviewRequest, db: Session = Depends(get_db)) -> TextReviewResponse:
+    """校对粘贴文本，只返回建议，不写回项目、提示词或聊天记录。"""
+    if not db.query(Project).filter_by(id=pid).first():
+        raise HTTPException(404, "项目不存在")
+    text = body.text.strip()
+    if not text:
+        raise HTTPException(400, "请先粘贴需要检查的文本")
+    if len(text) > 30000:
+        raise HTTPException(413, "单次检查最多支持 30000 个字符")
+    text_type = body.text_type if body.text_type in {"director_statement", "video_prompt"} else "director_statement"
+    reply = await llm_client.chat([
+        {"role": "system", "content": build_text_review_system_prompt(text_type)},
+        {"role": "user", "content": text},
+    ], max_tokens=6000)
+    return TextReviewResponse(reply=(reply or "未得到检查结果，请重试。").strip())
+
+
+@router.post("/review-project-text")
+async def review_project_text(pid: str, body: TextReviewRequest, db: Session = Depends(get_db)) -> TextReviewResponse:
+    """直接读取当前项目的导演阐述或视频提示词检查，不要求用户复制粘贴。"""
+    if not db.query(Project).filter_by(id=pid).first():
+        raise HTTPException(404, "项目不存在")
+    text_type = body.text_type if body.text_type in {"director_statement", "video_prompt"} else "director_statement"
+    if text_type == "director_statement":
+        doc = db.query(Document).filter_by(project_id=pid, kind="episode").first()
+        if not doc:
+            raise HTTPException(400, "请先完成剧本分析")
+        episode = json.loads(doc.data)
+        source = {
+            "总导演阐述": episode.get("episode", {}).get("director_overview", ""),
+            "分段导演阐述": [
+                {
+                    "段落": segment.get("segment_id", ""),
+                    "导演阐述": segment.get("director_description", ""),
+                    "导演字段": segment.get("director_fields", {}),
+                }
+                for segment in episode.get("segments", [])
+            ],
+        }
+    else:
+        doc = db.query(Document).filter_by(project_id=pid, kind="prompts").first()
+        if not doc:
+            raise HTTPException(400, "当前项目还没有视频提示词")
+        prompt_data = json.loads(doc.data)
+        source = [
+            {"段落": item.get("segment_id", ""), "提示词": item.get("prompt", "")}
+            for item in prompt_data.get("prompts", [])
+        ]
+        if not source:
+            raise HTTPException(400, "当前项目还没有视频提示词")
+
+    # 只把当前项目可检查的文本送给模型；此接口不写回任何文档或聊天记录。
+    source_text = json.dumps(source, ensure_ascii=False, indent=2)
+    if len(source_text) > 60000:
+        raise HTTPException(413, "当前项目文本过长，请先减少分段后再检查")
+    reply = await llm_client.chat([
+        {"role": "system", "content": build_text_review_system_prompt(text_type)},
+        {"role": "user", "content": source_text},
+    ], max_tokens=6000)
+    return TextReviewResponse(reply=(reply or "未得到检查结果，请重试。").strip())
 
 
 @router.post("")

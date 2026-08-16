@@ -5,10 +5,11 @@ import type { MenuProps } from "antd";
 import {
   PlusOutlined,
   HomeOutlined,
-  FileTextOutlined,
-  PictureOutlined,
-  FormOutlined,
-  PartitionOutlined,
+  FileSearchOutlined,
+  EditOutlined,
+  AppstoreOutlined,
+  BulbOutlined,
+  NodeIndexOutlined,
   SettingOutlined,
   MenuFoldOutlined,
   MenuUnfoldOutlined,
@@ -144,32 +145,38 @@ export default function Sidebar({ collapsed, setCollapsed }: SidebarProps) {
     items.push(
       {
         key: "analyze",
-        icon: <FileTextOutlined />,
+        icon: <FileSearchOutlined style={{ color: currentPage === "analyze" ? undefined : "var(--color-primary)" }} />,
         label: "剧本分析",
         onClick: () => navigate(`/projects/${pid}/analyze`),
       },
       {
+        key: "director",
+        icon: <EditOutlined style={{ color: currentPage === "director" ? undefined : "var(--color-location)" }} />,
+        label: "导演阐述",
+        onClick: () => navigate(`/projects/${pid}/director`),
+      },
+      {
         key: "assets",
-        icon: <PictureOutlined />,
-        label: "前期设定",
+        icon: <AppstoreOutlined style={{ color: currentPage === "assets" ? undefined : "var(--color-character)" }} />,
+        label: "资产设定",
         onClick: () => navigate(`/projects/${pid}/assets`),
       },
       {
         key: "prompts",
-        icon: <FormOutlined />,
+        icon: <BulbOutlined style={{ color: currentPage === "prompts" ? undefined : "var(--color-warning)" }} />,
         label: "提示词生成",
         onClick: () => navigate(`/projects/${pid}/prompts`),
       },
       {
         key: "storyboard",
-        icon: <PartitionOutlined />,
-        label: "画布生成",
+        icon: <NodeIndexOutlined style={{ color: currentPage === "storyboard" ? undefined : "var(--color-prop)" }} />,
+        label: "无限画布",
         onClick: () => navigate(`/projects/${pid}/storyboard`),
       },
     );
   }
 
-  const sidebarBg = "#0f131b";
+  const sidebarBg = "var(--bg-sidebar)";
 
   const tasksContent = jobsLoading ? (
     <Spin style={{ display: "block", margin: "48px auto" }} />
@@ -279,6 +286,7 @@ export default function Sidebar({ collapsed, setCollapsed }: SidebarProps) {
 
   return (
     <Sider
+      className="app-sidebar"
       collapsible
       collapsed={collapsed}
       onCollapse={setCollapsed}
@@ -289,8 +297,6 @@ export default function Sidebar({ collapsed, setCollapsed }: SidebarProps) {
         background: sidebarBg,
         borderRight: "1px solid var(--border-default)",
         overflow: "hidden",
-        display: "flex",
-        flexDirection: "column",
         height: "100vh",
         position: "sticky",
         top: 0,
@@ -313,7 +319,7 @@ export default function Sidebar({ collapsed, setCollapsed }: SidebarProps) {
               icon={<MenuUnfoldOutlined />}
               onClick={() => setCollapsed(false)}
               style={{
-                color: "#8bb4f8",
+                color: "var(--color-primary)",
                 fontSize: 14,
               }}
             />
@@ -330,7 +336,7 @@ export default function Sidebar({ collapsed, setCollapsed }: SidebarProps) {
                   textOverflow: "ellipsis",
                   whiteSpace: "nowrap",
                   fontSize: 14,
-                  color: "#dbeafe",
+                  color: "var(--text-primary)",
                 }}
               >
                 {pid ? currentProject?.name || "当前项目" : "制作台"}
@@ -344,7 +350,7 @@ export default function Sidebar({ collapsed, setCollapsed }: SidebarProps) {
                   icon={<MenuFoldOutlined />}
                   onClick={() => setCollapsed(true)}
                   style={{
-                    color: "#8bb4f8",
+                    color: "var(--color-primary)",
                     fontSize: 14,
                   }}
                 />
@@ -365,7 +371,7 @@ export default function Sidebar({ collapsed, setCollapsed }: SidebarProps) {
               onClick={() => navigate("/")}
               style={{
                 width: collapsed ? 40 : 44,
-                color: currentPage === "home" ? undefined : "#8bb4f8",
+                color: currentPage === "home" ? undefined : "var(--color-primary)",
               }}
             />
           </Tooltip>
@@ -375,7 +381,7 @@ export default function Sidebar({ collapsed, setCollapsed }: SidebarProps) {
               type="text"
               icon={<PlusOutlined />}
               onClick={() => navigate("/projects/new")}
-              style={{ width: collapsed ? 40 : 44, color: "#8bb4f8" }}
+              style={{ width: collapsed ? 40 : 44, color: "var(--color-primary)" }}
             />
           </Tooltip>
         </Space>
@@ -390,7 +396,8 @@ export default function Sidebar({ collapsed, setCollapsed }: SidebarProps) {
         style={{
           background: "transparent",
           borderRight: "none",
-          flex: 1,
+          flex: "1 1 auto",
+          minHeight: 0,
           overflow: "auto",
         }}
       />
@@ -398,8 +405,11 @@ export default function Sidebar({ collapsed, setCollapsed }: SidebarProps) {
       {/* ── Bottom tools: 任务中心和设置属于排障/配置，高频但不打断主流程。 ── */}
       <div
         style={{
-          padding: collapsed ? "8px" : "10px 14px",
-          borderTop: "1px solid var(--border-default)",
+          marginTop: "auto",
+          padding: collapsed ? "10px 8px 12px" : "12px 14px 14px",
+          borderTop: "1px solid var(--border-strong)",
+          background: "rgba(10, 14, 21, 0.42)",
+          boxShadow: "inset 0 1px 0 rgba(255, 255, 255, 0.03)",
           flexShrink: 0,
         }}
       >
@@ -413,7 +423,7 @@ export default function Sidebar({ collapsed, setCollapsed }: SidebarProps) {
                 icon={<RobotOutlined />}
                 onClick={() => setAgentOpen(true)}
                 style={{
-                  color: "#8bb4f8",
+                  color: "var(--color-primary)",
                   justifyContent: collapsed ? "center" : "flex-start",
                 }}
               >
@@ -429,7 +439,7 @@ export default function Sidebar({ collapsed, setCollapsed }: SidebarProps) {
               icon={<UnorderedListOutlined />}
               onClick={() => setCenterOpen(true)}
               style={{
-                color: "#8bb4f8",
+                color: "var(--color-primary)",
                 justifyContent: collapsed ? "center" : "flex-start",
               }}
             >
@@ -447,7 +457,7 @@ export default function Sidebar({ collapsed, setCollapsed }: SidebarProps) {
                 setSettingsOpen(true);
               }}
               style={{
-                color: "#8bb4f8",
+                color: "var(--color-primary)",
                 justifyContent: collapsed ? "center" : "flex-start",
               }}
             >
@@ -459,6 +469,7 @@ export default function Sidebar({ collapsed, setCollapsed }: SidebarProps) {
 
       <SettingsModal open={settingsOpen} onClose={() => setSettingsOpen(false)} initialTab={settingsInitialTab} />
       <Drawer
+        className="studio-drawer"
         title={
           <Space>
             <UnorderedListOutlined />
@@ -467,9 +478,9 @@ export default function Sidebar({ collapsed, setCollapsed }: SidebarProps) {
         }
         open={centerOpen}
         onClose={() => setCenterOpen(false)}
-        width={680}
+        width="min(480px, 92vw)"
         styles={{
-          body: { paddingTop: 0 },
+          body: { padding: "0 18px 18px" },
         }}
       >
         <Tabs

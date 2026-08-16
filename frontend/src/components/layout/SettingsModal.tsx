@@ -16,6 +16,7 @@ import {
 } from "@ant-design/icons";
 import { useNavigate } from "react-router-dom";
 import { getSettings, updateSettings, getServiceStatus, AppSettings } from "../../api/client";
+import DirectingSkillManager from "../settings/DirectingSkillManager";
 
 const { Text } = Typography;
 
@@ -396,7 +397,7 @@ export default function SettingsModal({ open, onClose, initialTab = "basic" }: P
 
   const promptPanel = (
     <div style={PANEL_STYLE}>
-      {sectionTitle(<EditOutlined />, "提示词系统", null, "长提示词可以在图片生成分类里放大编辑；Skill 文档仍保留独立编辑页。")}
+      {sectionTitle(<EditOutlined />, "主 Seedance Skill", null, "这里是平台的主提示词规则，决定输出结构、资产引用、时长与音频硬规则。")}
       <Form.Item
         label="视频提示词生成模式"
         name="prompt_detail_mode"
@@ -420,18 +421,26 @@ export default function SettingsModal({ open, onClose, initialTab = "basic" }: P
           navigate("/skill-editor");
         }}
       >
-        打开 Skill 文档编辑
+        编辑主 Seedance Skill
       </Button>
+    </div>
+  );
+
+  const directingSkillPanel = (
+    <div>
+      {sectionTitle(<VideoCameraOutlined />, "导演 Skill", null, "独立存放摄影、构图、调度和表演方法；不会覆盖主 Seedance Skill 的硬规则。")}
+      <DirectingSkillManager compact />
     </div>
   );
 
   return (
     <>
       <Drawer
+        className="studio-drawer"
         title={<><SettingOutlined style={{ marginRight: 8 }} />设置</>}
         open={open}
         onClose={onClose}
-        width="min(900px, 92vw)"
+        width="min(820px, 92vw)"
         destroyOnClose
         extra={
           <Space>
@@ -440,15 +449,17 @@ export default function SettingsModal({ open, onClose, initialTab = "basic" }: P
           </Space>
         }
         styles={{
-          body: { padding: 0, background: "var(--bg-app)" },
+          // 抽屉本身不滚动；右侧标签页内容单独滚动，左侧分类始终可见。
+          body: { padding: 0, background: "var(--bg-app)", overflow: "hidden", display: "flex", flexDirection: "column", minHeight: 0 },
           header: { borderBottom: "1px solid var(--border-default)" },
         }}
       >
         {fetching ? (
           <div style={{ textAlign: "center", padding: 56 }}><Spin /></div>
         ) : (
-          <Form form={form} layout="vertical">
+          <Form form={form} layout="vertical" style={{ flex: "1 1 auto", minHeight: 0, display: "flex", flexDirection: "column" }}>
             <Tabs
+              className="settings-tabs"
               tabPosition="left"
               activeKey={activeTab}
               onChange={setActiveTab}
@@ -458,8 +469,9 @@ export default function SettingsModal({ open, onClose, initialTab = "basic" }: P
                 { key: "voice", label: "声音设计", children: <div style={{ padding: 18 }}>{voicePanel}</div> },
                 { key: "video", label: "视频生成", children: <div style={{ padding: 18 }}>{videoPanel}</div> },
                 { key: "prompt", label: "提示词系统", children: <div style={{ padding: 18 }}>{promptPanel}</div> },
+                { key: "directing-skill", label: "导演 Skill", children: <div style={{ padding: 18 }}>{directingSkillPanel}</div> },
               ]}
-              style={{ minHeight: "calc(100vh - 57px)" }}
+              style={{ flex: "1 1 auto", minHeight: 0 }}
               tabBarStyle={{
                 width: 150,
                 paddingTop: 12,

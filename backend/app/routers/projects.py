@@ -10,8 +10,8 @@ from sqlalchemy import or_
 from sqlalchemy.orm import Session
 
 from ..database import get_db
-from ..models import Document, Project
-from ..schemas import ProjectCreate, ProjectResponse, ProjectUpdate
+from ..models import Document, Project, ProjectFolder
+from ..schemas import ProjectCreate, ProjectFolderCreate, ProjectFolderResponse, ProjectResponse, ProjectUpdate
 from ..services.asset_library import normalize_series_id
 from ..services.operation_logs import add_operation_log
 
@@ -43,6 +43,7 @@ def _project_thumbnail(pid: str, db: Session) -> str:
 def _project_response(project: Project, db: Session) -> ProjectResponse:
     return ProjectResponse(
         id=project.id,
+        folder_id=project.folder_id or "",
         name=project.name,
         visual_style=project.visual_style or "",
         target_model=project.target_model or "Seedance 2.0",
@@ -62,10 +63,64 @@ def _deleted_projects(db: Session):
     return db.query(Project).filter(Project.deleted_at != "", Project.deleted_at.is_not(None))
 
 
+def _folder_response(folder: ProjectFolder) -> ProjectFolderResponse:
+    return ProjectFolderResponse(
+        id=folder.id,
+        name=folder.name,
+        created_at=folder.created_at or "",
+    )
+
+
 @router.get("")
 def list_projects(db: Session = Depends(get_db)) -> list[ProjectResponse]:
     projects = _active_projects(db).order_by(Project.created_at.desc()).all()
     return [_project_response(p, db) for p in projects]
+
+
+@router.get("/folders")
+def list_project_folders(db: Session = Depends(get_db)) -> list[ProjectFolderResponse]:
+    folders = db.query(ProjectFolder).order_by(ProjectFolder.created_at.asc()).all()
+    return [_folder_response(folder) for folder in folders]
+
+
+@router.post("/folders", status_code=201)
+def create_project_folder(body: ProjectFolderCreate, db: Session = Depends(get_db)) -> ProjectFolderResponse:
+    name = body.name.strip()
+    if not name:
+        raise HTTPException(400, "文件夹名称不能为空")
+    exists = db.query(ProjectFolder).filter(ProjectFolder.name == name).first()
+    if exists:
+        raise HTTPException(400, "文件夹名称已存在")
+
+    folder = ProjectFolder(id=f"f_{secrets.token_hex(4)}", name=name)
+    db.add(folder)
+    add_operation_log(
+        db,
+        action="project_folder.create",
+        message=f"新建项目文件夹：{name}",
+        detail={"folder_id": folder.id},
+    )
+    db.commit()
+    return _folder_response(folder)
+
+
+@router.delete("/folders/{folder_id}")
+def delete_project_folder(folder_id: str, db: Session = Depends(get_db)):
+    folder = db.query(ProjectFolder).filter_by(id=folder_id).first()
+    if not folder:
+        raise HTTPException(404, "文件夹不存在")
+
+    moved_count = db.query(Project).filter(Project.folder_id == folder_id).update({"folder_id": ""})
+    folder_name = folder.name
+    db.delete(folder)
+    add_operation_log(
+        db,
+        action="project_folder.delete",
+        message=f"删除项目文件夹：{folder_name}",
+        detail={"folder_id": folder_id, "moved_projects": moved_count},
+    )
+    db.commit()
+    return {"ok": True, "moved_projects": moved_count}
 
 
 @router.post("", status_code=201)
@@ -163,6 +218,21 @@ def update_project(pid: str, body: ProjectUpdate, db: Session = Depends(get_db))
             action="project.rename",
             message=f"重命名项目：{p.name}",
             detail={"name": new_name},
+        )
+
+    if body.folder_id is not None:
+        folder_id = body.folder_id.strip()
+        if folder_id:
+            folder = db.query(ProjectFolder).filter_by(id=folder_id).first()
+            if not folder:
+                raise HTTPException(404, "文件夹不存在")
+        p.folder_id = folder_id
+        add_operation_log(
+            db,
+            project_id=pid,
+            action="project.move_folder",
+            message=f"移动项目到文件夹：{folder_id or '未分类'}",
+            detail={"folder_id": folder_id},
         )
 
     db.commit()

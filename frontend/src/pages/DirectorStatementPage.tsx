@@ -1,0 +1,166 @@
+import { useCallback, useEffect, useState } from "react";
+import { useParams } from "react-router-dom";
+import { App, Button, Card, Empty, Space, Spin, Tag, Typography } from "antd";
+import { CheckCircleOutlined, EditOutlined } from "@ant-design/icons";
+import { getDocument, getProject, saveDocument } from "../api/client";
+import PageHeader from "../components/layout/PageHeader";
+import ExpandableTextArea from "../components/common/ExpandableTextArea";
+
+export default function DirectorStatementPage() {
+  const { pid } = useParams<{ pid: string }>();
+  const { message } = App.useApp();
+  const [project, setProject] = useState<any>(null);
+  const [episodeData, setEpisodeData] = useState<any>(null);
+  const [docVersion, setDocVersion] = useState(0);
+  const [overviewText, setOverviewText] = useState("");
+  const [segDirectorMap, setSegDirectorMap] = useState<Record<string, string>>({});
+  const [loading, setLoading] = useState(true);
+  const [saving, setSaving] = useState(false);
+  const [isDirty, setIsDirty] = useState(false);
+
+  const load = useCallback(async () => {
+    if (!pid) return;
+    setLoading(true);
+    try {
+      const [proj, doc] = await Promise.all([
+        getProject(pid),
+        getDocument(pid, "episode"),
+      ]);
+      const epData = doc.data || {};
+      const dirMap: Record<string, string> = {};
+      for (const segment of epData?.segments || []) {
+        if (segment.segment_id) dirMap[segment.segment_id] = segment.director_description || "";
+      }
+
+      setProject(proj);
+      setEpisodeData(epData);
+      setDocVersion(doc.version || 0);
+      setOverviewText(epData?.episode?.director_overview || "");
+      setSegDirectorMap(dirMap);
+      setIsDirty(false);
+    } catch {
+      message.error("读取导演阐述失败");
+    } finally {
+      setLoading(false);
+    }
+  }, [message, pid]);
+
+  useEffect(() => { load(); }, [load]);
+
+  const handleSave = async (silent = false) => {
+    if (!pid || !episodeData) return;
+    setSaving(true);
+
+    // 这里仍然保存到 episode 文档：导演阐述和资产共用同一份项目前期数据，
+    // 但只更新导演相关字段，避免误改资产清单。
+    const data = { ...episodeData };
+    data.episode = { ...(data.episode || {}), director_overview: overviewText };
+    data.segments = (data.segments || []).map((segment: any) =>
+      segment.segment_id && segDirectorMap[segment.segment_id] !== undefined
+        ? { ...segment, director_description: segDirectorMap[segment.segment_id] }
+        : segment,
+    );
+    setEpisodeData(data);
+
+    try {
+      const res = await saveDocument(pid, "episode", data, docVersion);
+      setDocVersion(res.version);
+      setIsDirty(false);
+      if (!silent) message.success("已保存");
+    } catch (error: any) {
+      if (error?.response?.status === 409) message.warning("数据已被修改，请刷新后再保存");
+      else message.error("保存失败");
+    } finally {
+      setSaving(false);
+    }
+  };
+
+  useEffect(() => {
+    if (!isDirty || saving || !episodeData) return;
+    const timer = window.setTimeout(() => void handleSave(true), 800);
+    return () => window.clearTimeout(timer);
+  }, [isDirty, saving, episodeData, overviewText, segDirectorMap, docVersion, pid]);
+
+  if (loading) return <Spin size="large" style={{ display: "block", margin: "100px auto" }} />;
+
+  const segments = episodeData?.segments || [];
+
+  return (
+    <div className="page-enter workspace-page">
+      <PageHeader
+        icon={<EditOutlined />}
+        title={project?.name + " · 导演阐述"}
+        subtitle={`整集表达与分段导演说明 · ${segments.length} 个分段`}
+        breadcrumb={[{ label: "项目列表", path: "/" }, { label: project?.name }]}
+        extra={
+          <Button type="primary" icon={<CheckCircleOutlined />} onClick={() => handleSave()} loading={saving}>
+            {saving ? "保存中…" : isDirty ? "立即保存 *" : "已保存"}
+          </Button>
+        }
+      />
+
+      <Card
+        title="整集导演总阐述"
+        style={{ marginBottom: 14, border: "1px solid var(--border-default)", background: "var(--bg-card)" }}
+      >
+        <ExpandableTextArea
+          value={overviewText}
+          onChange={(event) => { setOverviewText(event.target.value); setIsDirty(true); }}
+          rows={6}
+          expandTitle="放大编辑导演总阐述"
+          placeholder="整集导演总阐述（可编辑，保存后 AI 会按最新执行）..."
+          style={{ fontSize: 14, lineHeight: 1.8 }}
+        />
+      </Card>
+
+      {segments.length === 0 ? (
+        <Empty description="暂无分段数据，请先完成剧本分析" style={{ marginTop: 40 }} />
+      ) : (
+        segments.map((segment: any) => (
+          <Card
+            key={segment.segment_id}
+            size="small"
+            title={
+              <Space size={8}>
+                <Tag color="blue">{segment.segment_id}</Tag>
+                <span style={{ color: "var(--text-secondary)", fontSize: 13 }}>
+                  {segment.scene} · {segment.duration}s
+                </span>
+              </Space>
+            }
+            style={{ marginBottom: 8, border: "1px solid var(--border-default)", background: "var(--bg-card)" }}
+          >
+            <div style={{ display: "grid", gridTemplateColumns: "1fr 1fr", gap: 16 }}>
+              <div>
+                <Typography.Text strong>剧本原文</Typography.Text>
+                <div style={{
+                  whiteSpace: "pre-wrap", padding: 8,
+                  background: "var(--bg-input)", borderRadius: "var(--radius-sm)",
+                  marginTop: 4, fontSize: 13, color: "var(--text-primary)",
+                  maxHeight: 150, overflow: "auto",
+                  border: "1px solid var(--border-default)",
+                }}>
+                  {segment.original_script_text}
+                </div>
+              </div>
+              <div>
+                <Typography.Text strong>导演阐述</Typography.Text>
+                <ExpandableTextArea
+                  value={segDirectorMap[segment.segment_id] || ""}
+                  onChange={(event) => {
+                    setSegDirectorMap((prev) => ({ ...prev, [segment.segment_id]: event.target.value }));
+                    setIsDirty(true);
+                  }}
+                  rows={5}
+                  expandTitle="放大编辑导演阐述"
+                  placeholder="本段导演阐述（可编辑，保存后 AI 会按最新执行）..."
+                  style={{ marginTop: 4, fontSize: 13, lineHeight: 1.8 }}
+                />
+              </div>
+            </div>
+          </Card>
+        ))
+      )}
+    </div>
+  );
+}

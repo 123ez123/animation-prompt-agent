@@ -64,6 +64,10 @@ def test_batch_prompt_carries_asset_images_and_geo_rules() -> None:
         assert "@资产林夏" in text or "@资产 林夏" in text
         assert "GEO 空间图" in text
         assert "不要写 24fps、25fps、30fps" in text
+        assert "职责优先级（必须严格遵守）" in text
+        assert "剧本原文锁定剧情事实" in text
+        assert "导演阐述拥有表演与摄影的最高决定权" in text
+        assert "剧本写“特写”、导演阐述写“广角”时，执行广角" in text
 
         stripped = _messages_without_images(messages)
         assert all("image_url" not in str(msg.get("content", "")) for msg in stripped)

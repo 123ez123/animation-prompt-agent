@@ -18,10 +18,12 @@ class ProjectCreate(BaseModel):
 
 class ProjectUpdate(BaseModel):
     name: str | None = None
+    folder_id: str | None = None
 
 
 class ProjectResponse(BaseModel):
     id: str
+    folder_id: str = ""
     name: str
     visual_style: str
     target_model: str
@@ -29,6 +31,16 @@ class ProjectResponse(BaseModel):
     created_at: str
     thumbnail_url: str = ""
     deleted_at: str = ""
+
+
+class ProjectFolderCreate(BaseModel):
+    name: str
+
+
+class ProjectFolderResponse(BaseModel):
+    id: str
+    name: str
+    created_at: str
 
 
 # ── 文档 ──
@@ -74,6 +86,15 @@ class JobListItem(BaseModel):
 
 class ChatRequest(BaseModel):
     message: str
+
+
+class TextReviewRequest(BaseModel):
+    text: str = ""
+    text_type: str = "director_statement"  # director_statement | video_prompt
+
+
+class TextReviewResponse(BaseModel):
+    reply: str
 
 
 class ChatAction(BaseModel):

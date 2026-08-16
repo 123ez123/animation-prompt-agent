@@ -54,6 +54,19 @@ def _find_asset(data: dict, asset_id: str) -> dict | None:
     return next((a for a in data.get("assets", []) if a.get("id") == asset_id), None)
 
 
+def _archive_current_asset_version(asset: dict) -> None:
+    """将当前图片放入版本历史，供手动替换、AI 重生成与撤销误操作时回看。"""
+    old_path = str(asset.get("path") or "")
+    old_prompt = str(asset.get("gen_prompt") or "")
+    if not old_path and not old_prompt:
+        return
+    previous = {"path": old_path, "prompt": old_prompt}
+    history = list(asset.get("gen_history") or [])
+    # 同一张图不重复记录，避免反复点操作把版本列表塞满。
+    history = [item for item in history if item.get("path") != old_path]
+    asset["gen_history"] = [previous, *history][:20]
+
+
 async def _describe_asset_image(img_bytes: bytes, asset_type: str, asset_name: str) -> str:
     """资产图生成后，用看图模型读图，生成详细视觉描述写回 notes。失败返回空串。
 
@@ -306,6 +319,9 @@ async def upload_asset_file(
     url = await storage.save(pid, relative, content)
 
     def update_uploaded_asset(a: dict) -> None:
+        if asset_type != "sound":
+            # 手动拖入的图和 AI 重生成一样是一个新版本，旧图必须可回退。
+            _archive_current_asset_version(a)
         patch = {
             "path": url,
             "status": "ready",
@@ -327,6 +343,7 @@ async def upload_asset_file(
     asset, _ = _atomic_asset_update(pid, aid, update_uploaded_asset, db)
     latest_data, _ = _get_episode_data(pid, db)
     _sync_asset_to_library(pid, latest_data, asset, db)
+    _sync_asset_to_storyboard(pid, asset, db)
     add_operation_log(
         db,
         project_id=pid,
@@ -352,14 +369,35 @@ async def upload_asset_image(
 
 @router.post("/api/projects/{pid}/assets/{aid}/none")
 def mark_asset_none(pid: str, aid: str, db: Session = Depends(get_db)):
+    def mark_none(asset: dict) -> None:
+        _archive_current_asset_version(asset)
+        asset.update({"path": "", "status": "none"})
+
     asset, _ = _atomic_asset_update(
         pid, aid,
-        lambda a: a.update({"path": "", "status": "none"}),
+        mark_none,
         db,
     )
     latest_data, _ = _get_episode_data(pid, db)
     _sync_asset_to_library(pid, latest_data, asset, db)
+    _sync_asset_to_storyboard(pid, asset, db)
     add_operation_log(db, project_id=pid, action="asset.none", message=f"标记无资产：{aid}", detail={"asset_id": aid})
+    db.commit()
+    return {"ok": True, "asset": asset}
+
+
+@router.post("/api/projects/{pid}/assets/{aid}/restore")
+def restore_asset_from_none(pid: str, aid: str, db: Session = Depends(get_db)):
+    """撤销“无资产”标记，恢复为空资产状态，允许继续拖入或生成新版本。"""
+    asset, _ = _atomic_asset_update(
+        pid, aid,
+        lambda a: a.update({"path": "", "status": "pending", "generation_status": "ready", "generation_error": "", "renderJobId": ""}),
+        db,
+    )
+    latest_data, _ = _get_episode_data(pid, db)
+    _sync_asset_to_library(pid, latest_data, asset, db)
+    _sync_asset_to_storyboard(pid, asset, db)
+    add_operation_log(db, project_id=pid, action="asset.restore", message=f"撤销无资产标记：{aid}", detail={"asset_id": aid})
     db.commit()
     return {"ok": True, "asset": asset}
 
@@ -1022,15 +1060,7 @@ async def _generate_asset_image_now(pid: str, aid: str, body: dict, db: Session,
 
     def _apply(asset_latest: dict) -> str:
         # 旧图 + 旧 prompt 推入 gen_history（基于 DB 最新数据）
-        old_path = asset_latest.get("path", "")
-        old_prompt_val = asset_latest.get("gen_prompt", "")
-        prev_entry = None
-        if old_path or old_prompt_val:
-            prev_entry = {"path": old_path, "prompt": old_prompt_val}
-        history = list(asset_latest.get("gen_history") or [])
-        if prev_entry:
-            history.insert(0, prev_entry)
-        asset_latest["gen_history"] = history[:20]
+        _archive_current_asset_version(asset_latest)
 
         if detailed_note:
             asset_latest["notes"] = detailed_note

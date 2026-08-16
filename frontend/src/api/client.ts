@@ -5,6 +5,7 @@ const api = axios.create({ baseURL: "/api" });
 // ── 项目 ──
 export interface ProjectItem {
   id: string;
+  folder_id?: string;
   name: string;
   visual_style: string;
   target_model: string;
@@ -13,7 +14,17 @@ export interface ProjectItem {
   thumbnail_url?: string;
   deleted_at?: string;
 }
+export interface ProjectFolder {
+  id: string;
+  name: string;
+  created_at: string;
+}
 export const listProjects = () => api.get("/projects").then((r) => r.data as ProjectItem[]);
+export const listProjectFolders = () => api.get("/projects/folders").then((r) => r.data as ProjectFolder[]);
+export const createProjectFolder = (body: { name: string }) =>
+  api.post("/projects/folders", body).then((r) => r.data as ProjectFolder);
+export const deleteProjectFolder = (folderId: string) =>
+  api.delete(`/projects/folders/${folderId}`).then((r) => r.data as { ok: boolean; moved_projects: number });
 export const listDeletedProjects = () => api.get("/projects/trash").then((r) => r.data as ProjectItem[]);
 export const createProject = (body: {
   name: string;
@@ -23,7 +34,7 @@ export const createProject = (body: {
 }) => api.post("/projects", body).then((r) => r.data);
 export const getProject = (pid: string) =>
   api.get(`/projects/${pid}`).then((r) => r.data);
-export const updateProject = (pid: string, body: { name?: string }) =>
+export const updateProject = (pid: string, body: { name?: string; folder_id?: string }) =>
   api.patch(`/projects/${pid}`, body).then((r) => r.data as ProjectItem);
 export const deleteProject = (pid: string) =>
   api.delete(`/projects/${pid}`).then((r) => r.data);
@@ -86,6 +97,8 @@ export const uploadAssetFile = (
 };
 export const markAssetNone = (pid: string, aid: string) =>
   api.post(`/projects/${pid}/assets/${aid}/none`).then((r) => r.data);
+export const restoreAssetFromNone = (pid: string, aid: string) =>
+  api.post(`/projects/${pid}/assets/${aid}/restore`).then((r) => r.data);
 export const generateAssetImage = (pid: string, aid: string, prompt?: string) =>
   api.post(`/projects/${pid}/assets/${aid}/generate`, prompt ? { prompt } : {}).then((r) => r.data);
 export const generateAssetImageJob = (pid: string, aid: string, prompt?: string) =>
@@ -247,6 +260,18 @@ export const getSkill = () =>
   api.get("/settings/skill").then((r) => r.data);
 export const updateSkill = (content: string) =>
   api.put("/settings/skill", { content }).then((r) => r.data);
+export interface DirectingSkill {
+  id: string;
+  name: string;
+  description: string;
+  content: string;
+}
+export const listDirectingSkills = () =>
+  api.get("/settings/directing-skills").then((r) => r.data as Promise<DirectingSkill[]>);
+export const updateDirectingSkill = (skill: DirectingSkill) =>
+  api.put(`/settings/directing-skills/${skill.id}`, skill).then((r) => r.data as Promise<DirectingSkill>);
+export const createDirectingSkill = (body: Pick<DirectingSkill, "name" | "description"> & { content?: string }) =>
+  api.post("/settings/directing-skills", body).then((r) => r.data as Promise<DirectingSkill>);
 export const getServiceStatus = () =>
   api.get("/settings/status").then((r) => r.data as Promise<{
     llm_ready: boolean;
@@ -263,5 +288,9 @@ export const agentChat = (pid: string, message: string) =>
   api.post(`/projects/${pid}/chat`, { message }).then((r) => r.data);
 export const getChatHistory = (pid: string) =>
   api.get(`/projects/${pid}/chat/history`).then((r) => r.data);
+export const reviewDirectorText = (pid: string, text: string, textType: "director_statement" | "video_prompt") =>
+  api.post(`/projects/${pid}/chat/review-text`, { text, text_type: textType }).then((r) => r.data as Promise<{ reply: string }>);
+export const reviewProjectText = (pid: string, textType: "director_statement" | "video_prompt") =>
+  api.post(`/projects/${pid}/chat/review-project-text`, { text_type: textType }).then((r) => r.data as Promise<{ reply: string }>);
 
 export default api;

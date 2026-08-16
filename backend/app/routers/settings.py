@@ -2,9 +2,10 @@
 from __future__ import annotations
 
 import json
+import re
 from pathlib import Path
 
-from fastapi import APIRouter
+from fastapi import APIRouter, HTTPException
 from pydantic import BaseModel
 
 from ..config import settings
@@ -13,6 +14,7 @@ router = APIRouter(prefix="/api/settings", tags=["settings"])
 
 SETTINGS_FILE = settings.data_dir / "settings.json"
 SKILL_FILE = settings.data_dir / "prompt_skill.md"
+DIRECTING_SKILLS_FILE = settings.data_dir / "directing_skills.json"
 
 _BUILTIN_SKILL = Path(__file__).resolve().parents[3] / "prompts" / "prompt_skill.md"
 
@@ -232,6 +234,121 @@ class SkillDoc(BaseModel):
     content: str
 
 
+class DirectingSkillDoc(BaseModel):
+    id: str
+    name: str
+    description: str = ""
+    content: str
+
+
+class DirectingSkillCreate(BaseModel):
+    name: str
+    description: str = ""
+    content: str = ""
+
+
+_BUILTIN_DIRECTING_SKILLS = [
+    {
+        "id": "suspense-information-control",
+        "name": "悬疑信息控制",
+        "description": "用遮挡、视线和空间留白控制信息揭示。",
+        "content": """# 悬疑信息控制
+适用范围：摄影、构图、表演、剪辑节奏。
+- 先让观众看见人物的反应或不安，再有限度展示原因；关键来源可用门缝、反射、前景遮挡或画外声保留。
+- 构图保留可疑空白区和明确视线方向；镜头缓慢推进或克制横移，不用无动机的快速摇镜。
+- 表演收敛：紧张通过停顿、呼吸、手指和眼神完成，不用夸张表情抢走悬念。
+- 每段只揭示一个新增信息，结尾停在可读但未完全解释的状态。
+禁止：改变剧情事实、时长、资产引用、输出结构或音频硬规则。""",
+    },
+    {
+        "id": "restrained-realism",
+        "name": "克制现实主义",
+        "description": "自然调度与微表情，避免刻意炫技。",
+        "content": """# 克制现实主义
+适用范围：摄影、构图、表演、光线、节奏。
+- 摄影优先观察人物关系：中近景与稳定机位为主，运镜只跟随明确动作或情绪变化。
+- 表演保持生活化，情绪由呼吸、停顿、视线回避、手部小动作和说话速度变化表现。
+- 光线遵循场景真实光源，色彩克制，环境保留生活痕迹；不使用无理由的强特效或夸张姿态。
+- 镜头切换服务信息和反应，留出理解与沉默的节拍。
+禁止：改变剧情事实、时长、资产引用、输出结构或音频硬规则。""",
+    },
+    {
+        "id": "epic-spatial-staging",
+        "name": "史诗空间调度",
+        "description": "用尺度、地形和人物站位建立宏大叙事。",
+        "content": """# 史诗空间调度
+适用范围：摄影、构图、调度、光线、节奏。
+- 新空间先用功能性全景建立地形、边界、主体尺度与行动方向，再进入人物反应或关键动作。
+- 人物、载具和建筑必须有清楚前中后景层次与地面接触点；运动路径从起点到落点可读。
+- 运镜保持单一主行为：缓慢推进、平移跟随、升降揭示或环绕其一，不在一镜内堆叠多种复杂运动。
+- 表演以明确重心、停顿和群体站位呈现力量关系；光线强调轮廓、纵深与环境尺度。
+禁止：改变剧情事实、时长、资产引用、输出结构或音频硬规则。""",
+    },
+    {
+        "id": "kinetic-pursuit",
+        "name": "动感追踪调度",
+        "description": "适合追逐、逃跑、救援和高能行动。",
+        "content": """# 动感追踪调度
+适用范围：摄影、构图、动作节奏、表演。
+- 先明确追逐双方的相对位置、方向和目标，再让镜头跟随一个清楚的主动作路径。
+- 运镜使用贴身跟拍、侧向平移或前后追随之一；镜头运动与人物速度一致，避免无依据的乱晃。
+- 动作分为起势、推进、接触或转折、结果四个可读阶段；每段结束留下稳定的最终站位。
+- 表演强调重心、呼吸、反应和障碍物互动，镜头只突出一个关键风险点。
+禁止：改变剧情事实、时长、资产引用、输出结构或音频硬规则。""",
+    },
+    {
+        "id": "emotional-micro-performance",
+        "name": "情绪微表情表演",
+        "description": "用眼神、呼吸与细微动作承载情绪转折。",
+        "content": """# 情绪微表情表演
+适用范围：表演、构图、摄影、节奏。
+- 景别优先服务情绪证据：需要读眼神时用近景或特写，需要读关系压力时保留双人空间。
+- 每段只完成一个清楚情绪变化，例如强撑到动摇、警觉到确认、冷静到失控；变化必须在表情、呼吸、姿态或语速上可见。
+- 镜头运动极少且有动机，可在情绪临界点缓慢靠近；不要用快速剪辑替代表演。
+- 环境声和停顿为情绪留白服务，结尾停在可被下一段承接的表情或站位。
+禁止：改变剧情事实、时长、资产引用、输出结构或音频硬规则。""",
+    },
+]
+
+
+def _load_directing_skills() -> list[dict]:
+    """读取风格 Skill 库；首次使用写入可编辑的中文内置模板。"""
+    if not DIRECTING_SKILLS_FILE.exists():
+        DIRECTING_SKILLS_FILE.parent.mkdir(parents=True, exist_ok=True)
+        DIRECTING_SKILLS_FILE.write_text(json.dumps(_BUILTIN_DIRECTING_SKILLS, ensure_ascii=False, indent=2), "utf-8")
+        return [dict(item) for item in _BUILTIN_DIRECTING_SKILLS]
+    try:
+        data = json.loads(DIRECTING_SKILLS_FILE.read_text("utf-8"))
+    except (OSError, json.JSONDecodeError):
+        return [dict(item) for item in _BUILTIN_DIRECTING_SKILLS]
+    return data if isinstance(data, list) else [dict(item) for item in _BUILTIN_DIRECTING_SKILLS]
+
+
+def _save_directing_skills(items: list[dict]) -> None:
+    DIRECTING_SKILLS_FILE.parent.mkdir(parents=True, exist_ok=True)
+    DIRECTING_SKILLS_FILE.write_text(json.dumps(items, ensure_ascii=False, indent=2), "utf-8")
+
+
+def get_directing_skill(skill_id: str) -> dict | None:
+    if not skill_id:
+        return None
+    return next((item for item in _load_directing_skills() if item.get("id") == skill_id), None)
+
+
+def compose_prompt_skill(base_skill: str, directing_skill_id: str = "") -> str:
+    """主 Seedance Skill 始终在前；风格 Skill 只作为受限的导演方法叠加。"""
+    selected = get_directing_skill(directing_skill_id)
+    if not selected:
+        return base_skill
+    return f"""{base_skill}
+
+\n# 可选导演方法（次级规则）
+名称：{selected.get('name', '未命名风格')}
+{selected.get('content', '')}
+
+该导演方法只能影响摄影、构图、调度、表演、节奏、光线和氛围。它与主 Seedance Skill、平台能力、时长、资产引用、音频硬规则或剧情事实冲突时，一律以主 Seedance Skill 和剧情事实为准。"""
+
+
 @router.get("/skill")
 def get_skill() -> SkillDoc:
     return SkillDoc(content=load_skill_text())
@@ -243,3 +360,42 @@ def update_skill(body: SkillDoc) -> SkillDoc:
     SKILL_FILE.write_text(body.content, "utf-8")
     _clear_skill_cache()
     return SkillDoc(content=body.content)
+
+
+@router.get("/directing-skills")
+def list_directing_skills() -> list[DirectingSkillDoc]:
+    return [DirectingSkillDoc(**item) for item in _load_directing_skills()]
+
+
+@router.put("/directing-skills/{skill_id}")
+def update_directing_skill(skill_id: str, body: DirectingSkillDoc) -> DirectingSkillDoc:
+    if body.id != skill_id:
+        raise HTTPException(400, "Skill id 不可修改")
+    items = _load_directing_skills()
+    index = next((i for i, item in enumerate(items) if item.get("id") == skill_id), None)
+    if index is None:
+        raise HTTPException(404, "风格 Skill 不存在")
+    items[index] = body.model_dump()
+    _save_directing_skills(items)
+    return body
+
+
+@router.post("/directing-skills")
+def create_directing_skill(body: DirectingSkillCreate) -> DirectingSkillDoc:
+    items = _load_directing_skills()
+    stem = re.sub(r"[^a-z0-9]+", "-", body.name.lower()).strip("-") or "custom-style"
+    skill_id = stem
+    number = 2
+    existing = {str(item.get("id", "")) for item in items}
+    while skill_id in existing:
+        skill_id = f"{stem}-{number}"
+        number += 1
+    item = DirectingSkillDoc(
+        id=skill_id,
+        name=body.name.strip() or "未命名风格",
+        description=body.description.strip(),
+        content=body.content.strip() or "# 自定义导演方法\n适用范围：摄影、构图、表演与节奏。\n",
+    )
+    items.append(item.model_dump())
+    _save_directing_skills(items)
+    return item

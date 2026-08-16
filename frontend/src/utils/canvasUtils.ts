@@ -162,9 +162,11 @@ export function buildVideoReferenceText(media: InputMedia[]): string {
 
 export function stripAutoReferenceText(prompt: string): string {
   return (prompt || "")
-    .replace(/^@(图|image|voice)\d+[：:].*(?:\n|$)/gm, "")
+    // 后端会把声音参考转成火山方舟识别的 @AudioN；编辑器必须一并清掉旧编号，
+    // 再依据当前连线重新编号，避免删除/换线后文字与真正提交的素材错位。
+    .replace(/^@(图|image|voice|audio)\d+[：:].*(?:\n|$)/gim, "")
     .replace(/^@资产[：:].*(?:\n|$)/gm, "")
-    .replace(/当前参考素材\s*\n(?:^@(图|image|voice)\d+[：:].*(?:\n|$)|^@资产[：:].*(?:\n|$))+/gm, "")
+    .replace(/当前参考素材\s*\n(?:^@(图|image|voice|audio)\d+[：:].*(?:\n|$)|^@资产[：:].*(?:\n|$))+/gim, "")
     .replace(/^当前参考素材\s*$/gm, "")
     .replace(/\n{3,}/g, "\n\n")
     .trim();
@@ -312,6 +314,8 @@ export function createNode(
           status: "none",
           assetChips: [],
           imagePool: [],
+          // 独立新建的节点是自由生图；从已有素材拖出时才按分镜参考图处理。
+          generationMode: sourceNode ? "storyboard" : "freeform",
         },
       };
     }

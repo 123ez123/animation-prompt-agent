@@ -11,7 +11,13 @@ from pathlib import Path
 from PIL import Image
 
 from backend.app.config import settings
-from backend.app.routers.ai import _build_batch_multimodal_prompt, _messages_without_images
+from backend.app.routers.ai import _build_batch_multimodal_prompt, _messages_without_images, _prompt_declares_wrong_duration
+
+
+def test_prompt_duration_check_detects_model_retiming() -> None:
+    assert _prompt_declares_wrong_duration("生成规格\n总时长：8 秒", 13)
+    assert not _prompt_declares_wrong_duration("生成规格\n总时长：13 秒", 13)
+    assert not _prompt_declares_wrong_duration("没有总时长声明", 13)
 
 
 def test_batch_prompt_carries_asset_images_and_geo_rules() -> None:

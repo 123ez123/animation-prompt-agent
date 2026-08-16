@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import base64
 import json
 import logging
 import re
@@ -328,8 +329,49 @@ class VisionClient:
         return response.choices[0].message.content or ""
 
 
+def _network_error(e: Exception, action: str) -> RuntimeError | None:
+    """把 httpx 网络层异常翻译成用户可读的『网络原因』错误；非网络异常返回 None。
+
+    默认透传会得到 WriteTimeout('') / ReadError('') 这类 str 为空的报错，
+    界面上看不出是网络问题，误以为参数或图片有误。这里统一收口。
+    """
+    if isinstance(e, httpx.ConnectTimeout):
+        reason = "连接超时（代理节点慢 / 线路不通）"
+    elif isinstance(e, (httpx.ReadTimeout, httpx.WriteTimeout, httpx.PoolTimeout)):
+        reason = "请求超时（线路慢，与参数/图片无关）"
+    elif isinstance(e, httpx.ConnectError):
+        reason = "无法建立连接（DNS / 代理 / 线路问题）"
+    elif isinstance(e, (httpx.ReadError, httpx.WriteError)):
+        reason = "连接被中断（线路不稳定）"
+    elif isinstance(e, httpx.TimeoutException):
+        reason = "请求超时"
+    elif isinstance(e, httpx.NetworkError):
+        reason = "网络错误"
+    elif isinstance(e, httpx.TransportError):
+        reason = "网络传输错误"
+    else:
+        return None
+    return RuntimeError(f"网络原因：{action}时{reason}")
+
+
+async def _guard_network(action: str, coro):
+    """执行一次网络调用，把 httpx 网络异常翻译成『网络原因』错误；其他异常原样抛出。"""
+    try:
+        return await coro
+    except httpx.HTTPError as e:
+        err = _network_error(e, action)
+        if err:
+            raise err from e
+        raise
+
+
 class ImageGenClient:
     """Runninghub 图片生成 — 异步任务 API。"""
+
+    # 限制并发提交：批量渲染多段时并发提交会撑爆连接导致 ReadTimeout
+    _submit_semaphore = asyncio.Semaphore(6)
+    # 限制并发上传：本地参考图需先上传换 download_url，多图并发上传避免打爆连接
+    _upload_semaphore = asyncio.Semaphore(4)
 
     @property
     def is_configured(self) -> bool:
@@ -351,17 +393,18 @@ class ImageGenClient:
         }
         url = f"{self.base_url}/openapi/v2/{endpoint}"
         # write 超时放大：图生图会传 base64 参考图，body 大，默认 5s 写超时会 WriteTimeout
-        async with httpx.AsyncClient(timeout=httpx.Timeout(connect=15, read=120, write=120, pool=15)) as client:
-            resp = await client.post(url, headers=headers, json=payload)
-            print(f"[submit_task] {endpoint} status={resp.status_code} body={resp.text[:200]}", flush=True)
-            if resp.status_code >= 400:
-                detail = resp.text[:500]
-                raise RuntimeError(f"Runninghub API 返回 {resp.status_code}: {detail}")
-            data = resp.json()
-            task_id = data.get("taskId") or data.get("data", {}).get("taskId", "")
-            if not task_id:
-                raise RuntimeError(f"Runninghub 返回中未找到 taskId: {json.dumps(data, ensure_ascii=False)[:500]}")
-            return task_id
+        async with self._submit_semaphore:
+            async with httpx.AsyncClient(timeout=httpx.Timeout(connect=15, read=120, write=120, pool=15)) as client:
+                resp = await _guard_network("提交任务到 RunningHub", client.post(url, headers=headers, json=payload))
+                print(f"[submit_task] {endpoint} status={resp.status_code} body={resp.text[:200]}", flush=True)
+                if resp.status_code >= 400:
+                    detail = resp.text[:500]
+                    raise RuntimeError(f"Runninghub API 返回 {resp.status_code}: {detail}")
+                data = resp.json()
+                task_id = data.get("taskId") or data.get("data", {}).get("taskId", "")
+                if not task_id:
+                    raise RuntimeError(f"Runninghub 返回中未找到 taskId: {json.dumps(data, ensure_ascii=False)[:500]}")
+                return task_id
 
     async def poll_task(
         self,
@@ -377,11 +420,24 @@ class ImageGenClient:
         elapsed = 0.0
         async with httpx.AsyncClient(timeout=15) as client:
             while elapsed < max_wait:
-                resp = await client.post(
-                    f"{self.base_url}/openapi/v2/query",
-                    headers=headers,
-                    json={"taskId": task_id},
-                )
+                try:
+                    resp = await _guard_network(
+                        "查询 RunningHub 任务结果",
+                        client.post(
+                            f"{self.base_url}/openapi/v2/query",
+                            headers=headers,
+                            json={"taskId": task_id},
+                        ),
+                    )
+                except RuntimeError as e:
+                    # 任务已经提交成功，查询时的网络抖动（超时/中断）不应判死：
+                    # RunningHub 侧任务仍在跑，重试查询即可。
+                    if str(e).startswith("网络原因"):
+                        print(f"[poll_task] {task_id} 查询网络抖动，稍后重试：{e}", flush=True)
+                        await asyncio.sleep(interval)
+                        elapsed += interval
+                        continue
+                    raise
                 resp.raise_for_status()
                 data = resp.json()
                 status = data.get("status", "")
@@ -389,7 +445,69 @@ class ImageGenClient:
                     return data
                 await asyncio.sleep(interval)
                 elapsed += interval
-        return {"status": "TIMEOUT", "errorMessage": f"任务 {task_id} 超时（{max_wait}s）"}
+        return {"status": "TIMEOUT", "errorMessage": f"任务 {task_id} 查询超时（{max_wait}s），任务可能仍在 RunningHub 运行或已生成，请稍后重试"}
+
+    @staticmethod
+    def _data_uri_to_bytes(uri: str) -> tuple[bytes, str, str] | None:
+        """解析 data:image/...;base64,... 为 (bytes, mime, 扩展名)；非 data: URI 返回 None。"""
+        if not uri.startswith("data:"):
+            return None
+        try:
+            header, b64 = uri.split(",", 1)
+            mime = header[5:].split(";")[0].strip() or "image/png"
+            ext = {"image/png": ".png", "image/jpeg": ".jpg", "image/webp": ".webp"}.get(mime, ".png")
+            return base64.b64decode(b64), mime, ext
+        except Exception:
+            return None
+
+    async def upload_file(self, file_bytes: bytes, filename: str, mime_type: str) -> str:
+        """上传本地文件到 RunningHub，返回可直接用于 imageUrls 的 download_url。
+
+        RunningHub 标准模型 API 的 imageUrls 只接受公网 URL，不接受 base64 data URI；
+        本地图片需先 POST /openapi/v2/media/upload/binary 换取 download_url。
+        上传是幂等操作，网络抖动（超时/中断）时退避重试，最多 3 次。
+        """
+        url = f"{self.base_url}/openapi/v2/media/upload/binary"
+        headers = {"Authorization": f"Bearer {self.api_key}"}
+        last_net_err: RuntimeError | None = None
+        for attempt in range(3):
+            try:
+                async with self._upload_semaphore:
+                    async with httpx.AsyncClient(timeout=httpx.Timeout(connect=15, read=60, write=60, pool=15)) as client:
+                        resp = await _guard_network("上传参考图到 RunningHub", client.post(url, headers=headers, files={"file": (filename, file_bytes, mime_type)}))
+                        if resp.status_code >= 400:
+                            raise RuntimeError(f"Runninghub 上传返回 {resp.status_code}: {resp.text[:500]}")
+                        data = resp.json()
+                        if data.get("code") != 0:
+                            raise RuntimeError(f"Runninghub 上传失败: {data.get('message') or data.get('msg') or data}")
+                        download_url = (data.get("data") or {}).get("download_url")
+                        if not download_url:
+                            raise RuntimeError(f"Runninghub 上传响应缺少 download_url: {json.dumps(data, ensure_ascii=False)[:500]}")
+                        return download_url
+            except RuntimeError as e:
+                if str(e).startswith("网络原因") and attempt < 2:
+                    last_net_err = e
+                    print(f"[upload_file] {filename} 上传网络抖动，第 {attempt + 1} 次重试：{e}", flush=True)
+                    await asyncio.sleep(2 * (attempt + 1))
+                    continue
+                raise
+        raise last_net_err if last_net_err else RuntimeError("上传参考图到 RunningHub 失败")
+
+    async def _to_remote_urls(self, image_urls: list[str]) -> list[str]:
+        """把 imageUrls 里的 base64 data URI 先上传换 download_url；公网 http(s) URL 原样保留。"""
+        out: list[str] = list(image_urls)
+        pending: list[tuple[int, bytes, str, str]] = []  # (index, bytes, mime, ext)
+        for i, uri in enumerate(out):
+            parsed = self._data_uri_to_bytes(uri)
+            if parsed:
+                pending.append((i, parsed[0], parsed[1], parsed[2]))
+        if pending:
+            results = await asyncio.gather(
+                *(self.upload_file(b, f"ref_{i}{ext}", mime) for i, b, mime, ext in pending)
+            )
+            for (i, _b, _m, _e), url in zip(pending, results):
+                out[i] = url
+        return out
 
     async def generate_image(
         self,
@@ -425,12 +543,15 @@ class ImageGenClient:
         extra_params: dict[str, Any] | None = None,
     ) -> dict[str, Any]:
         """提交图生图任务并等待完成。默认 16:9, 2K。
-        参数遵循 Runninghub 标准模型 API：imageUrls (数组, ≤14), prompt, resolution, aspectRatio。"""
+        参数遵循 Runninghub 标准模型 API：imageUrls (公网 URL 数组, ≤10), prompt, resolution, aspectRatio。
+        传入的 base64 data URI 会自动先上传到 RunningHub 换取 download_url。"""
         ep = endpoint or settings.image_to_image_endpoint
         if not ep:
             raise ValueError("未配置图生图端点")
+        # 本地 base64 参考图先上传换 download_url（imageUrls 只接受公网 URL，不接受 data URI）
+        remote_urls = await self._to_remote_urls(image_urls)
         params: dict[str, Any] = {
-            "imageUrls": image_urls[:14],  # API 限制最多 14 张
+            "imageUrls": remote_urls[:10],  # API 限制最多 10 张
             "prompt": prompt,
             "aspectRatio": aspect_ratio,
             "resolution": resolution,
@@ -444,7 +565,7 @@ class ImageGenClient:
     async def download_image(self, url: str, save_path: str) -> None:
         """下载生成的图片到本地。"""
         async with httpx.AsyncClient(timeout=60) as client:
-            resp = await client.get(url)
+            resp = await _guard_network("下载生成图片", client.get(url))
             resp.raise_for_status()
             Path(save_path).parent.mkdir(parents=True, exist_ok=True)
             Path(save_path).write_bytes(resp.content)

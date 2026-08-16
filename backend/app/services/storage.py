@@ -20,7 +20,18 @@ def storyboard_dir(project_id: str) -> Path:
     return p
 
 
-def asset_disk_path(project_id: str, asset: dict, original_name: str) -> tuple[Path, str]:
+def asset_disk_path(
+    project_id: str,
+    asset: dict,
+    original_name: str,
+    version: str = "",
+) -> tuple[Path, str]:
+    """返回资产存储路径。
+
+    ``version`` 只用于平台生成的资产。每次生成带上版本号，避免新图覆盖旧图后
+    浏览器仍从缓存读取旧内容，也让 ``gen_history`` 中的历史路径真正可回看。
+    手动上传保持原有稳定文件名，兼容既有项目和外部链接。
+    """
     extension = Path(original_name).suffix.lower()
     asset_type = asset.get("type")
     allowed = ALLOWED_AUDIO_EXTENSIONS if asset_type == "sound" else ALLOWED_IMAGE_EXTENSIONS
@@ -31,7 +42,9 @@ def asset_disk_path(project_id: str, asset: dict, original_name: str) -> tuple[P
     folder = ASSET_FOLDERS.get(asset.get("type"))
     if not folder:
         raise ValueError(f"无效资产类型：{asset.get('type')}")
-    filename = f"{safe_name(str(asset.get('id', 'A')))}-{safe_name(str(asset.get('name', 'asset')))}{extension}"
+    basename = f"{safe_name(str(asset.get('id', 'A')))}-{safe_name(str(asset.get('name', 'asset')))}"
+    version_suffix = f"--{safe_name(version)}" if version else ""
+    filename = f"{basename}{version_suffix}{extension}"
     relative = f"assets/{folder}/{filename}"
     target = project_data_dir(project_id) / relative
     return target, relative

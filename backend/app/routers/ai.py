@@ -11,13 +11,13 @@ import secrets
 from datetime import datetime
 from pathlib import Path
 
-from fastapi import APIRouter, Depends, HTTPException
+from fastapi import APIRouter, Depends, HTTPException, Query
 from sqlalchemy.orm import Session
 
 from ..config import settings
 from ..database import get_db
 from ..models import Document, Job, Project
-from ..schemas import JobResponse
+from ..schemas import JobListItem, JobResponse
 from ..services.ai_clients import llm_client
 from ..services.asset_library import (
     collect_reusable_assets,
@@ -636,6 +636,7 @@ def _build_single_multimodal_prompt(
 请根据以上 Skill 规则、完整剧本、分段信息，以及资产参考图，为当前分段生成视频生成提示词。
 
 要求：
+- 时长硬约束：当前分段的既定时长是 {seg.get('duration', '')} 秒。提示词中的“总时长”和所有时间轴的最终落点必须与这个时长一致，绝不自行缩短、延长或改写时长。
 - 必须包含“当前参考素材”区块，逐条写清本段使用的 @imageN 与 @资产名，例如“@image1 @资产林夏：红发、金黄色上衣，锁定脸型和体型比例”
 - 如果本段有角色对白，必须在“当前参考素材”区块写入该角色的 @voiceN 音色资产，例如“@voice1 @资产林夏音色：清亮但克制的少女声线，锁定音色、语速和情绪尺度”
 - 结合参考图的视觉特征，在提示词中用 @imageN + @资产名 标注各资产的关键视觉描述；不要把多个角色共用同一个 @imageN
@@ -801,6 +802,24 @@ async def regenerate_single_prompt(pid: str, body: dict, db: Session = Depends(g
             msg2 = await llm_client.chat(_messages_without_images(retry_messages), max_tokens=16384, reasoning_effort="low")
         cleaned = _clean_prompt_output(msg2)
 
+    # 模型偶尔会把已拆好的片段长度改短（例如 13 秒改成 8 秒）。
+    # 这是成片节奏错误，必须用原始分段数据再约束一次，不能让错误提示词直接落库。
+    expected_duration = seg.get("duration")
+    if _prompt_declares_wrong_duration(cleaned, expected_duration):
+        duration_fix_content = messages[1]["content"] if len(messages) > 1 else ""
+        if isinstance(duration_fix_content, list):
+            duration_fix_content = [
+                *duration_fix_content,
+                {"type": "text", "text": f"上一版违反了时长硬约束。请完整重写当前分段提示词：总时长和最后时间轴落点必须严格为 {expected_duration} 秒；不要解释。"},
+            ]
+        else:
+            duration_fix_content = f"{duration_fix_content}\n\n上一版违反了时长硬约束。请完整重写：总时长和最后时间轴落点必须严格为 {expected_duration} 秒；不要解释。"
+        duration_fix_messages = [
+            {"role": "system", "content": "你是视频提示词生成器。只输出最终提示词。既定片段时长是硬约束，禁止自行缩短或延长。"},
+            {"role": "user", "content": duration_fix_content},
+        ]
+        cleaned = _clean_prompt_output(await llm_client.chat(duration_fix_messages, max_tokens=16384, reasoning_effort="low"))
+
     if not cleaned:
         raise HTTPException(500, "LLM 返回空结果，请重试或切换模型")
 
@@ -835,6 +854,47 @@ async def regenerate_single_prompt(pid: str, body: dict, db: Session = Depends(g
         "prompt": new_prompt,
         "fallback_text_only": fallback_text_only,
     }
+
+
+def _extract_progress(result: dict | None) -> str | None:
+    """从 job.result 里提取一行可读的进度摘要，避免把完整 result 塞进列表。"""
+    if not result:
+        return None
+    message = result.get("message")
+    if message:
+        return str(message)
+    stage = result.get("stage")
+    if stage and str(stage) not in {"", "done", "success", "complete"}:
+        return str(stage)
+    return None
+
+
+@router.get("/jobs")
+def list_jobs(
+    project_id: str | None = Query(default=None),
+    limit: int = Query(default=50, ge=1, le=200),
+    db: Session = Depends(get_db),
+) -> list[JobListItem]:
+    query = db.query(Job)
+    if project_id:
+        query = query.filter(Job.project_id == project_id)
+    rows = query.order_by(Job.created_at.desc(), Job.id.desc()).limit(limit).all()
+    items: list[JobListItem] = []
+    for job in rows:
+        try:
+            result = json.loads(job.result) if job.result else None
+        except (json.JSONDecodeError, TypeError):
+            result = None
+        items.append(JobListItem(
+            id=job.id,
+            project_id=job.project_id or "",
+            kind=job.kind,
+            status=job.status or "pending",
+            error=job.error or None,
+            progress=_extract_progress(result),
+            created_at=job.created_at or "",
+        ))
+    return items
 
 
 @router.get("/jobs/{job_id}")
@@ -1042,6 +1102,13 @@ async def _run_analysis(pid: str, job_id: str, script_text: str):
                                       "reused_asset_count": reuse_meta.get("reused_asset_count", 0),
                                       "segment_count": len(parsed.get("segments", [])),
                                       "errors": errors}, ensure_ascii=False)
+        add_operation_log(
+            db,
+            project_id=pid,
+            action="ai.analyze.complete",
+            message=f"剧本分析完成：{len(parsed.get('segments', []))} 段、{len(merged_assets)} 项资产",
+            detail={"job_id": job_id, "segment_count": len(parsed.get("segments", [])), "asset_count": len(merged_assets), "validation_errors": len(errors)},
+        )
         db.commit()
     except Exception as e:
         try:
@@ -1050,6 +1117,14 @@ async def _run_analysis(pid: str, job_id: str, script_text: str):
                 job2.status = "failed"
                 job2.error = str(e)
                 job2.result = json.dumps({"stage": "error", "error": str(e)}, ensure_ascii=False)
+                add_operation_log(
+                    db,
+                    project_id=pid,
+                    action="ai.analyze.failed",
+                    status="failed",
+                    message="剧本分析失败",
+                    detail={"job_id": job_id, "error": str(e)[:500]},
+                )
             db.commit()
         except Exception:
             pass
@@ -1098,6 +1173,17 @@ def _clean_prompt_output(raw: str) -> str:
             text = text.rstrip()[:-(len(suffix))].rstrip()
 
     return text.strip()
+
+
+def _prompt_declares_wrong_duration(prompt: str, expected_duration: int | float | None) -> bool:
+    """检查模型是否把既定分段时长擅自写错。"""
+    if not expected_duration:
+        return False
+    # 只检查“总时长”声明；时间轴应由模型完整重写，不能用字符串替换数字。
+    match = re.search(r"总时长\s*[：:]\s*(\d+(?:\.\d+)?)\s*秒", prompt or "")
+    if not match:
+        return False
+    return abs(float(match.group(1)) - float(expected_duration)) > 0.25
 
 
 def _looks_like_thinking(text: str) -> bool:
@@ -1154,11 +1240,12 @@ async def _run_prompt_generation(pid: str, job_id: str, episode_data: dict):
     流程：
     1. 读取完整剧本原文
     2. 收集全部资产图片（去重）
-    3. 将段落按每批 4 段切块，逐批构建多模态消息（Skill + 全文 + 该批段落 + 关联资产图片）
+    3. ≤15 段一次生成，>15 段拆成两批，逐批构建多模态消息（Skill + 全文 + 该批段落 + 关联资产图片）
     4. 每批解析分隔标记，合并为全部段落的提示词
 
-    分批原因：单次输出全部段落（如 19 段）会超过 Qwen 8192 token 输出上限导致
-    后段被截断，且生成耗时超过 macOS 系统代理的空闲超时导致连接被丢弃（卡死）。
+    分批原因：M3 已无 8192 输出上限，但一次请求输出过多段落会显著拉长单次耗时，
+    失败后整批重试成本高；保留「≤15 一次、>15 两批」的边界，既减少重复读剧本+资产图
+    的开销，又保留单次超时/失败的天然重试边界。
     """
     from ..database import SessionLocal
     from ..routers.settings import load_skill_text
@@ -1189,9 +1276,13 @@ async def _run_prompt_generation(pid: str, job_id: str, episode_data: dict):
         db.commit()
 
         # ── 分批调用：输出预算随提示词模式变化 ──
-        # M3 已无 8192 输出上限（最大 52 万 token），无需再按 4 段细分；每批 10 段
-        # 减少重复读剧本+资产图的开销。仍分两批，作为单次超时/失败的天然重试边界。
-        CHUNK_SIZE = 10
+        # M3 已无 8192 输出上限（最大 52 万 token），无需再按 4 段细分。
+        # 分段策略：≤15 段一次生成；>15 段拆成两批（每批 ceil(total/2)），
+        # 减少重复读剧本+资产图的开销，同时保留单次超时/失败的重试边界。
+        if total <= 15:
+            CHUNK_SIZE = total
+        else:
+            CHUNK_SIZE = math.ceil(total / 2)
         _mode = (settings.prompt_detail_mode or "auto").strip()
         if _mode in ("电影", "movie", "full", "详细"):
             CHUNK_MAX_TOKENS = 60000
@@ -1299,6 +1390,13 @@ async def _run_prompt_generation(pid: str, job_id: str, episode_data: dict):
                 "fallback_text_only": fallback_text_only,
                 "skipped": [{"segment_id": p["segment_id"], "reason": p.get("_reason", "")} for p in skipped],
             }, ensure_ascii=False)
+        add_operation_log(
+            db,
+            project_id=pid,
+            action="ai.prompts.complete",
+            message=f"视频提示词生成完成：{ok_count}/{total} 段",
+            detail={"job_id": job_id, "success_count": ok_count, "total": total, "skipped": len(skipped), "fallback_text_only": fallback_text_only},
+        )
         db.commit()
     except Exception as e:
         try:
@@ -1307,6 +1405,14 @@ async def _run_prompt_generation(pid: str, job_id: str, episode_data: dict):
                 job2.status = "failed"
                 job2.error = str(e)
                 job2.result = json.dumps({"stage": "error", "error": str(e)}, ensure_ascii=False)
+                add_operation_log(
+                    db,
+                    project_id=pid,
+                    action="ai.prompts.failed",
+                    status="failed",
+                    message="视频提示词生成失败",
+                    detail={"job_id": job_id, "error": str(e)[:500]},
+                )
             db.commit()
         except Exception:
             pass

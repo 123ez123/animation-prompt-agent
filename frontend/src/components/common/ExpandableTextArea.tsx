@@ -38,17 +38,6 @@ export default function ExpandableTextArea({
     ...(style as CSSProperties),
   };
 
-  const commit = () => {
-    if (readOnly) {
-      setOpen(false);
-      return;
-    }
-    // 兼容 antd Form 和普通受控输入：用同样的 onChange 形状把大框内容写回去。
-    onChange?.({ target: { value: draft } } as any);
-    onCommit?.(draft);
-    setOpen(false);
-  };
-
   return (
     <>
       <div style={{ position: "relative" }}>
@@ -83,18 +72,24 @@ export default function ExpandableTextArea({
         title={expandTitle}
         open={open}
         onCancel={() => setOpen(false)}
-        onOk={commit}
-        okText={readOnly ? "关闭" : "写回"}
-        cancelText="取消"
+        footer={null}
         width="min(980px, 92vw)"
         destroyOnClose
+        styles={{ body: { maxHeight: "calc(100vh - 150px)", overflowY: "auto" } }}
       >
         <TextArea
           value={draft}
-          onChange={(e) => setDraft(e.target.value)}
+          onChange={(e) => {
+            const nextValue = e.target.value;
+            setDraft(nextValue);
+            // 放大编辑与原输入框实时同步，关闭即可，不再额外要求“写回”。
+            onChange?.({ target: { value: nextValue } } as any);
+            onCommit?.(nextValue);
+          }}
           readOnly={readOnly}
-          autoSize={modalRows}
+          autoSize={false}
           style={{
+            height: "min(62vh, 620px)",
             fontSize: monospace ? 12 : 13,
             fontFamily: monospace ? "monospace" : undefined,
             lineHeight: 1.7,

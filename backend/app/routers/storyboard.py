@@ -89,9 +89,85 @@ def get_storyboard(pid: str, db: Session = Depends(get_db)):
     return json.loads(doc.data)
 
 
+def _preserve_completed_media(current: dict, incoming: dict) -> dict:
+    """防止旧页面整页保存覆盖后台刚完成的图片或视频。
+
+    画布保存会带上完整节点列表。用户仍在旧页面编辑时，媒体可能在后台完成；
+    若旧页面尚未拿到完成地址，它的空值不能覆盖服务端已完成的结果。
+    """
+    current_nodes = {
+        str(node.get("id")): node
+        for node in current.get("nodes", [])
+        if isinstance(node, dict)
+    }
+    for node in incoming.get("nodes", []):
+        if not isinstance(node, dict):
+            continue
+        previous = current_nodes.get(str(node.get("id")))
+        if not previous or previous.get("type") != node.get("type"):
+            continue
+        previous_data = previous.get("data") if isinstance(previous.get("data"), dict) else {}
+        next_data = node.setdefault("data", {})
+        if not isinstance(next_data, dict):
+            continue
+
+        media_field = "videoUrl" if node.get("type") == "videoNode" else "imageUrl"
+        previous_url = str(previous_data.get(media_field) or "")
+        next_url = str(next_data.get(media_field) or "")
+        if not previous_url or next_url:
+            continue
+
+        next_data[media_field] = previous_url
+        # 版本和任务信息与媒体地址是一组，避免恢复媒体后版本入口仍丢失。
+        for key in ("versions", "currentVersionId", "approvedVersionId", "arkTaskId"):
+            if previous_data.get(key) is not None:
+                next_data[key] = previous_data[key]
+        if next_data.get("status") in (None, "", "none", "generating"):
+            next_data["status"] = previous_data.get("status") or "ready"
+        next_data["renderJobId"] = previous_data.get("renderJobId") or None
+    return incoming
+
+
+def _remove_legacy_edges_to_freeform_nodes(storyboard: dict) -> dict:
+    """独立生图节点不接收旧页面遗留的上游连线。
+
+    新版前端只有在用户明确连到目标连接点时才会把节点切换为 storyboard 模式。
+    因此此处只清理仍标记为 freeform 的目标节点，避免旧页面自动保存把误连线复活。
+    """
+    freeform_ids: set[str] = set()
+    for node in storyboard.get("nodes", []):
+        if not isinstance(node, dict) or not isinstance(node.get("data"), dict):
+            continue
+        data = node["data"]
+        # 旧页面尚未保存 generationMode 时，仍可由手动节点的固有字段可靠识别。
+        # 明确标成 storyboard 的节点除外，它代表用户主动选择使用上游素材。
+        is_legacy_manual = (
+            data.get("scene") == "手动添加"
+            and not int(data.get("duration") or 0)
+            and data.get("generationMode") != "storyboard"
+        )
+        if data.get("generationMode") == "freeform" or is_legacy_manual:
+            data["generationMode"] = "freeform"
+            freeform_ids.add(str(node.get("id")))
+    if not freeform_ids:
+        return storyboard
+    storyboard["edges"] = [
+        edge for edge in storyboard.get("edges", [])
+        if not isinstance(edge, dict) or str(edge.get("target")) not in freeform_ids
+    ]
+    return storyboard
+
+
 @router.put("")
 def save_storyboard(pid: str, body: dict, silent: bool = Query(False), db: Session = Depends(get_db)):
     doc = db.query(Document).filter_by(project_id=pid, kind="storyboard").first()
+    if doc:
+        try:
+            current = json.loads(doc.data)
+        except (TypeError, json.JSONDecodeError):
+            current = {"nodes": [], "edges": []}
+        body = _preserve_completed_media(current, body)
+    body = _remove_legacy_edges_to_freeform_nodes(body)
     data_str = json.dumps(body, ensure_ascii=False)
     if doc:
         doc.data = data_str
@@ -125,9 +201,32 @@ async def render_storyboard(pid: str, body: dict, db: Session = Depends(get_db))
     model_name = body.get("model", "")  # 可选：用户指定的模型
     mode = body.get("mode", "inline")   # inline / result
     reference_images = body.get("reference_images") or []  # 前端连线收集的参考图
+    freeform = bool(body.get("freeform"))
 
     if not segment_id:
         raise HTTPException(400, "需要 segment_id")
+
+    # 兼容仍停留在旧前端页面的用户：手动添加的零时长节点本质上是独立生图，
+    # 不应因为旧页面误保存的连线而继承剧本镜头或其他节点的参考素材。
+    storyboard_doc = db.query(Document).filter_by(project_id=pid, kind="storyboard").first()
+    if storyboard_doc:
+        try:
+            storyboard_data = json.loads(storyboard_doc.data)
+        except (TypeError, json.JSONDecodeError):
+            storyboard_data = {"nodes": []}
+        canvas_node = next(
+            (node for node in storyboard_data.get("nodes", []) if node.get("id") == segment_id),
+            None,
+        )
+        canvas_data = canvas_node.get("data", {}) if isinstance(canvas_node, dict) else {}
+        if (
+            canvas_data.get("generationMode") == "freeform"
+            or (
+                canvas_data.get("scene") == "手动添加"
+                and not int(canvas_data.get("duration") or 0)
+            )
+        ):
+            freeform = True
 
     # 如果没有传入 prompt，自动从 prompts 文档中查找
     if not prompt_text:
@@ -149,7 +248,10 @@ async def render_storyboard(pid: str, body: dict, db: Session = Depends(get_db))
 
     # 找到当前 segment
     seg = next((s for s in segments if s.get("segment_id") == segment_id), None)
-    seg_asset_ids = seg.get("asset_ids", []) if seg else []
+    seg_asset_ids = seg.get("asset_ids", []) if seg and not freeform else []
+    if freeform:
+        # 自由生图节点不应因误连线或同名 segment 自动继承剧本资产。
+        reference_images = []
 
     # 构建 asset_id → path 映射
     asset_path_map: dict[str, str] = {}
@@ -176,13 +278,13 @@ async def render_storyboard(pid: str, body: dict, db: Session = Depends(get_db))
         action="storyboard.render.submit",
         status="running",
         message=f"提交构图生成：{segment_id}",
-        detail={"segment_id": segment_id, "job_id": job_id, "reference_count": ref_count, "mode": mode},
+        detail={"segment_id": segment_id, "job_id": job_id, "reference_count": ref_count, "mode": mode, "freeform": freeform},
     )
     db.commit()
 
     asyncio.create_task(_render_image(
         pid, job_id, segment_id, prompt_text, asset_path_map,
-        model_name, reference_images, mode,
+        model_name, reference_images, mode, freeform,
     ))
     return {"job_id": job_id}
 
@@ -324,6 +426,7 @@ async def render_video_node(pid: str, body: dict, db: Session = Depends(get_db))
         duration=duration,
         resolution=resolution,
         ratio=ratio,
+        reference_stats=ref_stats,
     ))
     return {"job_id": job_id}
 
@@ -342,11 +445,23 @@ _MIME_MAP: dict[str, str] = {
 }
 
 
+def _image_file_to_data_uri(full_path) -> str | None:
+    """把一张本地图片文件无损转成 base64 data URI，供图生图 API 使用。
+
+    保持原图分辨率、不重编码：直接读取原始字节 base64，避免 1024px 缩放和 JPEG 有损压缩。
+    体积不再是瓶颈——参考图会先上传 RunningHub 换 download_url，不再塞进 JSON body。
+    """
+    ext = Path(full_path).suffix.lower()
+    mime = _MIME_MAP.get(ext, "image/png")
+    raw = Path(full_path).read_bytes()
+    return f"data:{mime};base64,{base64.b64encode(raw).decode()}"
+
+
 def _asset_to_data_uri(pid: str, asset_rel_path: str) -> str | None:
     """将本地资产图片转为 base64 data URI，供图生图 API 使用。
 
     安全：使用 resolve() + relative_to() 防止路径遍历攻击。
-    性能：超过 2048px 的图片自动缩小。
+    无损：原图直传，保持原生分辨率、不重编码。
     """
     source_pid = pid
     relative_path = asset_rel_path
@@ -364,24 +479,7 @@ def _asset_to_data_uri(pid: str, asset_rel_path: str) -> str | None:
         return None
     if not full_path.is_file():
         return None
-    try:
-        from PIL import Image
-        import io
-        img = Image.open(full_path)
-        w, h = img.size
-        # 参考图压缩到 1024px + JPEG 70：图生图 body 是 base64，5 张 2K 原图约 24MB 会上传超时
-        if max(w, h) > 1024:
-            ratio = 1024 / max(w, h)
-            img = img.resize((int(w * ratio), int(h * ratio)), Image.LANCZOS)
-        img = img.convert("RGB")
-        buf = io.BytesIO()
-        img.save(buf, format="JPEG", quality=70, optimize=True)
-        return f"data:image/jpeg;base64,{base64.b64encode(buf.getvalue()).decode()}"
-    except Exception:
-        ext = full_path.suffix.lower()
-        mime = _MIME_MAP.get(ext, "image/png")
-        raw = full_path.read_bytes()
-        return f"data:{mime};base64,{base64.b64encode(raw).decode()}"
+    return _image_file_to_data_uri(full_path)
 
 
 def _local_file_to_data_uri(pid: str, url: str, allowed_prefix: str = "") -> str | None:
@@ -478,6 +576,7 @@ async def _render_image(
     model_name: str = "",
     reference_images: list[dict] | None = None,
     mode: str = "inline",
+    freeform: bool = False,
 ):
     """后台生成构图图：视频提示词 + 资产参考图 → 16:9 2K 图片。
     有资产图时走图生图（上传参考图并标注 @imageN），无资产时走文生图。
@@ -506,7 +605,10 @@ async def _render_image(
         # ── 2b. 处理前端连线收集的参考图（canvas reference_images）──
         # 安全：仅允许 /files/ 本地路径和 data: URI，禁止远程 URL（防止 SSRF）
         canvas_data_uris: list[tuple[str, str]] = []
-        if reference_images:
+        # segment 自动关联资产和画布手动连线可能指向同一张图片；只保留一次，
+        # 否则批量出图会重复上传并改变 @imageN 编号，造成不必要费用和引用混乱。
+        known_reference_uris = {uri for _, uri in asset_data_uris}
+        if reference_images and not freeform:
             for ref in reference_images:
                 url = ref.get("url", "")
                 if not url:
@@ -523,14 +625,15 @@ async def _render_image(
                             full = (root / parts[1]).resolve()
                             full.relative_to(root)
                             if full.is_file():
-                                ext = full.suffix.lower()
-                                mime = _MIME_MAP.get(ext, "image/png")
-                                raw = full.read_bytes()
-                                uri = f"data:{mime};base64,{base64.b64encode(raw).decode()}"
-                                canvas_data_uris.append((ref_id, uri))
+                                uri = _image_file_to_data_uri(full)
+                                if uri and uri not in known_reference_uris:
+                                    canvas_data_uris.append((ref_id, uri))
+                                    known_reference_uris.add(uri)
                     elif url.startswith("data:"):
                         # data URI 直传（前端本地 base64 编码，安全）
-                        canvas_data_uris.append((ref_id, url))
+                        if url not in known_reference_uris:
+                            canvas_data_uris.append((ref_id, url))
+                            known_reference_uris.add(url)
                     # 拒绝 http/https URL（SSRF 防护）
                 except (ValueError, OSError):
                     pass  # 跳过路径遍历或无法加载的图片
@@ -588,26 +691,36 @@ async def _render_image(
         # 使用用户的完整 prompt（上限 4000 字）
         visual_prompt = clean_prompt.strip()[:4000]
 
-        # 最终 image prompt：先声明“构图检查图”的产品目标，再接视频提示词。
-        # 中文说明：这里不是生成一张普通氛围图，而是给后续视频生成做逐镜头关键帧检查。
-        shot_count_match = re.search(r"(\d+)\s*个镜头", visual_prompt)
-        shot_count = int(shot_count_match.group(1)) if shot_count_match else 0
-        if shot_count <= 1:
-            layout_rule = (
-                "本片段明确只有 1 个镜头：必须只生成一张完整 16:9 电影关键帧，"
-                "禁止九宫格、禁止多格漫画、禁止把同一个动作过程拆成多个小画面。"
-            )
+        # 自由生图不套分镜宫格模板；它应该忠实执行用户的一句画面要求。
+        if freeform:
+            image_prompt = f"""根据用户的独立画面要求生成一张单独的 16:9 图片。
+不要继承任何其他镜头、角色、场景或参考图；不要生成分镜宫格、拼贴、文字、标签、水印或 UI。
+
+用户要求：
+{visual_prompt}
+
+Style: cinematic 3D render, 16:9 widescreen, detailed textures, clear subject."""
         else:
-            layout_rule = (
-                f"本片段明确有 {shot_count} 个镜头：必须只生成 {shot_count} 个关键帧格子，"
-                "一个镜头一个 16:9 格子，不要额外增加动作过程格。"
-            )
-        storyboard_grid_instruction = f"""请根据下面的视频提示词，生成该片段的镜头关键帧构图检查图。
+            # 最终 image prompt：先声明“构图检查图”的产品目标，再接视频提示词。
+        # 中文说明：这里不是生成一张普通氛围图，而是给后续视频生成做逐镜头关键帧检查。
+            shot_count_match = re.search(r"(\d+)\s*个镜头", visual_prompt)
+            shot_count = int(shot_count_match.group(1)) if shot_count_match else 0
+            if shot_count <= 1:
+                layout_rule = (
+                    "本片段明确只有 1 个镜头：必须只生成一张完整 16:9 电影关键帧，"
+                    "禁止九宫格、禁止多格漫画、禁止把同一个动作过程拆成多个小画面。"
+                )
+            else:
+                layout_rule = (
+                    f"本片段明确有 {shot_count} 个镜头：必须只生成 {shot_count} 个关键帧格子，"
+                    "一个镜头一个 16:9 格子，不要额外增加动作过程格。"
+                )
+            storyboard_grid_instruction = f"""请根据下面的视频提示词，生成该片段的镜头关键帧构图检查图。
 核心要求：一个镜头对应一个关键帧；每个关键帧内部都必须是完整 16:9 电影画幅，不要裁切主体。{layout_rule}
 每个关键帧必须锁定对应镜头的景别、机位、人物站位/坐位、道具位置、动作起止状态、灯光方向和空间连续性。
 构图检查图只用于视觉检查，画面中绝对不要出现文字、编号、字幕、标签、分隔说明、箭头、水印或 UI；多镜头时可以用干净细黑边或留白区分格子，但不要写任何字。"""
 
-        image_prompt = f"""{storyboard_grid_instruction}
+            image_prompt = f"""{storyboard_grid_instruction}
 
 下面是需要转成关键帧宫格图的视频提示词：
 {visual_prompt}
@@ -749,6 +862,9 @@ Style: 3D anime cinematic keyframe, 16:9 widescreen, cinematic lighting, rich co
                 raise RuntimeError("Runninghub 任务成功但未返回图片 URL")
         else:
             error_msg = result.get("errorMessage") or result.get("failedReason") or f"状态={status}"
+            task_id = result.get("task_id", "")
+            if task_id:
+                error_msg = f"{error_msg}（RunningHub taskId: {task_id}，图片可能已生成，请到 RunningHub 后台核对）"
             raise RuntimeError(f"图片生成失败: {error_msg}")
 
         db.commit()
@@ -790,6 +906,7 @@ async def _render_video(
     duration: int,
     resolution: str,
     ratio: str,
+    reference_stats: dict,
 ):
     """后台生成视频：提交火山方舟任务 → 轮询 → 下载视频 → 回写 videoNode。"""
     from ..database import SessionLocal
@@ -816,6 +933,7 @@ async def _render_video(
                 "model": create_result["payload"].get("model"),
                 "resolution": resolution,
                 "duration": duration,
+                "reference_media": reference_stats,
             }, ensure_ascii=False)
             db.commit()
 
@@ -911,6 +1029,7 @@ async def _render_video(
                 "video_url": saved_url,
                 "usage": usage,
                 "estimated_cost": _estimate_video_cost(usage),
+                "reference_media": reference_stats,
             }, ensure_ascii=False)
         db.commit()
     except Exception as e:
@@ -923,6 +1042,7 @@ async def _render_video(
                     "stage": "error",
                     "node_id": node_id,
                     "ark_task_id": ark_task_id,
+                    "reference_media": reference_stats,
                     "error": str(e)[:500],
                 }, ensure_ascii=False)
             db.commit()

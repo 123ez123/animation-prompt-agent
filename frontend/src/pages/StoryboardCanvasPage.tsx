@@ -1,7 +1,6 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { useParams } from "react-router-dom";
 import {
-  Typography,
   Button,
   Spin,
   Empty,
@@ -375,6 +374,7 @@ function serializeCanvasPayload(nodes: Node[], edges: Edge[], viewport?: CanvasV
           prompt: serializedPreview, imageUrl: n.data?.imageUrl,
           status: n.data?.status, assetChips: n.data?.assetChips,
           renderJobId: n.data?.renderJobId, imagePool: updatedPool,
+          generationMode: n.data?.generationMode,
           versions: n.data?.versions, currentVersionId: n.data?.currentVersionId,
           approvedVersionId: n.data?.approvedVersionId,
         },
@@ -651,27 +651,14 @@ function ConnectMenuPopover({
 
   const addOne = (kind: NodeKind) => {
     if (!sourceNode) return;
-    const newNode = createCanvasNode(kind, { x: flowX, y: flowY }, sourceNode);
-    if (!canConnectNodes(sourceNode, newNode)) return;
-    const edgeType = inferEdgeType(sourceNode, newNode);
-    const marker = getMarkerEnd(edgeType);
-    const newEdge: Edge = {
-      id: `${sourceNode.id}->${newNode.id}`,
-      source: sourceNode.id,
-      target: newNode.id,
-      type: edgeType,
-      animated: false,
-      markerEnd: marker,
-    };
+    // 从连接点拖到空白处只负责“在此处新建”，不默认把两者连起来。
+    // 真正需要数据流时，用户再明确拖到目标节点的连接点，避免误连线污染提示词引用。
+    const newNode = createCanvasNode(kind, { x: flowX, y: flowY });
 
     setNodes((nds) => {
       const updated = [...nds, newNode];
-      setEdges((eds) => {
-        const updatedEdges = [...eds, newEdge];
-        onLayoutChange(updated, updatedEdges);
-        if (pid) debouncedSave(pid, updated, updatedEdges, saveTimerRef);
-        return updatedEdges;
-      });
+      onLayoutChange(updated, edges);
+      if (pid) debouncedSave(pid, updated, edges, saveTimerRef);
       return updated;
     });
     onClose();
@@ -688,7 +675,7 @@ function ConnectMenuPopover({
         display: "flex", flexDirection: "column", gap: 2, minWidth: 200,
       }}>
         <div style={{ fontSize: 10, color: "#546072", padding: "2px 8px 4px", fontWeight: 600, letterSpacing: "0.03em" }}>
-          从 {sourceNodeId.slice(0,12)} 连线创建
+          在此处新建独立节点
         </div>
         {kinds.map((kind) => {
           const meta = getConnectMenuMeta(kind);
@@ -781,6 +768,10 @@ interface InnerCanvasProps {
   batchRendering: boolean;
   batchTotal: number;
   batchDone: number;
+  onBatchVideoRender: () => void;
+  batchVideoRendering: boolean;
+  batchVideoTotal: number;
+  batchVideoDone: number;
   // Save debounce timer ref (shared between page & InnerCanvas)
   saveTimerRef: React.MutableRefObject<ReturnType<typeof setTimeout> | null>;
   nodesVersion: number;
@@ -808,6 +799,10 @@ function InnerCanvas({
   batchRendering,
   batchTotal,
   batchDone,
+  onBatchVideoRender,
+  batchVideoRendering,
+  batchVideoTotal,
+  batchVideoDone,
   saveTimerRef,
   nodesVersion,
   savedViewport,
@@ -1028,10 +1023,19 @@ function InnerCanvas({
 
       if (newEdges.length === 0) return;
 
+      // 用户主动连到独立构图节点，说明这一次确实要使用上游素材；
+      // 将它从“自由生图”切换为“分镜参考图”，避免和自动误连线混淆。
+      const nodesForConnection = nodes.map((node) =>
+        node.id === targetNode.id && (node.data as any)?.generationMode === "freeform"
+          ? { ...node, data: { ...node.data, generationMode: "storyboard" } }
+          : node,
+      );
+      setNodes(nodesForConnection);
+
       setEdges((eds) => {
         const updated = [...eds, ...newEdges];
-        onLayoutChange(nodes, updated);
-        if (pid) debouncedSave(pid, nodes, updated, saveTimerRef);
+        onLayoutChange(nodesForConnection, updated);
+        if (pid) debouncedSave(pid, nodesForConnection, updated, saveTimerRef);
         return updated;
       });
     },
@@ -1812,7 +1816,7 @@ function InnerCanvas({
           className="nowheel nodrag"
           style={{
             position: "absolute",
-            top: 72,
+            top: 48,
             right: 16,
             bottom: 72,
             width: 320,
@@ -1822,7 +1826,8 @@ function InnerCanvas({
             borderRadius: 10,
             boxShadow: "0 8px 30px rgba(0,0,0,0.45)",
             backdropFilter: "blur(16px)",
-            padding: 12,
+            padding: "12px 12px 68px",
+            boxSizing: "border-box",
             overflowY: "auto",
           }}
         >
@@ -1912,23 +1917,6 @@ function InnerCanvas({
               <div style={{ color: "#546072", fontSize: 11 }}>
                 上游参考图：{selectedImages.length} 张
               </div>
-              <Button
-                block
-                size="small"
-                type="primary"
-                icon={<PictureOutlined />}
-                loading={renderingJobs.has(selectedNode.id)}
-                disabled={!selectedStoryboardPrompt}
-                onClick={() => {
-                  if (inspectorDebounceRef.current) clearTimeout(inspectorDebounceRef.current);
-                  if (selectedStoryboardPrompt !== (selectedData.preview || selectedData.prompt || "")) {
-                    updateNodeData(selectedNode.id, { preview: selectedStoryboardPrompt, prompt: selectedStoryboardPrompt });
-                  }
-                  onRender(selectedNode.id, selectedStoryboardPrompt);
-                }}
-              >
-                {selectedData.imageUrl ? "重新生成构图" : "生成构图"}
-              </Button>
             </Space>
           )}
 
@@ -2031,17 +2019,6 @@ function InnerCanvas({
               <div style={{ color: "#546072", fontSize: 11 }}>
                 上游参考素材：{collectInputMedia(selectedNode.id, nodes, edges).length} 个
               </div>
-              <Button
-                block
-                size="small"
-                type="primary"
-                icon={<VideoCameraOutlined />}
-                loading={renderingJobs.has(selectedNode.id)}
-                disabled={!selectedData.prompt}
-                onClick={() => onGenerateVideo(selectedNode.id, selectedData.prompt || "")}
-              >
-                {selectedData.videoUrl ? "重新生成视频" : "生成视频"}
-              </Button>
               <div>
                 <div style={{ color: "#93a0b2", fontSize: 11, marginBottom: 4 }}>视频 URL</div>
                 <ExpandableTextArea
@@ -2061,6 +2038,33 @@ function InnerCanvas({
               <div style={{ color: "#93a0b2", fontSize: 11 }}>图片 URL</div>
               <ExpandableTextArea value={selectedData.imageUrl || ""} autoSize={{ minRows: 2, maxRows: 4 }} readOnly expandTitle="放大查看图片 URL" />
             </Space>
+          )}
+        </div>
+      )}
+
+      {/* 操作按钮固定在抽屉底部，长提示词滚动时仍随时可点。 */}
+      {selectedNode && !panMode && (selectedNode.type === "storyboardNode" || selectedNode.type === "videoNode") && (
+        <div style={{
+          position: "absolute", right: 28, bottom: 84, width: 296, zIndex: 12,
+          padding: "10px 0 0", background: "rgba(15,19,25,0.98)",
+          borderTop: "1px solid rgba(30,41,59,0.72)",
+        }}>
+          {selectedNode.type === "storyboardNode" ? (
+            <Button
+              type="primary" block icon={<PictureOutlined />}
+              loading={renderingJobs.has(selectedNode.id)}
+              onClick={() => onRender(selectedNode.id, selectedStoryboardPrompt)}
+            >
+              {selectedData.imageUrl ? "重新生成构图" : "生成构图"}
+            </Button>
+          ) : (
+            <Button
+              type="primary" block icon={<VideoCameraOutlined />}
+              loading={renderingJobs.has(selectedNode.id)}
+              onClick={() => onGenerateVideo(selectedNode.id, selectedData.prompt || "")}
+            >
+              {selectedData.videoUrl ? "重新生成视频" : "生成视频"}
+            </Button>
           )}
         </div>
       )}
@@ -2157,22 +2161,6 @@ function InnerCanvas({
           </button>
         </Tooltip>
 
-        <div style={{ width: 28, height: 1, background: "#1e293b", margin: "2px auto" }} />
-        <Tooltip title="适应画布 Ctrl+0" placement="right">
-          <button
-            onClick={() => fitView({ padding: 0.15, duration: 400 })}
-            style={{
-              width: 36, height: 36, borderRadius: 8, border: "none",
-              background: "transparent", color: "#93a0b2",
-              cursor: "pointer", display: "flex", alignItems: "center",
-              justifyContent: "center", fontSize: 14, transition: "all 0.15s",
-            }}
-            onMouseEnter={(e) => (e.currentTarget.style.background = "rgba(255,255,255,0.06)")}
-            onMouseLeave={(e) => (e.currentTarget.style.background = "transparent")}
-          >
-            <ExpandOutlined />
-          </button>
-        </Tooltip>
       </div>
 
       {/* ── Floating toolbar (bottom-center) ── */}
@@ -2269,27 +2257,26 @@ function InnerCanvas({
           </button>
         </Tooltip>
 
-        {/* Zoom level */}
-        <button
-          onClick={() => fitView({ padding: 0.15, duration: 400 })}
-          title="适应画布"
+        {/* 当前缩放仅作状态显示；适应画布由右侧展开图标负责，避免重复操作。 */}
+        <span
+          title="当前缩放"
           style={{
             minWidth: 42,
             height: 30,
             borderRadius: 6,
-            border: "none",
             background: "rgba(30,41,59,0.5)",
             color: "#93a0b2",
-            cursor: "pointer",
             fontSize: 11,
             fontFamily: "monospace",
             fontWeight: 600,
             padding: "0 6px",
-            transition: "all 0.15s",
+            display: "inline-flex",
+            alignItems: "center",
+            justifyContent: "center",
           }}
         >
           {zoomLevel}%
-        </button>
+        </span>
 
         {/* Zoom in */}
         <Tooltip title="放大">
@@ -2474,10 +2461,8 @@ function InnerCanvas({
           </button>
         </Tooltip>
 
-        {/* Separator */}
         <div style={{ width: 1, height: 18, background: "#1e293b", margin: "0 2px" }} />
 
-        {/* Batch render */}
         <Tooltip title="批量生成所有未渲染的构图图">
           <button
             onClick={onBatchRender}
@@ -2485,23 +2470,42 @@ function InnerCanvas({
             style={{
               height: 28,
               borderRadius: 6,
-              border: "none",
-              background: batchRendering
-                ? "rgba(74,222,128,0.12)"
-                : "rgba(74,222,128,0.06)",
+              border: "1px solid rgba(74,222,128,0.32)",
+              background: batchRendering ? "rgba(74,222,128,0.12)" : "rgba(74,222,128,0.06)",
               color: batchRendering ? "#4ade80" : "#6ee7a0",
               cursor: batchRendering ? "default" : "pointer",
               display: "flex",
               alignItems: "center",
-              gap: 4,
               fontSize: 11,
               fontWeight: 600,
               padding: "0 8px",
-              transition: "all 0.15s",
               whiteSpace: "nowrap",
             }}
           >
-            ⚡ {batchRendering ? `${batchDone}/${batchTotal}` : "批量生成"}
+            {batchRendering ? `${batchDone}/${batchTotal}` : "批量构图"}
+          </button>
+        </Tooltip>
+
+        <Tooltip title="批量生成可用视频，会先提示额度消耗">
+          <button
+            onClick={onBatchVideoRender}
+            disabled={batchVideoRendering}
+            style={{
+              height: 28,
+              borderRadius: 6,
+              border: "1px solid rgba(167,139,250,0.35)",
+              background: batchVideoRendering ? "rgba(167,139,250,0.12)" : "rgba(167,139,250,0.06)",
+              color: batchVideoRendering ? "#a78bfa" : "#c4b5fd",
+              cursor: batchVideoRendering ? "default" : "pointer",
+              display: "flex",
+              alignItems: "center",
+              fontSize: 11,
+              fontWeight: 600,
+              padding: "0 8px",
+              whiteSpace: "nowrap",
+            }}
+          >
+            {batchVideoRendering ? `${batchVideoDone}/${batchVideoTotal}` : "批量视频"}
           </button>
         </Tooltip>
 
@@ -2719,7 +2723,6 @@ export default function StoryboardCanvasPage() {
   const [renderingJobs, setRenderingJobs] = useState<Set<string>>(new Set());
   const [saving, setSaving] = useState(false);
   const [nodesVersion, setNodesVersion] = useState(0);
-  const [headerHovered, setHeaderHovered] = useState(false);
 
   // Batch render state
   const [batchRendering, setBatchRendering] = useState(false);
@@ -3202,8 +3205,8 @@ export default function StoryboardCanvasPage() {
                     setNodesVersion((v) => v + 1);
                   }
                 } else {
-                  setCanvasNodes((nds) =>
-                    nds.map((n: any) =>
+                  setCanvasNodes((nds) => {
+                    const updated = nds.map((n: any) =>
                       n.id === nodeId
                         ? {
                             ...n,
@@ -3214,10 +3217,13 @@ export default function StoryboardCanvasPage() {
                               isGenerating: false,
                               renderJobId: null,
                             },
-                          }
+                        }
                         : n,
-                    ),
-                  );
+                    );
+                    // 页面恢复轮询到失败时也要落库，否则再刷新会丢掉失败反馈。
+                    void saveStoryboard(pid, { nodes: updated, edges: edgesToSet }, { silent: true });
+                    return updated;
+                  });
                 }
               }
             } catch {
@@ -3243,6 +3249,87 @@ export default function StoryboardCanvasPage() {
   useEffect(() => {
     load();
   }, [load]);
+
+  // 中文说明：任务可能由另一个页面、另一台设备或后台恢复流程提交。
+  // 这时当前画布没有 renderJobId 可轮询，仍需轻量读取一次服务端结果。
+  // 只合并媒体地址和任务状态，绝不覆盖用户正在编辑的提示词、连线或节点位置。
+  useEffect(() => {
+    if (!pid) return;
+    let disposed = false;
+
+    const syncExternalMediaResults = async () => {
+      try {
+        const remote = await getStoryboard(pid);
+        if (disposed || !remote.nodes?.length) return;
+        const remoteById = new Map<string, any>(remote.nodes.map((node: any) => [node.id, node]));
+        const currentNodes = canvasNodesRef.current;
+        let changed = false;
+        const nextNodes = currentNodes.map((node: any) => {
+          const remoteNode = remoteById.get(node.id);
+          if (!remoteNode?.data) return node;
+          const remoteData = remoteNode.data;
+          let patch: Record<string, unknown> | null = null;
+
+          if (node.type === "assetNode" && remoteData.imageUrl && remoteData.imageUrl !== node.data?.imageUrl) {
+            patch = { imageUrl: remoteData.imageUrl };
+          } else if (node.type === "storyboardNode" && remoteData.imageUrl && remoteData.imageUrl !== node.data?.imageUrl) {
+            patch = {
+              imageUrl: remoteData.imageUrl,
+              status: remoteData.status || "ready",
+              renderJobId: remoteData.renderJobId || null,
+              versions: remoteData.versions,
+              currentVersionId: remoteData.currentVersionId,
+              approvedVersionId: remoteData.approvedVersionId,
+            };
+          } else if (node.type === "videoNode" && remoteData.videoUrl && remoteData.videoUrl !== node.data?.videoUrl) {
+            patch = {
+              videoUrl: remoteData.videoUrl,
+              status: remoteData.status || "ready",
+              renderJobId: remoteData.renderJobId || null,
+              arkTaskId: remoteData.arkTaskId || "",
+              versions: remoteData.versions,
+              currentVersionId: remoteData.currentVersionId,
+              approvedVersionId: remoteData.approvedVersionId,
+              isGenerating: false,
+            };
+          }
+
+          if (!patch) return node;
+          changed = true;
+          return { ...node, data: { ...node.data, ...patch } };
+        });
+
+        if (changed && !disposed) {
+          setCanvasNodes(nextNodes);
+          setNodesVersion((value) => value + 1);
+        }
+
+        // 服务端会拒绝写入指向自由生图节点的遗留误连线。
+        // 将这类已被服务端清除的线同步移出当前画面，避免用户必须手动刷新页面。
+        const freeformNodeIds = new Set(
+          remote.nodes
+            .filter((node: any) => node?.data?.generationMode === "freeform")
+            .map((node: any) => String(node.id)),
+        );
+        if (freeformNodeIds.size > 0) {
+          const currentEdges = canvasEdgesRef.current;
+          const nextEdges = currentEdges.filter((edge: any) => !freeformNodeIds.has(String(edge.target)));
+          if (nextEdges.length !== currentEdges.length && !disposed) {
+            setCanvasEdges(nextEdges);
+          }
+        }
+      } catch {
+        // 同步失败不打断用户编辑；下一个周期会自动重试。
+      }
+    };
+
+    void syncExternalMediaResults();
+    const timer = window.setInterval(() => void syncExternalMediaResults(), 4000);
+    return () => {
+      disposed = true;
+      window.clearInterval(timer);
+    };
+  }, [pid]);
 
   // ── Refs for canvas state (used by handleRender to stay stable during drag) ──
   const canvasNodesRef = useRef(canvasNodes);
@@ -3271,6 +3358,13 @@ export default function StoryboardCanvasPage() {
         const images = collectInputImages(segmentId, currentNodes, currentEdges);
         const sourceNode = currentNodes.find((n) => n.id === segmentId);
         const imagePool = (sourceNode?.data as any)?.imagePool || [];
+        const sourceData = (sourceNode?.data || {}) as Record<string, any>;
+        // 兼容旧节点：手动添加、无时长的 shot 节点也按自由生图处理。
+        const isFreeform = sourceData.generationMode === "freeform" || (
+          String(segmentId).startsWith("shot-") &&
+          sourceData.scene === "手动添加" &&
+          Number(sourceData.duration || 0) === 0
+        );
         const { prompt: finalPrompt, referenceImages } = preparePromptForRender(
           prompt, images, imagePool,
         );
@@ -3283,13 +3377,21 @@ export default function StoryboardCanvasPage() {
           ),
         );
 
-        const refs = referenceImages.map((img) => ({
+        const refs = (isFreeform ? [] : referenceImages).map((img) => ({
           url: img.url,
           role: img.role,
           name: img.name,
         }));
 
-        const res = await renderStoryboard(pid, segmentId, finalPrompt, _model, refs);
+        const res = await renderStoryboard(
+          pid,
+          segmentId,
+          isFreeform ? prompt : finalPrompt,
+          _model,
+          refs,
+          undefined,
+          isFreeform,
+        );
         const jobId: string = res.job_id;
 
         // Persist jobId to node so polling can resume after page navigation
@@ -3510,11 +3612,13 @@ export default function StoryboardCanvasPage() {
                 : "";
               message.success(`${nodeId} 视频已生成${costText}`);
             } else {
-              setCanvasNodes((nds) =>
-                nds.map((n: any) =>
+              setCanvasNodes((nds) => {
+                const updated = nds.map((n: any) =>
                   n.id === nodeId ? { ...n, data: { ...n.data, status: "failed", renderJobId: null } } : n,
-                ),
-              );
+                );
+                debouncedSave(pid, updated, currentEdges, saveTimerRef);
+                return updated;
+              });
               if (!showApiErrorModal(job.error || "视频生成失败", "video", "视频生成失败")) {
                 message.error(job.error || "视频生成失败");
               }
@@ -3552,6 +3656,8 @@ export default function StoryboardCanvasPage() {
 
   const handleBatchRender = useCallback(async () => {
     if (!pid || batchRendering) return;
+    const currentEdges = canvasEdgesRef.current;
+    const currentNodes = canvasNodesRef.current;
 
     // Collect segments that have prompts but no image (or we can regenerate all)
     const targets = frames.filter((f) => f.preview);
@@ -3573,10 +3679,24 @@ export default function StoryboardCanvasPage() {
     try {
       const res = await batchRenderStoryboard(
         pid,
-        renderList.map((f) => ({
-          segment_id: f.segmentId,
-          prompt: f.preview,
-        })),
+        renderList.map((f) => {
+          const canvasNode = currentNodes.find((node) =>
+            node.id === f.segmentId || String((node.data as any)?.segmentId || "") === f.segmentId,
+          );
+          const inputImages = canvasNode ? collectInputImages(canvasNode.id, currentNodes, currentEdges) : [];
+          const imagePool = ((canvasNode?.data as any)?.imagePool || []) as string[];
+          const { prompt, referenceImages } = preparePromptForRender(f.preview, inputImages, imagePool);
+          return {
+            segment_id: f.segmentId,
+            prompt,
+            // 与单张出图一致：画布上额外连接的构图图/手动素材必须真实传给后端。
+            reference_images: referenceImages.map((image) => ({
+              url: image.url,
+              role: image.role,
+              name: image.name,
+            })),
+          };
+        }),
       );
 
       const jobList: Array<{ segmentId: string; jobId: string }> = res.jobs || [];
@@ -3584,6 +3704,24 @@ export default function StoryboardCanvasPage() {
         const next = new Set(prev);
         for (const j of jobList) next.add(j.segmentId);
         return next;
+      });
+
+      // 批量任务同样必须立刻把 jobId 写入画布。
+      // 否则用户切到别的页面再回来，新的页面实例不知道哪些节点仍在生成，
+      // 就会出现 RunningHub 已完成而画布没有继续轮询、看起来像“丢图”的问题。
+      const batchJobBySegment = new Map(jobList.map((item) => [item.segmentId, item.jobId]));
+      setCanvasNodes((nds) => {
+        const updated = nds.map((n: any) => {
+          const segmentId = String(n.data?.segmentId || n.id);
+          const jobId = batchJobBySegment.get(segmentId);
+          return jobId
+            ? { ...n, data: { ...n.data, isRendering: true, renderJobId: jobId } }
+            : n;
+        });
+        saveCanvasNow(pid, updated, currentEdges, saveTimerRef).catch(() => {
+          message.warning("批量任务已提交，但进度保存失败；请不要立刻关闭页面");
+        });
+        return updated;
       });
 
       // Poll each job
@@ -3660,11 +3798,21 @@ export default function StoryboardCanvasPage() {
         if (sid) backendByKey.set(sid, n);
       });
       setCanvasNodes((nds) =>
-        nds.map((n: any) => {
+        {
+          const updated = nds.map((n: any) => {
           const sid = String(n.data?.segmentId || "");
           const fresh = (backendByKey.get(String(n.id)) || (sid ? backendByKey.get(sid) : null)) as any;
-          return fresh ? { ...n, data: { ...n.data, ...fresh.data } } : n;
-        }),
+          // 后端会回写成功的图片；失败任务没有图片，也要保留失败状态，
+          // 这样刷新/切页后用户仍能看到失败原因而不是误以为任务消失。
+          const failed = failedItems.find((item) => item.segmentId === (sid || String(n.id)));
+          if (fresh) return { ...n, data: { ...n.data, ...fresh.data, ...(failed ? { isRendering: false, renderJobId: null, status: "failed" } : {}) } };
+          return failed ? { ...n, data: { ...n.data, isRendering: false, renderJobId: null, status: "failed" } } : n;
+          });
+          saveCanvasNow(pid, updated, sbData.edges || currentEdges, saveTimerRef).catch(() => {
+            message.warning("批量结果已完成，但画布状态保存失败");
+          });
+          return updated;
+        }
       );
       setCanvasEdges(sbData.edges || canvasEdgesRef.current);
       setNodesVersion((v) => v + 1);
@@ -3818,11 +3966,13 @@ export default function StoryboardCanvasPage() {
                       return updated;
                     });
                   } else {
-                    setCanvasNodes((nds) =>
-                      nds.map((n: any) =>
+                    setCanvasNodes((nds) => {
+                      const updated = nds.map((n: any) =>
                         n.id === item.nodeId ? { ...n, data: { ...n.data, status: "failed", renderJobId: null } } : n,
-                      ),
-                    );
+                      );
+                      debouncedSave(pid, updated, currentEdges, saveTimerRef);
+                      return updated;
+                    });
                     showApiErrorModal(job.error || "视频生成失败", "video", "视频生成失败");
                   }
                   resolve();
@@ -3946,7 +4096,7 @@ export default function StoryboardCanvasPage() {
           n.data?.preview || "", n.data?.imagePool || [],
         );
         return { id: n.id, type: nodeType, position: n.position,
-          data: { segmentId: n.data?.segmentId, scene: n.data?.scene, duration: n.data?.duration, preview: serializedPreview, prompt: serializedPreview, imageUrl: n.data?.imageUrl, status: n.data?.status, assetChips: n.data?.assetChips, renderJobId: n.data?.renderJobId, imagePool: updatedPool, versions: n.data?.versions, currentVersionId: n.data?.currentVersionId, approvedVersionId: n.data?.approvedVersionId } };
+          data: { segmentId: n.data?.segmentId, scene: n.data?.scene, duration: n.data?.duration, preview: serializedPreview, prompt: serializedPreview, imageUrl: n.data?.imageUrl, status: n.data?.status, assetChips: n.data?.assetChips, renderJobId: n.data?.renderJobId, imagePool: updatedPool, generationMode: n.data?.generationMode, versions: n.data?.versions, currentVersionId: n.data?.currentVersionId, approvedVersionId: n.data?.approvedVersionId } };
       };
       const payload = {
         nodes: canvasNodes.map(saveMapper),
@@ -4036,6 +4186,10 @@ export default function StoryboardCanvasPage() {
                 batchRendering={batchRendering}
                 batchTotal={batchTotal}
                 batchDone={batchDone}
+                onBatchVideoRender={handleBatchVideoRender}
+                batchVideoRendering={batchVideoRendering}
+                batchVideoTotal={batchVideoTotal}
+                batchVideoDone={batchVideoDone}
                 saveTimerRef={saveTimerRef}
                 nodesVersion={nodesVersion}
                 savedViewport={savedViewport}
@@ -4044,105 +4198,6 @@ export default function StoryboardCanvasPage() {
             </ReactFlowProvider>
           </div>
 
-          {/* ── Floating header overlay ── */}
-          <div
-            onMouseEnter={() => setHeaderHovered(true)}
-            onMouseLeave={() => setHeaderHovered(false)}
-            style={{
-              position: "absolute",
-              top: headerHovered ? 12 : 8,
-              left: headerHovered ? 24 : "50%",
-              right: headerHovered ? 24 : "auto",
-              zIndex: 10,
-              display: "flex",
-              justifyContent: "space-between",
-              alignItems: "center",
-              gap: 12,
-              width: headerHovered ? "auto" : "fit-content",
-              maxWidth: headerHovered ? undefined : "min(520px, calc(100vw - 96px))",
-              padding: headerHovered ? "8px 16px" : "3px 10px",
-              background: headerHovered ? "rgba(15,19,25,0.88)" : "rgba(15,19,25,0.58)",
-              backdropFilter: "blur(16px)",
-              WebkitBackdropFilter: "blur(16px)",
-              borderRadius: headerHovered ? 10 : 999,
-              border: headerHovered ? "1px solid rgba(30,41,59,0.6)" : "1px solid rgba(112,167,255,0.18)",
-              boxShadow: headerHovered ? "0 4px 20px rgba(0,0,0,0.4)" : "0 2px 10px rgba(0,0,0,0.22)",
-              pointerEvents: "auto",
-              transform: headerHovered ? "none" : "translateX(-50%)",
-              transition: "all 0.16s ease",
-            }}
-          >
-            <div style={{ minWidth: 0 }}>
-              {headerHovered ? (
-                <>
-                  <Typography.Title level={4} style={{ color: "#ecf0f5", margin: 0, fontSize: 15 }}>
-                    {project?.name} · 画布生成
-                  </Typography.Title>
-                  <Typography.Text style={{ color: "var(--text-muted)", fontSize: 11 }}>
-                    {frames.length} 个镜头 · {totalDuration}s
-                  </Typography.Text>
-                </>
-              ) : (
-                <Typography.Text
-                  title={`${project?.name || ""} · 画布生成`}
-                  style={{
-                    display: "block",
-                    color: "#8bb4f8",
-                    fontSize: 11,
-                    maxWidth: "100%",
-                    overflow: "hidden",
-                    textOverflow: "ellipsis",
-                    whiteSpace: "nowrap",
-                  }}
-                >
-                  画布生成 · {frames.length} 镜头 · {totalDuration}s
-                </Typography.Text>
-              )}
-            </div>
-            {headerHovered && <Space size="small">
-              <Tooltip title="撤销 Ctrl+Z">
-                <Button size="small" type="text" icon={<UndoOutlined />} onClick={handleUndo} disabled={!canUndo} />
-              </Tooltip>
-              <Tooltip title="重做 Ctrl+Y">
-                <Button size="small" type="text" icon={<RedoOutlined />} onClick={handleRedo} disabled={!canRedo} />
-              </Tooltip>
-              <Button size="small" icon={<ExpandOutlined />} onClick={() => {
-                const fitBtn = document.querySelector('[title="适应画布 Ctrl+0"]') as HTMLButtonElement;
-                fitBtn?.click();
-              }}>
-                适应
-              </Button>
-              <Button size="small" icon={<SaveOutlined />} onClick={handleSaveLayout} loading={saving}>
-                保存画布
-              </Button>
-              <Button
-                size="small"
-                onClick={handleBatchRender}
-                loading={batchRendering}
-                style={{
-                  background: batchRendering ? "rgba(74,222,128,0.12)" : "linear-gradient(135deg, #1a4a2e, #1e5a3a)",
-                  border: "1px solid #2d6b4a",
-                  color: batchRendering ? "#4ade80" : "#6ee7a0",
-                  fontWeight: 600,
-                }}
-              >
-                批量出图
-              </Button>
-              <Button
-                size="small"
-                onClick={handleBatchVideoRender}
-                loading={batchVideoRendering}
-                style={{
-                  background: batchVideoRendering ? "rgba(167,139,250,0.12)" : "rgba(167,139,250,0.08)",
-                  border: "1px solid rgba(167,139,250,0.35)",
-                  color: batchVideoRendering ? "#a78bfa" : "#c4b5fd",
-                  fontWeight: 600,
-                }}
-              >
-                {batchVideoRendering ? `${batchVideoDone}/${batchVideoTotal}` : "批量视频"}
-              </Button>
-            </Space>}
-          </div>
         </>
       )}
     </div>

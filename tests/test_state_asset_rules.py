@@ -255,6 +255,12 @@ def test_voice_asset_must_bind_to_character_and_uses_sound_folder() -> None:
     assert relative.startswith("assets/sounds/")
     assert target.name.endswith(".mp3")
 
+    versioned_target, versioned_relative = asset_disk_path(
+        "p", data["assets"][1], "voice.mp3", version="20260816-job1234"
+    )
+    assert versioned_relative.startswith("assets/sounds/")
+    assert "--20260816-job1234" in versioned_target.name
+
 
 def test_minimax_trial_audio_hex_decoding_and_extension_detection() -> None:
     mp3_bytes = b"ID3\x04\x00\x00\x00\x00\x00\x00audio"
@@ -288,7 +294,8 @@ def test_video_content_injects_image_and_voice_references() -> None:
 
     assert content[0]["type"] == "text"
     assert "@image1" in content[0]["text"]
-    assert "@voice1" in content[0]["text"]
+    # 火山方舟实际使用 @AudioN 标记音频，界面里的 @voiceN 只是用户可读的连接提示。
+    assert "@Audio1" in content[0]["text"]
     assert "旧角色" not in content[0]["text"]
     assert "旧音色" not in content[0]["text"]
     assert "旧构图" not in content[0]["text"]

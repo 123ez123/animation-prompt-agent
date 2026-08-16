@@ -1,4 +1,4 @@
-import { memo, useState } from "react";
+import { memo, useEffect, useState } from "react";
 import { Handle, Position, type NodeProps } from "@xyflow/react";
 import { AudioOutlined, FileImageOutlined } from "@ant-design/icons";
 
@@ -24,13 +24,23 @@ function AssetNode({ data, selected }: NodeProps) {
   const kind = nodeData.kind || "other";
   const cfg = KIND_CONFIG[kind] || KIND_CONFIG.other;
   const [imgError, setImgError] = useState(false);
+  const [imageSize, setImageSize] = useState<{ width: number; height: number } | null>(null);
+
+  useEffect(() => {
+    setImgError(false);
+    setImageSize(null);
+  }, [imageUrl]);
 
   const isSound = kind === "sound";
   const showImage = imageUrl && !imgError && !isSound;
+  const resolutionTip = imageSize
+    ? `分辨率：${imageSize.width} × ${imageSize.height}（${(imageSize.width / imageSize.height).toFixed(2)}:1）`
+    : undefined;
   const waveformBars = [10, 18, 26, 14, 34, 22, 16, 30, 20, 12, 28, 18, 24, 14];
 
   return (
     <div
+      title={resolutionTip}
       style={{
         width: isSound ? 240 : 170,
         background: selected
@@ -107,6 +117,9 @@ function AssetNode({ data, selected }: NodeProps) {
             src={imageUrl}
             alt={name}
             style={{ width: "100%", height: "100%", objectFit: "cover" }}
+            onLoad={(event) => {
+              setImageSize({ width: event.currentTarget.naturalWidth, height: event.currentTarget.naturalHeight });
+            }}
             onError={() => setImgError(true)}
           />
         ) : (

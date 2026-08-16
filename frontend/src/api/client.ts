@@ -127,6 +127,17 @@ export const generatePrompts = (pid: string) =>
   api.post(`/projects/${pid}/ai/generate-prompts`).then((r) => r.data);
 export const regeneratePrompt = (pid: string, segmentId: string) =>
   api.post(`/projects/${pid}/ai/regenerate-prompt`, { segment_id: segmentId }).then((r) => r.data);
+export interface JobItem {
+  id: string;
+  project_id: string;
+  kind: string;
+  status: "pending" | "running" | "success" | "failed" | "canceled" | string;
+  error?: string | null;
+  progress?: string | null;
+  created_at: string;
+}
+export const listJobs = (params?: { project_id?: string; limit?: number }) =>
+  api.get("/jobs", { params }).then((r) => r.data as JobItem[]);
 export const getJob = (jobId: string) =>
   api.get(`/jobs/${jobId}`).then((r) => r.data);
 export const cancelJob = (jobId: string) =>
@@ -153,6 +164,7 @@ export const renderStoryboard = (
   model?: string,
   referenceImages?: RenderReference[],
   mode?: string,
+  freeform?: boolean,
 ) =>
   api.post(`/projects/${pid}/storyboard/render`, {
     segment_id: segmentId,
@@ -160,6 +172,7 @@ export const renderStoryboard = (
     model,
     reference_images: referenceImages,
     mode,
+    freeform,
   }).then((r) => r.data);
 
 export const batchRenderStoryboard = (

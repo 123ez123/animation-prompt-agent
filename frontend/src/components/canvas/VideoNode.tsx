@@ -1,4 +1,4 @@
-import { memo, useCallback, useMemo, useRef, useState } from "react";
+import { memo, useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { Handle, Position, useReactFlow, type NodeProps } from "@xyflow/react";
 import { Button, Modal, Space, Tooltip } from "antd";
 import { AudioOutlined, EditOutlined, HistoryOutlined, PictureOutlined, PlayCircleOutlined, StarFilled, VideoCameraOutlined } from "@ant-design/icons";
@@ -53,9 +53,16 @@ function VideoNode({ data, selected, id }: NodeProps) {
   const [editingPrompt, setEditingPrompt] = useState(false);
   const [draftPrompt, setDraftPrompt] = useState(savedPrompt);
   const [versionOpen, setVersionOpen] = useState(false);
+  const [videoSize, setVideoSize] = useState<{ width: number; height: number; duration: number } | null>(null);
   const textareaRef = useRef<HTMLTextAreaElement>(null);
   const { getNodes, getEdges } = useReactFlow();
   const hasVideo = status === "ready" && !!videoUrl;
+  useEffect(() => {
+    setVideoSize(null);
+  }, [videoUrl]);
+  const resolutionTip = videoSize
+    ? `分辨率：${videoSize.width} × ${videoSize.height}（${(videoSize.width / videoSize.height).toFixed(2)}:1）｜实际时长：${videoSize.duration.toFixed(1)} 秒`
+    : undefined;
   const isGen = status === "generating" || isGenerating;
   const videoVersions = versions.filter((item) => item.kind === "video" && item.url);
   const referenceMedia: InputMedia[] = useMemo(() => {
@@ -110,6 +117,7 @@ function VideoNode({ data, selected, id }: NodeProps) {
   return (
     <div
       className="video-node-card"
+      title={resolutionTip}
       style={{
         width: NODE_W,
         background: selected
@@ -290,6 +298,13 @@ function VideoNode({ data, selected, id }: NodeProps) {
             src={videoUrl}
             controls
             style={{ width: "100%", height: "100%", objectFit: "cover" }}
+            onLoadedMetadata={(event) => {
+              setVideoSize({
+                width: event.currentTarget.videoWidth,
+                height: event.currentTarget.videoHeight,
+                duration: event.currentTarget.duration,
+              });
+            }}
           />
         ) : scene ? (
           <div style={{ textAlign: "center", padding: 16 }}>

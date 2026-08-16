@@ -1,7 +1,7 @@
 import { Modal, Space, Button, Typography } from "antd";
 
 type ProviderKind = "llm" | "image" | "voice" | "video" | "vision" | "unknown";
-type ErrorKind = "missing_key" | "invalid_key" | "insufficient_balance" | "model_limit" | "rate_limit" | "unknown";
+type ErrorKind = "missing_key" | "invalid_key" | "insufficient_balance" | "model_limit" | "portrait_permission" | "rate_limit" | "unknown";
 
 interface FriendlyApiError {
   kind: ErrorKind;
@@ -79,6 +79,9 @@ function inferErrorKind(text: string): ErrorKind {
   if (/setlimitexceeded|safe experience mode|安心体验|推理调用限制|inference limit|model activation/.test(raw)) {
     return "model_limit";
   }
+  if (/inputimagesensitivecontentdetected|privacyinformation|可能包含真人|real person|肖像/.test(raw)) {
+    return "portrait_permission";
+  }
   if (/429|rate limit|too many requests|限流|频率/.test(raw)) return "rate_limit";
   return "unknown";
 }
@@ -100,6 +103,7 @@ export function classifyApiError(error: unknown, providerHint?: ProviderKind): F
     invalid_key: `${providerName} API Key 可能无效`,
     insufficient_balance: `${providerName} 余额或额度不足`,
     model_limit: `${providerName} 模型调用限制已触发`,
+    portrait_permission: `${providerName} 参考图需要肖像授权`,
     rate_limit: `${providerName} 请求太频繁`,
     unknown: `${providerName} 调用失败`,
   };
@@ -108,6 +112,7 @@ export function classifyApiError(error: unknown, providerHint?: ProviderKind): F
     invalid_key: "请检查 API Key 是否复制完整、是否启用、是否填在了正确服务里。",
     insufficient_balance: "请先到服务商后台充值或开通额度，再回到这里重新生成。",
     model_limit: "模型服务已被平台的安心体验模式或推理限额暂停，请到火山方舟开通管理里调整或关闭限制。",
+    portrait_permission: "火山方舟将当前参考图判定为可能包含真人肖像，已在创建任务前拦截。请在火山方舟完成相应肖像授权，或替换为不含人脸的参考素材后再试。",
     rate_limit: "服务商暂时限流，可以稍等一会儿再试；如果频繁出现，建议检查套餐额度。",
     unknown: "服务商返回了错误，下面保留原始信息，方便排查。",
   };

@@ -179,6 +179,8 @@ export default function AssetManagementPage() {
   const [genLoading, setGenLoading] = useState<Record<string, boolean>>({});
   const [voiceLoading, setVoiceLoading] = useState<Record<string, boolean>>({});
   const assetJobTimers = useRef<Record<string, ReturnType<typeof setInterval>>>({});
+  // 当前批量生成的聚合 job id：逐资产轮询应跳过它（由 pollBatch 的 listAssets 增量刷新）
+  const batchJobIdRef = useRef<string>("");
   const [viewAsset, setViewAsset] = useState<AssetItem | null>(null);
   const [previewAsset, setPreviewAsset] = useState<AssetItem | null>(null);
   const [versionAsset, setVersionAsset] = useState<AssetItem | null>(null);
@@ -305,6 +307,10 @@ export default function AssetManagementPage() {
   useEffect(() => {
     assets.forEach((asset) => {
       if (isAssetGenerating(asset)) {
+        const jobId = (asset.renderJobId || "").replace(/^batch:/, "");
+        // 批量生成中的资产：后端 renderJobId 是聚合 job，逐资产轮询会重复查同一个聚合 job，
+        // 全部完成时触发 N 次 load 整页刷新。这里跳过，交给 pollBatch 的 listAssets 增量刷新。
+        if (batchJobIdRef.current && jobId === batchJobIdRef.current) return;
         setGenLoading((prev) => ({ ...prev, [asset.id]: true }));
         if (asset.type === "sound") setVoiceLoading((prev) => ({ ...prev, [asset.id]: true }));
         pollAssetJob(asset.id, asset.renderJobId!);
@@ -320,9 +326,13 @@ export default function AssetManagementPage() {
   }, []);
 
   const handleGenerateAsset = async (aid: string, prompt?: string) => {
+    const asset = assets.find((a) => a.id === aid);
+    // 显式传入的 prompt 优先；否则回退到资产已保存的 gen_prompt，
+    // 避免用户手改过的提示词被忽略、又走 LLM 重新生成出一张“没改”的图。
+    const effectivePrompt = prompt ?? (asset?.gen_prompt || undefined);
     setGenLoading((prev) => ({ ...prev, [aid]: true }));
     try {
-      const res = await generateAssetImageJob(pid!, aid, prompt);
+      const res = await generateAssetImageJob(pid!, aid, effectivePrompt);
       if (res.asset) mergeAssetState(aid, res.asset);
       if (res.job_id) {
         pollAssetJob(aid, res.job_id);
@@ -445,7 +455,10 @@ export default function AssetManagementPage() {
     setBatchGenerating(true);
     try {
       const res = await batchGenerateAssets(pid);
-      // 本地标记待生成资产为 generating，卡片立即显示毛玻璃动画
+      batchJobIdRef.current = res.job_id || "";
+      // 本地标记待生成资产为 generating，卡片立即显示毛玻璃动画。
+      // 增量刷新由下方 pollBatch 的 listAssets 完成（生成一个显示一个，不触发整页 load）；
+      // batchJobIdRef 已记录聚合 job，useEffect 会跳过对这些资产的逐资产轮询。
       if (res.todo?.length) {
         const todoSet = new Set(res.todo);
         setAssets((prev) => prev.map((a) =>
@@ -466,6 +479,7 @@ export default function AssetManagementPage() {
           if (job.status === "success" || job.status === "failed") {
             clearInterval(pollBatch);
             setBatchGenerating(false);
+            batchJobIdRef.current = "";
             if (job.status === "success") {
               const r = typeof job.result === "string" ? JSON.parse(job.result || "{}") : (job.result || {});
               message.success(
@@ -482,6 +496,7 @@ export default function AssetManagementPage() {
       }, 3000);
     } catch (e: any) {
       setBatchGenerating(false);
+      batchJobIdRef.current = "";
       if (!showApiErrorModal(e, "image", "批量生成失败")) {
         message.error(getApiErrorMessage(e) || "批量生成失败");
       }

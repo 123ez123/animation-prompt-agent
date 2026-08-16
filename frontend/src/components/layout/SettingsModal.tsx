@@ -149,12 +149,6 @@ export default function SettingsModal({ open, onClose, initialTab = "basic" }: P
     });
   };
 
-  const commitLargeEditor = () => {
-    if (!largeEditor) return;
-    form.setFieldValue(largeEditor.field, largeEditor.value);
-    setLargeEditor(null);
-  };
-
   const applyImagePreset = (presetValue: string) => {
     const preset = IMAGE_MODEL_PRESETS.find((item) => item.value === presetValue);
     if (!preset) return;
@@ -481,17 +475,21 @@ export default function SettingsModal({ open, onClose, initialTab = "basic" }: P
         title={largeEditor?.title || "放大编辑"}
         open={!!largeEditor}
         onCancel={() => setLargeEditor(null)}
-        onOk={commitLargeEditor}
-        okText="写回设置"
-        cancelText="取消"
+        footer={null}
         width="min(980px, 92vw)"
         destroyOnClose
+        styles={{ body: { maxHeight: "calc(100vh - 150px)", overflowY: "auto" } }}
       >
         <Input.TextArea
           value={largeEditor?.value || ""}
-          onChange={(e) => setLargeEditor((prev) => prev ? { ...prev, value: e.target.value } : prev)}
-          autoSize={{ minRows: 18, maxRows: 30 }}
+          onChange={(e) => {
+            const value = e.target.value;
+            setLargeEditor((prev) => prev ? { ...prev, value } : prev);
+            if (largeEditor) form.setFieldValue(largeEditor.field, value);
+          }}
+          autoSize={false}
           style={{
+            height: "min(62vh, 620px)",
             fontSize: largeEditor?.monospace ? 12 : 13,
             fontFamily: largeEditor?.monospace ? "monospace" : undefined,
             lineHeight: 1.7,

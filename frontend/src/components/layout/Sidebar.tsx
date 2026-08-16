@@ -1,6 +1,6 @@
 import { type Dispatch, type SetStateAction, useEffect, useState } from "react";
 import { useNavigate, useParams, useLocation } from "react-router-dom";
-import { Layout, Menu, Button, Typography, Space, Tooltip, Drawer, List, Tag, Spin, Empty } from "antd";
+import { Layout, Menu, Button, Typography, Space, Tooltip, Drawer, List, Tag, Spin, Empty, Tabs, Popconfirm, App } from "antd";
 import type { MenuProps } from "antd";
 import {
   PlusOutlined,
@@ -12,11 +12,17 @@ import {
   SettingOutlined,
   MenuFoldOutlined,
   MenuUnfoldOutlined,
-  HistoryOutlined,
   RobotOutlined,
+  UnorderedListOutlined,
+  LoadingOutlined,
+  CheckCircleFilled,
+  CloseCircleFilled,
+  ClockCircleOutlined,
+  StopOutlined,
+  ReloadOutlined,
 } from "@ant-design/icons";
 import { useQuery } from "@tanstack/react-query";
-import { listOperationLogs, listProjects, OperationLogItem } from "../../api/client";
+import { listOperationLogs, listProjects, listJobs, cancelJob, OperationLogItem, JobItem } from "../../api/client";
 import SettingsModal from "./SettingsModal";
 import { useProjectStore } from "../../store/projectStore";
 
@@ -27,14 +33,44 @@ interface SidebarProps {
   setCollapsed: Dispatch<SetStateAction<boolean>>;
 }
 
+const KIND_LABELS: Record<string, string> = {
+  analyze: "剧本分析",
+  generate_prompts: "提示词生成",
+  render_storyboard: "构图渲染",
+  render_video: "视频渲染",
+  asset_image_generate: "资产图生成",
+  asset_voice_generate: "音色生成",
+  asset_batch_generate: "批量生成",
+};
+
+const kindLabel = (kind: string) => KIND_LABELS[kind] || kind;
+
+const statusTag = (status: string) => {
+  switch (status) {
+    case "running":
+      return <Tag icon={<LoadingOutlined spin />} color="blue" style={{ margin: 0 }}>运行中</Tag>;
+    case "success":
+      return <Tag icon={<CheckCircleFilled />} color="green" style={{ margin: 0 }}>成功</Tag>;
+    case "failed":
+      return <Tag icon={<CloseCircleFilled />} color="red" style={{ margin: 0 }}>失败</Tag>;
+    case "canceled":
+      return <Tag icon={<StopOutlined />} color="orange" style={{ margin: 0 }}>已取消</Tag>;
+    case "pending":
+      return <Tag icon={<ClockCircleOutlined />} color="default" style={{ margin: 0 }}>等待中</Tag>;
+    default:
+      return <Tag color="default" style={{ margin: 0 }}>{status}</Tag>;
+  }
+};
+
 export default function Sidebar({ collapsed, setCollapsed }: SidebarProps) {
   const navigate = useNavigate();
   const { pid } = useParams();
   const location = useLocation();
   const [settingsOpen, setSettingsOpen] = useState(false);
   const [settingsInitialTab, setSettingsInitialTab] = useState("basic");
-  const [logsOpen, setLogsOpen] = useState(false);
+  const [centerOpen, setCenterOpen] = useState(false);
   const setAgentOpen = useProjectStore((s) => s.setAgentOpen);
+  const { message } = App.useApp();
 
   useEffect(() => {
     const handler = (event: Event) => {
@@ -59,11 +95,43 @@ export default function Sidebar({ collapsed, setCollapsed }: SidebarProps) {
     queryFn: listProjects,
   });
   const currentProject = pid ? projects.find((p) => p.id === pid) : null;
+
   const { data: operationLogs = [], isLoading: logsLoading } = useQuery<OperationLogItem[]>({
     queryKey: ["operation-logs"],
     queryFn: () => listOperationLogs({ limit: 160 }),
-    enabled: logsOpen,
+    enabled: centerOpen,
+    // 日志抽屉打开后持续更新；这样提交、进行中、完成/失败能按实际发生顺序出现。
+    // 关闭抽屉即停止，避免在后台无意义请求。
+    refetchInterval: centerOpen ? 2000 : false,
   });
+
+  // 任务中心：打开抽屉时拉一次，有运行中/等待中的任务时每 2 秒原地刷新，全部结束后停止轮询。
+  const {
+    data: jobs = [],
+    isLoading: jobsLoading,
+    refetch: refetchJobs,
+  } = useQuery<JobItem[]>({
+    queryKey: ["jobs"],
+    queryFn: () => listJobs({ limit: 80 }),
+    enabled: centerOpen,
+    refetchInterval: (query) => {
+      const list = query.state.data as JobItem[] | undefined;
+      return list?.some((j) => j.status === "pending" || j.status === "running") ? 2000 : false;
+    },
+  });
+
+  const handleCancel = async (jobId: string) => {
+    try {
+      await cancelJob(jobId);
+      refetchJobs();
+    } catch (err: any) {
+      message.error("取消失败：" + (err?.message || "未知错误"));
+    }
+  };
+
+  const runningCount = jobs.filter((j) => j.status === "pending" || j.status === "running").length;
+  const successCount = jobs.filter((j) => j.status === "success").length;
+  const failedCount = jobs.filter((j) => j.status === "failed").length;
 
   // Determine active menu key
   const currentPage = pid
@@ -102,6 +170,112 @@ export default function Sidebar({ collapsed, setCollapsed }: SidebarProps) {
   }
 
   const sidebarBg = "#0f131b";
+
+  const tasksContent = jobsLoading ? (
+    <Spin style={{ display: "block", margin: "48px auto" }} />
+  ) : jobs.length === 0 ? (
+    <Empty description="暂无任务，去提交一个吧" />
+  ) : (
+    <>
+      <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", margin: "4px 0 12px" }}>
+        <Typography.Text type="secondary" style={{ fontSize: 12 }}>
+          运行中 {runningCount} · 成功 {successCount} · 失败 {failedCount}
+        </Typography.Text>
+        <Button size="small" type="text" icon={<ReloadOutlined />} onClick={() => refetchJobs()}>
+          刷新
+        </Button>
+      </div>
+      <List
+        dataSource={jobs}
+        renderItem={(job) => {
+          const active = job.status === "pending" || job.status === "running";
+          return (
+            <List.Item
+              actions={
+                active
+                  ? [
+                      <Popconfirm
+                        key="cancel"
+                        title="取消这个任务？"
+                        onConfirm={() => handleCancel(job.id)}
+                        okText="取消任务"
+                        cancelText="返回"
+                      >
+                        <Button size="small" danger type="text" icon={<StopOutlined />}>
+                          取消
+                        </Button>
+                      </Popconfirm>,
+                    ]
+                  : []
+              }
+            >
+              <div style={{ width: "100%", minWidth: 0 }}>
+                <Space wrap size={6}>
+                  {statusTag(job.status)}
+                  <Typography.Text strong>{kindLabel(job.kind)}</Typography.Text>
+                </Space>
+                {job.progress && active && (
+                  <Typography.Paragraph type="secondary" style={{ margin: "6px 0 0", fontSize: 12 }}>
+                    {job.progress}
+                  </Typography.Paragraph>
+                )}
+                {job.error && job.status === "failed" && (
+                  <Typography.Paragraph type="danger" style={{ margin: "6px 0 0", fontSize: 12, wordBreak: "break-all" }}>
+                    {job.error}
+                  </Typography.Paragraph>
+                )}
+                <Typography.Text type="secondary" style={{ fontSize: 12 }}>
+                  {new Date(job.created_at).toLocaleString()}
+                  {job.project_id ? ` · ${job.project_id}` : ""}
+                </Typography.Text>
+              </div>
+            </List.Item>
+          );
+        }}
+      />
+    </>
+  );
+
+  const logsContent = logsLoading ? (
+    <Spin style={{ display: "block", margin: "48px auto" }} />
+  ) : operationLogs.length === 0 ? (
+    <Empty description="暂无操作日志" />
+  ) : (
+    <List
+      dataSource={operationLogs}
+      renderItem={(log) => {
+        const color = log.status === "failed" ? "red" : log.status === "warning" ? "orange" : log.status === "running" ? "blue" : "green";
+        return (
+          <List.Item>
+            <List.Item.Meta
+              title={
+                <Space wrap size={6}>
+                  <Tag color={color} style={{ margin: 0 }}>{log.status}</Tag>
+                  <Typography.Text strong>{log.message || log.action}</Typography.Text>
+                </Space>
+              }
+              description={
+                <Space direction="vertical" size={4} style={{ width: "100%" }}>
+                  <Typography.Text type="secondary">
+                    {new Date(log.created_at).toLocaleString()} · {log.action}
+                    {log.project_id ? ` · ${log.project_id}` : ""}
+                  </Typography.Text>
+                  {log.detail && Object.keys(log.detail).length > 0 && (
+                    <Typography.Text
+                      type="secondary"
+                      style={{ fontSize: 12, wordBreak: "break-all" }}
+                    >
+                      {JSON.stringify(log.detail)}
+                    </Typography.Text>
+                  )}
+                </Space>
+              }
+            />
+          </List.Item>
+        );
+      }}
+    />
+  );
 
   return (
     <Sider
@@ -221,7 +395,7 @@ export default function Sidebar({ collapsed, setCollapsed }: SidebarProps) {
         }}
       />
 
-      {/* ── Bottom tools: 日志和设置属于排障/配置，高频但不打断主流程。 ── */}
+      {/* ── Bottom tools: 任务中心和设置属于排障/配置，高频但不打断主流程。 ── */}
       <div
         style={{
           padding: collapsed ? "8px" : "10px 14px",
@@ -247,19 +421,19 @@ export default function Sidebar({ collapsed, setCollapsed }: SidebarProps) {
               </Button>
             </Tooltip>
           )}
-          <Tooltip title="操作日志" placement="right">
+          <Tooltip title="任务中心" placement="right">
             <Button
               type="text"
               block
-              aria-label="操作日志"
-              icon={<HistoryOutlined />}
-              onClick={() => setLogsOpen(true)}
+              aria-label="任务中心"
+              icon={<UnorderedListOutlined />}
+              onClick={() => setCenterOpen(true)}
               style={{
                 color: "#8bb4f8",
                 justifyContent: collapsed ? "center" : "flex-start",
               }}
             >
-              {collapsed ? null : "日志"}
+              {collapsed ? null : "任务"}
             </Button>
           </Tooltip>
           <Tooltip title="设置" placement="right">
@@ -285,51 +459,26 @@ export default function Sidebar({ collapsed, setCollapsed }: SidebarProps) {
 
       <SettingsModal open={settingsOpen} onClose={() => setSettingsOpen(false)} initialTab={settingsInitialTab} />
       <Drawer
-        title="操作日志"
-        open={logsOpen}
-        onClose={() => setLogsOpen(false)}
+        title={
+          <Space>
+            <UnorderedListOutlined />
+            任务中心
+          </Space>
+        }
+        open={centerOpen}
+        onClose={() => setCenterOpen(false)}
         width={680}
+        styles={{
+          body: { paddingTop: 0 },
+        }}
       >
-        {logsLoading ? (
-          <Spin style={{ display: "block", margin: "48px auto" }} />
-        ) : operationLogs.length === 0 ? (
-          <Empty description="暂无操作日志" />
-        ) : (
-          <List
-            dataSource={operationLogs}
-            renderItem={(log) => {
-              const color = log.status === "failed" ? "red" : log.status === "warning" ? "orange" : log.status === "running" ? "blue" : "green";
-              return (
-                <List.Item>
-                  <List.Item.Meta
-                    title={
-                      <Space wrap size={6}>
-                        <Tag color={color} style={{ margin: 0 }}>{log.status}</Tag>
-                        <Typography.Text strong>{log.message || log.action}</Typography.Text>
-                      </Space>
-                    }
-                    description={
-                      <Space direction="vertical" size={4} style={{ width: "100%" }}>
-                        <Typography.Text type="secondary">
-                          {new Date(log.created_at).toLocaleString()} · {log.action}
-                          {log.project_id ? ` · ${log.project_id}` : ""}
-                        </Typography.Text>
-                        {log.detail && Object.keys(log.detail).length > 0 && (
-                          <Typography.Text
-                            type="secondary"
-                            style={{ fontSize: 12, wordBreak: "break-all" }}
-                          >
-                            {JSON.stringify(log.detail)}
-                          </Typography.Text>
-                        )}
-                      </Space>
-                    }
-                  />
-                </List.Item>
-              );
-            }}
-          />
-        )}
+        <Tabs
+          defaultActiveKey="tasks"
+          items={[
+            { key: "tasks", label: "任务", children: tasksContent },
+            { key: "logs", label: "日志", children: logsContent },
+          ]}
+        />
       </Drawer>
     </Sider>
   );

@@ -122,6 +122,39 @@ def _sync_asset_to_library(pid: str, data: dict, asset: dict, db: Session) -> No
     save_assets_to_series_library(series_id, [prepared])
 
 
+def _sync_asset_to_storyboard(pid: str, asset: dict, db: Session) -> None:
+    """把资产的最新媒体地址同步到已保存画布节点。
+
+    画布节点仅保存 assetId 和当时的展示地址。资产重新生成后地址会变成新版本，
+    因此这里直接更新所有同 assetId 的节点，保证重新进入画布、批量构图和视频生成
+    都使用新图，而不是依赖浏览器缓存是否失效。
+    """
+    doc = db.query(Document).filter_by(project_id=pid, kind="storyboard").first()
+    if not doc:
+        return
+    try:
+        storyboard = json.loads(doc.data)
+    except (TypeError, json.JSONDecodeError):
+        logger.warning("画布数据损坏，跳过资产节点同步：%s", pid)
+        return
+
+    changed = False
+    for node in storyboard.get("nodes", []):
+        if node.get("type") != "assetNode":
+            continue
+        node_data = node.setdefault("data", {})
+        if node_data.get("assetId") != asset.get("id"):
+            continue
+        latest_path = str(asset.get("path") or "")
+        if node_data.get("imageUrl") != latest_path:
+            node_data["imageUrl"] = latest_path
+            changed = True
+
+    if changed:
+        doc.data = json.dumps(storyboard, ensure_ascii=False)
+        doc.version = (doc.version or 0) + 1
+
+
 def _asset_reference_uri(pid: str, asset: dict) -> str:
     """返回图生图可用的参考图 URI。
 
@@ -956,7 +989,13 @@ async def _generate_asset_image_now(pid: str, aid: str, body: dict, db: Session,
         raise HTTPException(500, "Runninghub 返回结果中未找到图片 URL")
 
     ts = datetime.now().strftime("%Y%m%d_%H%M%S")
-    target, relative = asset_disk_path(pid, asset, f"{asset_name}_{ts}.png")
+    # 生成图必须保留独立版本文件，避免覆盖旧图后 URL 不变造成画布缓存错图。
+    target, relative = asset_disk_path(
+        pid,
+        asset,
+        f"{asset_name}_{ts}.png",
+        version=f"{ts}-{job_id[-8:] if job_id else secrets.token_hex(4)}",
+    )
 
     # 通过存储后端下载并保存（本地/云）
     from ..services.storage_backend import get_storage
@@ -1010,6 +1049,7 @@ async def _generate_asset_image_now(pid: str, aid: str, body: dict, db: Session,
     asset, prompt_used = _atomic_asset_update(pid, aid, _apply, db)
     latest_data, _ = _get_episode_data(pid, db)
     _sync_asset_to_library(pid, latest_data, asset, db)
+    _sync_asset_to_storyboard(pid, asset, db)
     add_operation_log(
         db,
         project_id=pid,
@@ -1175,7 +1215,9 @@ async def batch_generate_assets(pid: str, db: Session = Depends(get_db)):
     for a in assets:
         atype = a.get("type", "")
         if atype == "sound":
-            if not a.get("path"):
+            # 环境音/动作音效写进视频提示词即可，由视频模型生成；只有角色音色才需要
+            # 调用 MiniMax 音色设计。否则会把“空调底噪”错误生成为一段人声。
+            if a.get("sound_kind") == "voice" and not a.get("path"):
                 todo.append(a.get("id"))
         else:
             if a.get("status") != "ready" or not a.get("path"):
@@ -1277,6 +1319,9 @@ async def _run_batch_generate(pid: str, job_id: str):
         skipped: list[dict] = []
         for a in all_assets:
             atype = a.get("type", "")
+            if atype == "sound" and a.get("sound_kind") != "voice":
+                skipped.append({"asset_id": a.get("id"), "reason": "环境音/音效由视频模型生成"})
+                continue
             has_ready = bool(a.get("path")) if atype == "sound" else (a.get("status") == "ready" and bool(a.get("path")))
             if has_ready:
                 skipped.append({"asset_id": a.get("id"), "reason": "已有图"})

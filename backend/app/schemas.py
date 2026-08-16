@@ -59,6 +59,17 @@ class JobResponse(BaseModel):
     created_at: str
 
 
+class JobListItem(BaseModel):
+    """任务中心列表项：轻量返回，不含完整 result，只带进度摘要。"""
+    id: str
+    project_id: str
+    kind: str
+    status: str
+    error: str | None = None
+    progress: str | None = None
+    created_at: str
+
+
 # ── Chat ──
 
 class ChatRequest(BaseModel):

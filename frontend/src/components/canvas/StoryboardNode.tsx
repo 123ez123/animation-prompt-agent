@@ -1,4 +1,4 @@
-import { memo, useCallback, useMemo, useRef, useState } from "react";
+import { memo, useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { Handle, Position, useReactFlow, type NodeProps } from "@xyflow/react";
 import { Button, Modal, Space, Spin, Tag, Tooltip } from "antd";
 import { PictureOutlined, CaretDownOutlined, CaretRightOutlined, EditOutlined, HistoryOutlined, StarFilled } from "@ant-design/icons";
@@ -62,6 +62,11 @@ function StoryboardNode({ data, selected, id }: NodeProps) {
   const [editingPrompt, setEditingPrompt] = useState(false);
   const [draftPrompt, setDraftPrompt] = useState(promptText);
   const [versionOpen, setVersionOpen] = useState(false);
+  const [imageSize, setImageSize] = useState<{ width: number; height: number } | null>(null);
+
+  useEffect(() => {
+    setImageSize(null);
+  }, [imageUrl]);
 
   // Only compute connectedImages when prompt is expanded (avoids work during drag)
   const connectedImages: InputImage[] = useMemo(() => {
@@ -136,6 +141,9 @@ function StoryboardNode({ data, selected, id }: NodeProps) {
   );
 
   const isReady = !!imageUrl;
+  const resolutionTip = imageSize
+    ? `分辨率：${imageSize.width} × ${imageSize.height}（${(imageSize.width / imageSize.height).toFixed(2)}:1）`
+    : undefined;
   const imageVersions = versions.filter((item) => item.kind === "image" && item.url);
   const displayLines = promptText.substring(0, promptExpanded ? 3000 : 120);
   const promptTruncated = promptText.length > (promptExpanded ? 3000 : 120);
@@ -143,6 +151,7 @@ function StoryboardNode({ data, selected, id }: NodeProps) {
   return (
     <div
       className="storyboard-node-card"
+      title={resolutionTip}
       style={{
         width: NODE_W,
         background: selected
@@ -317,6 +326,9 @@ function StoryboardNode({ data, selected, id }: NodeProps) {
                 height: "100%",
                 objectFit: "cover",
                 cursor: "pointer",
+              }}
+              onLoad={(event) => {
+                setImageSize({ width: event.currentTarget.naturalWidth, height: event.currentTarget.naturalHeight });
               }}
               onClick={(e) => {
                 e.stopPropagation();

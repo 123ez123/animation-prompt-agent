@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+import logging
 import re
 import secrets
 import threading
@@ -22,6 +23,8 @@ from ..services.storage import asset_disk_path, project_data_dir, safe_file_path
 from ..services.asset_library import project_series_id, save_assets_to_series_library
 from ..services.operation_logs import add_operation_log
 from ..validators import ALLOWED_AUDIO_EXTENSIONS, ALLOWED_IMAGE_EXTENSIONS
+
+logger = logging.getLogger(__name__)
 
 router = APIRouter(tags=["assets"])
 
@@ -49,6 +52,61 @@ def _get_episode_data(pid: str, db: Session) -> tuple[dict, Document]:
 
 def _find_asset(data: dict, asset_id: str) -> dict | None:
     return next((a for a in data.get("assets", []) if a.get("id") == asset_id), None)
+
+
+async def _describe_asset_image(img_bytes: bytes, asset_type: str, asset_name: str) -> str:
+    """资产图生成后，用看图模型读图，生成详细视觉描述写回 notes。失败返回空串。
+
+    目的：资产 notes 不再是纯文字脑补，而是「看完图」后的真实视觉记忆点
+    （发色/瞳色/脸型/服装颜色款式/辨识记忆点），避免大众脸、图文不符。
+    """
+    try:
+        from ..services.ai_clients import llm_client
+
+        mime = "image/jpeg"
+        try:
+            img = Image.open(BytesIO(img_bytes))
+            w, h = img.size
+            if max(w, h) > 1024:
+                r = 1024 / max(w, h)
+                img = img.resize((int(w * r), int(h * r)), Image.LANCZOS)
+            if img.mode in ("RGBA", "P", "LA"):
+                img = img.convert("RGBA")
+                buf = BytesIO()
+                img.save(buf, format="PNG", optimize=True)
+                mime = "image/png"
+            else:
+                img = img.convert("RGB")
+                buf = BytesIO()
+                img.save(buf, format="JPEG", quality=85, optimize=True)
+                mime = "image/jpeg"
+            b64 = base64.b64encode(buf.getvalue()).decode()
+        except Exception:
+            b64 = base64.b64encode(img_bytes).decode()
+
+        type_cn = {"character": "角色", "location": "场景", "prop": "道具", "vehicle": "载具"}.get(asset_type, "资产")
+        prompt = (
+            f"请仔细观察这张{type_cn}设定图「{asset_name}」，输出一段连贯、信息密度高的中文描述，"
+            f"直接写进动画资产设定文档，不要编号、不要分点、不要解释，控制在120字以内。"
+        )
+        if asset_type == "character":
+            prompt += "必须包含：发色和发型、瞳色和眼型、脸型和肤色、服装颜色/款式/材质/配饰、年龄感和体型、1-2个辨识记忆点。"
+        elif asset_type == "location":
+            prompt += "必须包含：时间/光线、空间结构、标志性地标、材质氛围、颜色基调。"
+        else:
+            prompt += "必须包含：外形、颜色、材质、尺寸感、关键结构和辨识点。"
+
+        out = await llm_client.chat([
+            {"role": "system", "content": "你是动画资产设定师，只输出资产视觉描述文本，不输出其他内容。"},
+            {"role": "user", "content": [
+                {"type": "text", "text": prompt},
+                {"type": "image_url", "image_url": {"url": f"data:{mime};base64,{b64}"}},
+            ]},
+        ], max_tokens=600)
+        return (out or "").strip()
+    except Exception as e:
+        logger.warning("读图写资产描述失败 %s: %s", asset_name, e)
+        return ""
 
 
 def _sync_asset_to_library(pid: str, data: dict, asset: dict, db: Session) -> None:
@@ -674,7 +732,9 @@ async def _generate_asset_image_now(pid: str, aid: str, body: dict, db: Session,
                     "人类角色状态派生参考图：必须沿用主资产参考图的固定资产板版式，左侧大头肩正脸特写，右侧服装身体三视图。"
                     "背景必须是纯色中性棚拍背景，禁止放入剧情场景、雨夜场景、泵站、走廊或任何环境地标。"
                     "只改变 state_changes 指定的可见状态，锁定同一脸型、体型比例、服装基础结构和红色工具包等身份锚点。"
-                    "右侧正面身体仍为无头服装/身体参考，不能出现第二张小正脸。PBR 布料、湿润材质、真实皮肤和电影级棚拍光。"
+                    "右侧正面视图仍为无头身体参考（从脖子根部以下，不能出现第二张小正脸），但必须完整保留双臂、双手、双腿、双脚；"
+                    "侧面和背面视图必须保留完整正常人头（侧脸五官/后脑勺发型），且脖子以下双手双脚完整，不得截断手脚。"
+                    "PBR 布料、湿润材质、真实皮肤和电影级棚拍光。"
                 )
             else:
                 type_layout = (
@@ -694,9 +754,10 @@ async def _generate_asset_image_now(pid: str, aid: str, body: dict, db: Session,
                     if character_uses_robot_layout else
                     (
                         "16:9 固定人类角色资产板，纯色浅灰或中性背景。左侧约 38% 画面是一张超清头肩大特写，只出现一次正脸，五官、发型、表情基准清晰。"
-                        "右侧约 62% 画面是服装身体三视图：无头正面身体、侧面全身、背面全身，三者等高、站姿中性、比例一致、脚底对齐。"
-                        "最重要：右侧第一个正面身体视图必须是无头服装/身体参考，从脖子根部以下开始，头部区域留空或被干净裁掉，不能出现脸、眼睛、鼻子、嘴、头发，也不能出现第二张小正脸。"
-                        "侧面和背面用于服装轮廓与背面状态，可保留头部外轮廓但不强调五官。"
+                        "右侧约 62% 画面是角色三视图：正面、侧面、背面三者等高、站姿中性、比例一致、脚底对齐，三个视图都必须保留完整双臂、双手、双腿、双脚，不得截断、省略或以服装/身体挡住手脚。"
+                        "正面视图：必须是无头身体参考，从脖子根部以下开始，头部区域留空或被干净裁掉，不能出现脸、眼睛、鼻子、嘴、头发，也不能出现第二张小正脸；但脖子以下的完整躯干、双臂、双手、双腿、双脚都必须画全。"
+                        "侧面视图：必须是完整正常人体，保留完整人头（侧脸五官、耳朵、发型），脖子以下躯干、双臂、双手、双腿、双脚完整。"
+                        "背面视图：必须是完整正常人体，保留完整人头（后脑勺、头发/发型），脖子以下躯干、双臂、双手、双腿、双脚完整。"
                         "统一柔和棚拍灯光、PBR 布料材质、真实皮肤次表面散射、清晰三维体积、电影动画角色质感，正交视图、无遮挡、无动作姿势、无背景故事场景。"
                         "绝对不要文字、标签、标题、编号或分隔说明；绝对不要二维、赛璐璐、漫画、手绘插画或扁平卡通。"
                     )
@@ -749,13 +810,35 @@ async def _generate_asset_image_now(pid: str, aid: str, body: dict, db: Session,
 
 请写一条中文 image-to-image prompt。必须明确：参考图是主资产母图，只用于锁定基础身份/脸型/体型比例/结构/场景几何；本次只把“状态变化”加到指定部位。允许改变当前状态需要的服装或装备，例如病号服、泳衣/下水训练服、校服、睡衣、制服、战斗服、礼服、防护服、职业装；但如果角色可能是儿童或青少年，泳池/游泳/下水状态必须写成保守运动训练服或下水训练服，只描述湿发、衣物水痕、发梢水滴，不强调皮肤、裸露、身体曲线或性感。不要换脸、不要改变身高体型比例、不要改变角色核心辨识特征、不要换地点结构或重新设计。禁止描述为“基于上一个状态变体继续变化”。"""
         else:
+            memory_hook = ""
+            if asset_type == "character":
+                memory_hook = (
+                    "\n\n角色记忆点设计法则（必须遵守，记忆点必须从故事人设推导，禁止凭空加装饰）：\n"
+                    "- 从人设推导：先看该角色在故事里的身份、职业、性格、爱好、习惯，把其中最鲜明的一点转成一个「看得见」的记忆点。\n"
+                    "  例如：房东/管家→腰间一大串钥匙；游戏宅→随身游戏耳机/掌机；急性子粗心→两只袜子颜色不一样、衣领没翻好。\n"
+                    "- 职业/爱好道具优先：工具、乐器、厨具、医疗包、随身物等职业或爱好道具，优先做成固定随身锚点，并在三视图里体现。\n"
+                    "- 强剪影：记忆点要能形成「从纯黑剪影一眼认出」的轮廓（夸张发型、独特衣形、标志配饰/道具的轮廓）。\n"
+                    "- 单一锚点：全角色只保留 1 个最抢眼的记忆点，不要堆砌多个互相竞争的细节。\n"
+                    "- 形状语言：用几何形状传达性格——圆润曲线=亲和温和、锐角直线=精干危险强势、矩形=稳重可靠。\n"
+                    "- 夸张比例：适当夸张某个身体/服饰比例（肩宽、袖口、发量、鞋型、身高体型），打破标准身材的无聊感。\n"
+                    "- 标志色：给角色一个贯穿识别色（主色 + 1 个对比点缀色），配色不要平均用力。\n"
+                    "- 保持简单：记忆点要「简单到能凭记忆画出来」，不要复杂花纹、不要大量装饰堆叠。\n"
+                )
+            elif asset_type == "location":
+                memory_hook = (
+                    "\n\n场景服务故事法则（必须遵守，场景要能读出一个具体的人，禁止通用漂亮场景）：\n"
+                    "- 先确定「谁住在这里 / 谁在这里活动」，场景细节必须符合这个人的身份、职业、性格、爱好。\n"
+                    "  例如：游戏宅的房间→主机+手柄、屏幕、手办/游戏海报周边、零食饮料；房东→玄关挂满钥匙、信箱、账本。\n"
+                    "- 每个场景至少 1 处「人物生活痕迹」锚点（桌上没收拾的东西、墙上贴的爱好、随手放的职业工具），让人一眼看出主人是谁。\n"
+                    "- 环境细节服务故事事件和时代风格，不要为了好看堆砌无意义元素。\n"
+                )
             prompt_user = f"""资产类型: {type_cn}
 资产名称: {asset_name}
 描述: {asset_notes}
 故事上下文:
 {story_context or "无"}
 视觉风格: {style}
-
+{memory_hook}
 请写一条中文 text-to-image prompt:"""
 
         # LLM 写提示词（最多重试 3 次）
@@ -799,8 +882,9 @@ async def _generate_asset_image_now(pid: str, aid: str, body: dict, db: Session,
         elif "右侧正面身体必须无头" not in image_prompt:
             image_prompt = (
                 f"{image_prompt.strip()}\n\n"
-                "角色版式硬约束：左侧只允许一张大头肩正脸特写；右侧正面身体必须无头，只显示脖子根部以下的服装和身体比例，"
-                "不得出现第二张小正脸、不得出现正面小头、不得出现正面头发或五官；侧面和背面用于服装轮廓。"
+                "角色版式硬约束：左侧只允许一张大头肩正脸特写；右侧正面身体必须无头，只显示脖子根部以下的完整躯干、双臂、双手、双腿、双脚，"
+                "不得出现第二张小正脸、不得出现正面小头、不得出现正面头发或五官；"
+                "侧面视图和背面视图必须保留完整正常人头（侧脸五官/后脑勺发型），脖子以下躯干、双手、双脚完整，不得截断手脚。"
             )
         if is_state_variant and "角色状态背景硬约束" not in image_prompt:
             image_prompt = (
@@ -879,6 +963,21 @@ async def _generate_asset_image_now(pid: str, aid: str, body: dict, db: Session,
     storage = get_storage()
     image_url = await storage.save_from_url(pid, relative, urls[0])
 
+    # ── 图生成后，读图生成详细视觉描述写回 notes（仅主资产，状态资产保留状态说明）──
+    detailed_note = ""
+    if not is_state_variant:
+        try:
+            img_bytes = target.read_bytes() if target.is_file() else None
+            if img_bytes is None:
+                import httpx
+                async with httpx.AsyncClient(timeout=60) as _c:
+                    _r = await _c.get(urls[0])
+                    _r.raise_for_status()
+                    img_bytes = _r.content
+            detailed_note = await _describe_asset_image(img_bytes, asset_type, asset_name)
+        except Exception as e:
+            logger.warning("资产图读图描述生成失败 %s: %s", aid, e)
+
     # ── 原子写入（持锁 + 重读 DB 最新版本，避免并发覆盖）──
     final_prompt = image_prompt
 
@@ -894,6 +993,8 @@ async def _generate_asset_image_now(pid: str, aid: str, body: dict, db: Session,
             history.insert(0, prev_entry)
         asset_latest["gen_history"] = history[:20]
 
+        if detailed_note:
+            asset_latest["notes"] = detailed_note
         asset_latest.update({
             "path": image_url,
             "status": "ready",

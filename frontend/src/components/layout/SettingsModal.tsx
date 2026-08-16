@@ -11,6 +11,7 @@ import {
   RobotOutlined,
   SafetyCertificateOutlined,
   SettingOutlined,
+  ThunderboltOutlined,
   VideoCameraOutlined,
 } from "@ant-design/icons";
 import { useNavigate } from "react-router-dom";
@@ -78,7 +79,9 @@ export default function SettingsModal({ open, onClose, initialTab = "basic" }: P
   const [fetching, setFetching] = useState(false);
   const [status, setStatus] = useState<{
     llm_ready: boolean;
+    minimax_llm_ready: boolean;
     vision_ready: boolean;
+    qwen_ready: boolean;
     image_ready: boolean;
     voice_ready: boolean;
     ark_video_ready: boolean;
@@ -214,10 +217,28 @@ export default function SettingsModal({ open, onClose, initialTab = "basic" }: P
     <>
       <div style={PANEL_STYLE}>
         {sectionTitle(
+          <ThunderboltOutlined />,
+          "MiniMax M3（多模态主模型）",
+          status && statusBadge(status.minimax_llm_ready, "默认主模型"),
+          "多模态默认主模型：剧本分析、视频提示词生成、看图理解都优先走 M3；API Key 复用下方「声音设计 → MiniMax」的 minimax_api_key。",
+        )}
+        <Form.Item label="API 地址" name="minimax_llm_api_base">
+          <Input placeholder="https://api.minimaxi.com/v1" />
+        </Form.Item>
+        <Form.Item label="模型名" name="minimax_llm_model">
+          <Input placeholder="MiniMax-M3" />
+        </Form.Item>
+        <div style={{ fontSize: 11, color: "#546072", marginTop: -8 }}>
+          API Key 复用「声音设计 → MiniMax（角色音色设计）」里的 minimax_api_key，无需重复填写。
+        </div>
+      </div>
+
+      <div style={PANEL_STYLE}>
+        {sectionTitle(
           <RobotOutlined />,
-          "Kimi LLM（文本生成 / 分析 · 主模型）",
-          status && statusBadge(status.llm_ready, "核心服务"),
-          status?.llm_ready ? "" : "必须配置后才能使用 AI 分析和提示词生成",
+          "Kimi LLM（文本兜底 / 高速模型）",
+          status && statusBadge(status.llm_ready, "兜底"),
+          "纯文字兜底位：排在 MiniMax M3 与 Qwen / DeepSeek 之后；夜间排在 DeepSeek 之后。",
         )}
         {apiKeyField("llm_api_key", "API Key", "sk-kimi-...")}
         <Form.Item label="API 地址" name="llm_api_base">
@@ -236,7 +257,7 @@ export default function SettingsModal({ open, onClose, initialTab = "basic" }: P
           <SafetyCertificateOutlined />,
           "DeepSeek LLM（兜底模型）",
           null,
-          "Kimi 出问题时自动切换到此模型，可选但建议配置。",
+          "纯文字降级位：夜间排在 MiniMax M3 之后（省钱），白天排最后。",
         )}
         {apiKeyField("llm_fallback_api_key", "API Key", "sk-...")}
         <Form.Item label="API 地址" name="llm_fallback_api_base">
@@ -245,6 +266,25 @@ export default function SettingsModal({ open, onClose, initialTab = "basic" }: P
         <Form.Item label="模型名" name="llm_fallback_model">
           <Input placeholder="deepseek-chat" />
         </Form.Item>
+      </div>
+
+      <div style={PANEL_STYLE}>
+        {sectionTitle(
+          <EyeOutlined />,
+          "Qwen 千问（多模态 · 降级兜底）",
+          status && statusBadge(status.qwen_ready, "可选"),
+          "降级位：含图片或白天纯文字时排在 MiniMax M3 之后；夜间纯文字排在 DeepSeek 之后。参考图理解单独优先走千问（未配则回退 Kimi Vision）。",
+        )}
+        {apiKeyField("qwen_api_key", "API Key", "输入 DashScope API Key（sk-...）...")}
+        <Form.Item label="API 地址" name="qwen_api_base">
+          <Input placeholder="https://dashscope.aliyuncs.com/compatible-mode/v1" />
+        </Form.Item>
+        <Form.Item label="模型名" name="qwen_model">
+          <Input placeholder="qwen3.8-max" />
+        </Form.Item>
+        <div style={{ fontSize: 11, color: "#546072", marginTop: -8 }}>
+          可用模型：qwen3.8-max（推荐，128K 输出）| qwen-vl-plus（看图）| qwen3-vl-flash（低价）
+        </div>
       </div>
 
       <div style={PANEL_STYLE}>
@@ -363,6 +403,20 @@ export default function SettingsModal({ open, onClose, initialTab = "basic" }: P
   const promptPanel = (
     <div style={PANEL_STYLE}>
       {sectionTitle(<EditOutlined />, "提示词系统", null, "长提示词可以在图片生成分类里放大编辑；Skill 文档仍保留独立编辑页。")}
+      <Form.Item
+        label="视频提示词生成模式"
+        name="prompt_detail_mode"
+        extra="决定生成视频提示词时使用精简 / 标准 / 电影哪种结构。“电影”会完整展开分镜、摄影机、表演、灯光、材质等全部区块，最详细也最耗 tokens。"
+      >
+        <Select
+          options={[
+            { value: "电影", label: "电影模式（完整结构，最详细）" },
+            { value: "标准", label: "标准模式（6–9 个区块）" },
+            { value: "精简", label: "精简模式（4–6 个区块，最省）" },
+            { value: "auto", label: "自动（按任务复杂度选择）" },
+          ]}
+        />
+      </Form.Item>
       <Button
         type="primary"
         ghost

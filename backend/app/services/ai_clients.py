@@ -1,4 +1,4 @@
-"""AI 客户端封装 — Kimi LLM (primary) + DeepSeek LLM (fallback) + Runninghub 图片生成。"""
+"""AI 客户端封装 — MiniMax M3 LLM (primary) + Qwen/DeepSeek/Kimi (fallback) + Runninghub 图片生成。"""
 
 from __future__ import annotations
 
@@ -19,18 +19,25 @@ logger = logging.getLogger(__name__)
 
 
 class LLMClient:
-    """Kimi LLM (primary) + DeepSeek LLM (fallback) — OpenAI 兼容 API。
+    """MiniMax M3 LLM (primary) + Qwen/DeepSeek/Kimi (fallback) — OpenAI 兼容 API。
 
-    调用 chat() 时优先使用 Kimi，若失败则自动降级到 DeepSeek。
+    调用 chat() 时优先使用 MiniMax M3，若失败则自动降级到 Qwen/DeepSeek/Kimi。
     """
 
     def __init__(self):
         self._primary_client: AsyncOpenAI | None = None
         self._fallback_client: AsyncOpenAI | None = None
+        self._qwen_client: AsyncOpenAI | None = None
+        self._minimax_client: AsyncOpenAI | None = None
 
     @property
     def is_configured(self) -> bool:
-        return bool(settings.llm_api_key)
+        return bool(
+            settings.minimax_api_key
+            or settings.qwen_api_key
+            or settings.llm_api_key
+            or settings.llm_fallback_api_key
+        )
 
     def _get_primary_client(self) -> AsyncOpenAI | None:
         if not settings.llm_api_key:
@@ -54,10 +61,54 @@ class LLMClient:
             )
         return self._fallback_client
 
+    def _get_qwen_client(self) -> AsyncOpenAI | None:
+        if not settings.qwen_api_key:
+            return None
+        if self._qwen_client is None:
+            self._qwen_client = AsyncOpenAI(
+                base_url=settings.qwen_api_base,
+                api_key=settings.qwen_api_key,
+                timeout=httpx.Timeout(180.0, connect=10.0),
+            )
+        return self._qwen_client
+
+    def _get_minimax_client(self) -> AsyncOpenAI | None:
+        """MiniMax M3（OpenAI 兼容端点 /v1），复用音色设计的 minimax_api_key。"""
+        if not settings.minimax_api_key:
+            return None
+        if self._minimax_client is None:
+            self._minimax_client = AsyncOpenAI(
+                base_url=settings.minimax_llm_api_base,
+                api_key=settings.minimax_api_key,
+                # 每批 10 段电影模式提示词耗时可达数分钟，读超时放宽到 20 分钟。
+                timeout=httpx.Timeout(1200.0, connect=10.0),
+            )
+        return self._minimax_client
+
     @staticmethod
     def _is_kimi_model(model: str) -> bool:
         """Kimi 模型（kimi-for-coding / k3 / k3-256k）要求 temperature=1。"""
         return bool(model and (model.startswith("kimi-") or model.startswith("k3")))
+
+    @staticmethod
+    def _is_minimax_model(model: str) -> bool:
+        """MiniMax 模型（MiniMax-M3 等）用 max_completion_tokens + thinking 字段。"""
+        return bool(model and model.lower().startswith("minimax"))
+
+    @staticmethod
+    def _clamp_max_tokens(model: str, max_tokens: int) -> int:
+        """不同模型 max_tokens 上限不同。
+
+        DeepSeek / Qwen-VL 系列为 8192；qwen3.8-max 等旗舰文本模型为 128K；
+        Kimi / MiniMax-M3 上限更大，不额外限制。
+        """
+        if model.startswith("deepseek"):
+            return min(max_tokens, 8192)
+        if model.startswith("qwen"):
+            if "max" in model and "vl" not in model:
+                return min(max_tokens, 131072)
+            return min(max_tokens, 8192)
+        return max_tokens
 
     async def _do_chat(
         self,
@@ -71,15 +122,28 @@ class LLMClient:
     ) -> str:
         # Kimi 模型只接受 temperature=1
         effective_temp = 1.0 if self._is_kimi_model(model) else temperature
-        kwargs: dict[str, Any] = {
-            "model": model,
-            "messages": messages,
-            "temperature": effective_temp,
-            "max_tokens": max_tokens,
-        }
+        effective_max_tokens = self._clamp_max_tokens(model, max_tokens)
+        if self._is_minimax_model(model):
+            # MiniMax-M3 用 max_completion_tokens；默认 adaptive thinking 会额外消耗
+            # 输出 token，资产描述/提示词等确定性任务直接禁用思考，更快更省。
+            kwargs: dict[str, Any] = {
+                "model": model,
+                "messages": messages,
+                "temperature": effective_temp,
+                "max_completion_tokens": effective_max_tokens,
+                "extra_body": {"thinking": {"type": "disabled"}},
+            }
+        else:
+            kwargs: dict[str, Any] = {
+                "model": model,
+                "messages": messages,
+                "temperature": effective_temp,
+                "max_tokens": effective_max_tokens,
+            }
         if response_format:
             kwargs["response_format"] = response_format
-        if reasoning_effort:
+        # reasoning_effort 是 Kimi 特有参数，Qwen/DeepSeek 不识别，仅对 Kimi 模型下发
+        if reasoning_effort and self._is_kimi_model(model):
             kwargs["extra_body"] = {"reasoning_effort": reasoning_effort}
         response = await client.chat.completions.create(**kwargs)
         msg = response.choices[0].message
@@ -100,6 +164,58 @@ class LLMClient:
                         return True
         return False
 
+    @staticmethod
+    def _is_night() -> bool:
+        """当前是否为夜间（18:00–次日 8:00），用于文字模型峰谷路由。
+
+        按服务器本地时区判断（国内部署即北京时间）。
+        """
+        hour = time.localtime().tm_hour
+        return hour >= 18 or hour < 8
+
+    def _model_candidates(
+        self, has_images: bool, model: str | None
+    ) -> list[tuple[str, AsyncOpenAI, str]]:
+        """按优先级返回 (标签, 客户端, 模型名) 候选列表，chat() 依次尝试。
+
+        - MiniMax M3 是默认主模型（多模态 + 1M 上下文），始终排最前。
+        - 含图片：MiniMax → Qwen → Kimi 兜底。DeepSeek 不支持看图，不参与。
+        - 纯文字：MiniMax → 夜间 DeepSeek、白天 Qwen 主；兜底 Kimi → 剩余那家。
+        """
+        minimax = self._get_minimax_client()
+        qwen = self._get_qwen_client()
+        kimi = self._get_primary_client()
+        deepseek = self._get_fallback_client()
+
+        cands: list[tuple[str, AsyncOpenAI, str]] = []
+        if minimax is not None:
+            cands.append(("MiniMax", minimax, model or settings.minimax_llm_model))
+
+        if has_images:
+            if qwen is not None:
+                cands.append(("Qwen", qwen, model or settings.qwen_model))
+            if kimi is not None:
+                cands.append(("Kimi", kimi, model or settings.llm_model))
+            return cands
+
+        if self._is_night():
+            # 夜间主：DeepSeek（空闲时段便宜）
+            if deepseek is not None:
+                cands.append(("DeepSeek", deepseek, model or settings.llm_fallback_model))
+            if qwen is not None:
+                cands.append(("Qwen", qwen, model or settings.qwen_model))
+            if kimi is not None:
+                cands.append(("Kimi", kimi, model or settings.llm_model))
+        else:
+            # 白天主：Qwen（最省）
+            if qwen is not None:
+                cands.append(("Qwen", qwen, model or settings.qwen_model))
+            if kimi is not None:
+                cands.append(("Kimi", kimi, model or settings.llm_model))
+            if deepseek is not None:
+                cands.append(("DeepSeek", deepseek, model or settings.llm_fallback_model))
+        return cands
+
     async def chat(
         self,
         messages: list[dict[str, Any]],
@@ -109,39 +225,28 @@ class LLMClient:
         response_format: dict[str, Any] | None = None,
         reasoning_effort: str | None = None,
     ) -> str:
-        primary = self._get_primary_client()
-        if primary is None:
-            raise RuntimeError("LLM (Kimi) API Key 未配置，请在设置中填入 API Key")
-
         has_images = self._has_images(messages)
-        primary_model = model or settings.llm_model
-        try:
-            return await self._do_chat(
-                primary, primary_model, messages, temperature, max_tokens, response_format,
-                reasoning_effort=reasoning_effort,
+        candidates = self._model_candidates(has_images, model)
+        if not candidates:
+            raise RuntimeError(
+                "没有可用的大模型：请至少配置 MiniMax / Qwen / Kimi / DeepSeek 其中之一的 API Key"
             )
-        except Exception as e:
-            # 多模态消息（含图片）不降级到 DeepSeek（DeepSeek 不支持多模态）
-            if has_images:
-                raise RuntimeError(f"Kimi 多模态调用失败: {e}") from e
-            logger.warning("Kimi API 调用失败，尝试 DeepSeek 兜底: %s", e)
-            fallback = self._get_fallback_client()
-            if fallback is None:
-                raise RuntimeError(
-                    f"Kimi API 调用失败且未配置 DeepSeek 兜底模型。"
-                    f"Kimi 错误: {e}"
-                ) from e
+
+        errors: list[str] = []
+        for idx, (label, client, m) in enumerate(candidates):
             try:
-                fallback_model = model or settings.llm_fallback_model
-                logger.info("使用 DeepSeek 兜底模型: %s", fallback_model)
+                if idx > 0:
+                    logger.warning("主模型失败，降级到 %s 模型: %s", label, m)
+                else:
+                    logger.info("使用主模型 %s: %s", label, m)
                 return await self._do_chat(
-                    fallback, fallback_model, messages, temperature, max_tokens, response_format,
+                    client, m, messages, temperature, max_tokens, response_format,
+                    reasoning_effort=reasoning_effort,
                 )
-            except Exception as e2:
-                raise RuntimeError(
-                    f"Kimi 和 DeepSeek 均调用失败。"
-                    f"Kimi: {e}  DeepSeek: {e2}"
-                ) from e2
+            except Exception as e:
+                errors.append(f"{label}: {e}")
+                logger.warning("%s 调用失败: %s", label, e)
+        raise RuntimeError("所有候选模型均调用失败。 " + "  ".join(errors))
 
 
 class VisionClient:
@@ -153,15 +258,24 @@ class VisionClient:
 
     @property
     def is_configured(self) -> bool:
-        return bool(settings.vision_api_key)
+        return bool(settings.qwen_api_key or settings.vision_api_key)
 
     def _get_client(self) -> AsyncOpenAI | None:
         if not self.is_configured:
             return None
+        # 优先使用 Qwen（千问）看图；未配置 Qwen 时回退到 Kimi Vision。
+        if settings.qwen_api_key:
+            return AsyncOpenAI(
+                base_url=settings.qwen_api_base,
+                api_key=settings.qwen_api_key,
+            )
         return AsyncOpenAI(
             base_url=settings.vision_api_base,
             api_key=settings.vision_api_key,
         )
+
+    def _default_model(self) -> str:
+        return settings.qwen_model if settings.qwen_api_key else settings.vision_model
 
     async def analyze_image(
         self,
@@ -177,7 +291,7 @@ class VisionClient:
         if client is None:
             return ""
         response = await client.chat.completions.create(
-            model=model or settings.vision_model,
+            model=model or self._default_model(),
             messages=[{
                 "role": "user",
                 "content": [
@@ -207,7 +321,7 @@ class VisionClient:
         content.append({"type": "text", "text": prompt})
 
         response = await client.chat.completions.create(
-            model=model or settings.vision_model,
+            model=model or self._default_model(),
             messages=[{"role": "user", "content": content}],
             max_tokens=2048,
         )

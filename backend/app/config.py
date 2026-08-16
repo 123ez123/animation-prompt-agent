@@ -63,6 +63,11 @@ class Settings:
     vision_api_base: str = _env("VISION_API_BASE", "https://api.kimi.com/coding/v1")
     vision_model: str = _env("VISION_MODEL", "kimi-for-coding")
 
+    # ── Qwen / 通义千问 (多模态，含图片消息的兜底 + 看图理解) ──
+    qwen_api_key: str = _env("QWEN_API_KEY", "")
+    qwen_api_base: str = _env("QWEN_API_BASE", "https://dashscope.aliyuncs.com/compatible-mode/v1")
+    qwen_model: str = _env("QWEN_MODEL", "qwen3.8-max")
+
     # ── Runninghub 图片生成 ──
     image_api_key: str = _env("IMAGE_API_KEY", "")
     image_api_base: str = _env("IMAGE_API_BASE", "https://www.runninghub.ai")
@@ -74,6 +79,13 @@ class Settings:
     # ── MiniMax 音色设计 ──
     minimax_api_key: str = _env("MINIMAX_API_KEY", "")
     minimax_api_base: str = _env("MINIMAX_API_BASE", "https://api.minimaxi.com")
+
+    # ── MiniMax M3 LLM（多模态默认主模型，复用 minimax_api_key）──
+    minimax_llm_api_base: str = _env("MINIMAX_LLM_API_BASE", "https://api.minimaxi.com/v1")
+    minimax_llm_model: str = _env("MINIMAX_LLM_MODEL", "MiniMax-M3")
+
+    # ── 视频提示词生成详情模式（auto / 精简 / 标准 / 电影）──
+    prompt_detail_mode: str = _env("PROMPT_DETAIL_MODE", "电影")
 
     # ── 火山方舟 Seedance 视频生成 ──
     ark_api_key: str = _env("ARK_API_KEY", "")
@@ -105,9 +117,12 @@ _field_names = [
     "llm_api_key", "llm_api_base", "llm_model",
     "llm_fallback_api_key", "llm_fallback_api_base", "llm_fallback_model",
     "vision_api_key", "vision_api_base", "vision_model",
+    "qwen_api_key", "qwen_api_base", "qwen_model",
     "image_api_key", "image_api_base",
     "image_endpoint", "image_to_image_endpoint", "image_to_image_alt_endpoint",
     "minimax_api_key", "minimax_api_base",
+    "minimax_llm_api_base", "minimax_llm_model",
+    "prompt_detail_mode",
     "ark_api_key", "ark_api_base", "ark_video_model", "ark_video_price_per_mtok",
     "storage_backend", "cos_secret_id", "cos_secret_key", "cos_bucket", "cos_region",
 ]

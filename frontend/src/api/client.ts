@@ -206,6 +206,9 @@ export interface AppSettings {
   vision_api_key: string;
   vision_api_base: string;
   vision_model: string;
+  qwen_api_key: string;
+  qwen_api_base: string;
+  qwen_model: string;
   image_api_key: string;
   image_api_base: string;
   image_endpoint: string;
@@ -213,6 +216,9 @@ export interface AppSettings {
   image_to_image_alt_endpoint: string;
   minimax_api_key: string;
   minimax_api_base: string;
+  minimax_llm_api_base: string;
+  minimax_llm_model: string;
+  prompt_detail_mode: string;
   ark_api_key: string;
   ark_api_base: string;
   ark_video_model: string;
@@ -231,7 +237,9 @@ export const updateSkill = (content: string) =>
 export const getServiceStatus = () =>
   api.get("/settings/status").then((r) => r.data as Promise<{
     llm_ready: boolean;
+    minimax_llm_ready: boolean;
     vision_ready: boolean;
+    qwen_ready: boolean;
     image_ready: boolean;
     voice_ready: boolean;
     ark_video_ready: boolean;

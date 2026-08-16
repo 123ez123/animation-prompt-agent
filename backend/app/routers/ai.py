@@ -310,6 +310,36 @@ def _asset_to_data_uri(pid: str, asset: dict, max_px: int = 1536) -> str | None:
             return None
 
 
+def _detail_mode_instruction() -> str:
+    """按 prompt_detail_mode 设置，向提示词注入显式模式要求。
+
+    Skill 文档（prompt_skill.md）会按任务复杂度在「精简 / 标准 / 电影」三种模式间
+    自动选择，默认倾向最短模式。用户可通过设置强制指定某种模式，避免收敛到精简版。
+    """
+    mode = (settings.prompt_detail_mode or "auto").strip()
+    if not mode or mode in ("auto", "自动"):
+        return ""
+    if mode in ("电影", "movie", "full", "详细"):
+        return (
+            "\n- 用户已明确指定「电影模式」「完整结构」「电影化分镜」："
+            "本批所有分段都必须按电影模式完整展开全部相关区块"
+            "（生成规格、当前参考素材、首帧/场面调度、光学与景别、摄影机、表演、动作、"
+            "物理效果、灯光、服装、风格与输出设置、GEO 空间图、正向锁定、声音），"
+            "禁止使用精简模式或省略有内容价值的区块。"
+        )
+    if mode in ("标准", "standard"):
+        return (
+            "\n- 用户已明确指定「标准模式」：本批所有分段按标准模式展开"
+            "（保留 6–9 个关键区块），不要收敛到精简模式，也不必强行填满电影模式的全部区块。"
+        )
+    if mode in ("精简", "simple", "short", "简短"):
+        return (
+            "\n- 用户已明确指定「精简模式」「简短」：本批所有分段只保留 4–6 个关键区块，"
+            "直接可生成，不展开完整电影结构。"
+        )
+    return ""
+
+
 def _build_batch_multimodal_prompt(
     *,
     skill_text: str,
@@ -478,7 +508,7 @@ def _build_batch_multimodal_prompt(
 - 三人以上、多人同房间、正反打、桌边对坐、门窗/桌椅/杯子等位置关系必须包含“GEO 空间图”区块，写清画面左/右、门/窗/桌/椅地标、角色坐站位置、朝向、距离和道具移动路径
 - 同一物理房间的连续分段必须重复或明确更新 GEO 空间图，禁止只写“延续上一段”
 - 输出设置不得臆造界面没有提供的帧率、分辨率或编码参数；未提供时只写“使用平台当前设置/最高可用原生分辨率”，不要写 24fps、25fps、30fps 等具体帧率
-- 不要输出思考过程、分析或解释
+{_detail_mode_instruction()}- 不要输出思考过程、分析或解释
 - 严格使用 ========== segment_id ========== 作为分隔标记"""
     user_content.append({"type": "text", "text": instruction})
 
@@ -602,7 +632,7 @@ def _build_single_multimodal_prompt(
             "image_url": {"url": data_uri},
         })
 
-    instruction = """
+    instruction = f"""
 请根据以上 Skill 规则、完整剧本、分段信息，以及资产参考图，为当前分段生成视频生成提示词。
 
 要求：
@@ -612,7 +642,7 @@ def _build_single_multimodal_prompt(
 - 三人以上、多人同房间、正反打、桌边对坐、门窗/桌椅/杯子等位置关系必须包含“GEO 空间图”区块，写清画面左/右、门/窗/桌/椅地标、角色坐站位置、朝向、距离和道具移动路径
 - 同一物理房间的连续分段必须重复或明确更新 GEO 空间图，禁止只写“延续上一段”
 - 输出设置不得臆造界面没有提供的帧率、分辨率或编码参数；未提供时只写“使用平台当前设置/最高可用原生分辨率”，不要写 24fps、25fps、30fps 等具体帧率
-- 不要输出思考过程、分析或解释——只输出最终提示词文本。"""
+{_detail_mode_instruction()}- 不要输出思考过程、分析或解释——只输出最终提示词文本。"""
     user_content.append({"type": "text", "text": instruction})
 
     return [
@@ -915,6 +945,8 @@ async def _run_analysis(pid: str, job_id: str, script_text: str):
 - timing_method 必须说明本段为什么是这个秒数，写出对白/反应/动作/镜头中的至少两项依据；不要写“按字数估算”“简单估算”“根据文本长度”
 - forced_split 仅用于超过 {hard_max} 秒上限、模型难以稳定完成、或自然强落点无法合并；为 true 时 split_reason 必须写具体原因；自然分段则 forced_split=false
 - 资产类型仅限 character/location/prop/vehicle/sound；基础视觉资产先列普通/干净/默认状态
+- 角色资产的 notes 必须从剧本提炼「身份 / 职业 / 性格 / 爱好 / 习惯」，并给出 1 个故事驱动的可见记忆点锚点（如房东→腰间一串钥匙、游戏宅→随身耳机/掌机、急性子粗心→两只袜子颜色不一样）；禁止写「默认状态描述」式的大众脸概括
+- 场景资产的 notes 必须写明「谁住在这里 / 谁在这里活动」，并给出至少 1 处符合其身份与爱好的生活痕迹（如游戏宅房间→主机手柄/手办/游戏海报、房东→玄关挂满钥匙）；禁止通用漂亮场景
 - 角色只要有对白、旁白、哭笑、喊叫、呼吸声或其他可听表演，就必须为该角色新增角色音色资产：type=sound、sound_kind=voice、character_asset_id=对应角色ID、voice_profile=年龄感/音色质地/语速/情绪尺度/口音或语言特征、sample_text=可用于试音的一句短对白；id 建议 V01、V02
 - 含对白的分段 asset_ids 必须同时引用可见角色资产和对应角色音色资产，例如 C01 与 V01；没有对白但有明显呼吸/哭笑/喊叫时也引用音色资产
 - 同一角色、地点、道具或载具出现任何会影响画面的可见状态变化时，必须新增状态资产，而不是把多个状态混在同一个资产 notes 里；角色状态包括湿身、服装破损、轻微擦痕、换装、病号服、泳衣、校服、睡衣、制服、战斗服、礼服、防护服、职业装、囚服、妆容/发型变化、年龄阶段变化、表面磨损；场景/道具状态包括修复、破损、发光、雨夜场景、火灾场景、被破坏道具。涉及受伤/划伤时，资产 notes 和 state_changes 必须写成“服装破损、轻微擦痕、疲惫姿态”，禁止写血迹、伤口、流血或暴力过程细节
@@ -1117,13 +1149,16 @@ def _looks_like_thinking(text: str) -> bool:
 
 
 async def _run_prompt_generation(pid: str, job_id: str, episode_data: dict):
-    """后台生成视频提示词 — 一次性调用 Kimi 多模态，输出全部段落的提示词。
+    """后台生成视频提示词 — 分批调用多模态，输出全部段落的提示词。
 
     流程：
     1. 读取完整剧本原文
     2. 收集全部资产图片（去重）
-    3. 构建多模态消息：Skill + 全文 + 全部段落 + 全部资产图片 → 一次发给 Kimi
-    4. 解析分隔标记，拆分为每段的提示词
+    3. 将段落按每批 4 段切块，逐批构建多模态消息（Skill + 全文 + 该批段落 + 关联资产图片）
+    4. 每批解析分隔标记，合并为全部段落的提示词
+
+    分批原因：单次输出全部段落（如 19 段）会超过 Qwen 8192 token 输出上限导致
+    后段被截断，且生成耗时超过 macOS 系统代理的空闲超时导致连接被丢弃（卡死）。
     """
     from ..database import SessionLocal
     from ..routers.settings import load_skill_text
@@ -1149,48 +1184,76 @@ async def _run_prompt_generation(pid: str, job_id: str, episode_data: dict):
             job.result = json.dumps({
                 "progress": 0, "total": total,
                 "stage": "generating",
-                "message": f"正在调用 Kimi 多模态，一次生成 {total} 段提示词…",
+                "message": f"正在生成 {total} 段提示词…",
             }, ensure_ascii=False)
         db.commit()
 
-        # ── 一次调用 Kimi，输出全部段落 ──
-        if _is_job_canceled(db, job_id):
-            return
-        messages = _build_batch_multimodal_prompt(
-            skill_text=skill_text,
-            full_script=full_script,
-            overview=overview,
-            visual_style=visual_style,
-            segments=segments,
-            asset_map=asset_map,
-            pid=pid,
-        )
-
+        # ── 分批调用：输出预算随提示词模式变化 ──
+        # M3 已无 8192 输出上限（最大 52 万 token），无需再按 4 段细分；每批 10 段
+        # 减少重复读剧本+资产图的开销。仍分两批，作为单次超时/失败的天然重试边界。
+        CHUNK_SIZE = 10
+        _mode = (settings.prompt_detail_mode or "auto").strip()
+        if _mode in ("电影", "movie", "full", "详细"):
+            CHUNK_MAX_TOKENS = 60000
+        elif _mode in ("标准", "standard"):
+            CHUNK_MAX_TOKENS = 40000
+        else:
+            CHUNK_MAX_TOKENS = 20000
         fallback_text_only = False
-        try:
-            raw = await llm_client.chat(messages, max_tokens=16384, reasoning_effort="low")
-        except Exception as e:
-            logger.warning("批量多模态提示词生成失败，降级为纯文本资产说明生成: %s", e)
-            fallback_text_only = True
-            raw = await llm_client.chat(_messages_without_images(messages), max_tokens=16384, reasoning_effort="low")
-        if _is_job_canceled(db, job_id):
-            return
-        cleaned = _clean_prompt_output(raw)
+        parsed: dict[str, str] = {}
 
-        # 检测思考泄漏 → 重试
-        if _looks_like_thinking(cleaned) or not cleaned:
-            logger.warning("批量生成疑似思考泄漏，重试…")
-            strict_messages = [
-                {"role": "system", "content": "你是视频提示词生成器。只输出最终提示词文本，禁止输出思考过程、分析或解释。严格使用 ========== segment_id ========== 作为段落分隔标记。"},
-                {"role": "user", "content": cleaned if cleaned else "请重新生成所有段落的提示词。"},
-            ]
-            raw2 = await llm_client.chat(strict_messages, max_tokens=16384, reasoning_effort="low")
-            cleaned = _clean_prompt_output(raw2)
+        for chunk_start in range(0, total, CHUNK_SIZE):
             if _is_job_canceled(db, job_id):
                 return
+            chunk = segments[chunk_start:chunk_start + CHUNK_SIZE]
+            chunk_end = min(chunk_start + CHUNK_SIZE, total)
 
-        # ── 解析分隔标记，拆分为各段 ──
-        parsed = _parse_batch_output(cleaned, segments)
+            job = db.query(Job).filter_by(id=job_id).first()
+            if job:
+                job.result = json.dumps({
+                    "progress": chunk_start, "total": total,
+                    "stage": "generating",
+                    "message": f"正在生成第 {chunk_start + 1}–{chunk_end} 段提示词（共 {total} 段）…",
+                }, ensure_ascii=False)
+            db.commit()
+
+            messages = _build_batch_multimodal_prompt(
+                skill_text=skill_text,
+                full_script=full_script,
+                overview=overview,
+                visual_style=visual_style,
+                segments=chunk,
+                asset_map=asset_map,
+                pid=pid,
+            )
+
+            try:
+                raw = await llm_client.chat(messages, max_tokens=CHUNK_MAX_TOKENS, reasoning_effort="low")
+            except Exception as e:
+                logger.warning("第 %d–%d 段多模态生成失败，降级纯文本: %s", chunk_start + 1, chunk_end, e)
+                fallback_text_only = True
+                raw = await llm_client.chat(_messages_without_images(messages), max_tokens=CHUNK_MAX_TOKENS, reasoning_effort="low")
+            if _is_job_canceled(db, job_id):
+                return
+            cleaned = _clean_prompt_output(raw)
+
+            # 检测思考泄漏 → 重试
+            if _looks_like_thinking(cleaned) or not cleaned:
+                logger.warning("第 %d–%d 段疑似思考泄漏，重试…", chunk_start + 1, chunk_end)
+                strict_messages = [
+                    {"role": "system", "content": "你是视频提示词生成器。只输出最终提示词文本，禁止输出思考过程、分析或解释。严格使用 ========== segment_id ========== 作为段落分隔标记。"},
+                    {"role": "user", "content": cleaned if cleaned else "请重新生成所有段落的提示词。"},
+                ]
+                raw2 = await llm_client.chat(strict_messages, max_tokens=CHUNK_MAX_TOKENS, reasoning_effort="low")
+                cleaned = _clean_prompt_output(raw2)
+                if _is_job_canceled(db, job_id):
+                    return
+
+            chunk_parsed = _parse_batch_output(cleaned, chunk)
+            parsed.update(chunk_parsed)
+            logger.info("分批生成进度：已解析 %d/%d 段", len(parsed), total)
+
+        # ── 汇总为 results ──
         results: list[dict] = []
         for seg in segments:
             sid = seg.get("segment_id", "")

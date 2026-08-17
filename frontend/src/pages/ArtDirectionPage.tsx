@@ -1,6 +1,6 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { useParams } from "react-router-dom";
-import { Alert, App, Button, Card, Empty, Modal, Space, Spin, Tag, Typography } from "antd";
+import { Alert, App, Button, Card, Empty, Modal, Select, Space, Spin, Tag, Tooltip, Typography } from "antd";
 import {
   BgColorsOutlined,
   ReloadOutlined,
@@ -9,7 +9,7 @@ import {
   ArrowLeftOutlined,
   ArrowRightOutlined,
 } from "@ant-design/icons";
-import { generateArtDirectionAnchor, getDocument, getJob, getProject, saveDocument } from "../api/client";
+import { generateArtDirectionAnchor, getDocument, getJob, getProject, listArtDirectionSkills, saveDocument, type ArtDirectionSkill } from "../api/client";
 import { resolveUrl } from "../api/utils";
 import PageHeader from "../components/layout/PageHeader";
 import ExpandableTextArea from "../components/common/ExpandableTextArea";
@@ -42,6 +42,10 @@ export default function ArtDirectionPage() {
   const [generating, setGenerating] = useState<Record<string, boolean>>({});
   const [viewerList, setViewerList] = useState<ViewerItem[] | null>(null);
   const [viewerIndex, setViewerIndex] = useState(0);
+  const [artDirectionSkills, setArtDirectionSkills] = useState<ArtDirectionSkill[]>([]);
+  const [artDirectionSkillId, setArtDirectionSkillId] = useState("");
+  const [skillVersion, setSkillVersion] = useState(0);
+  const [savingSkill, setSavingSkill] = useState(false);
 
   const pollTimers = useRef<Record<string, ReturnType<typeof setInterval>>>({});
 
@@ -49,15 +53,21 @@ export default function ArtDirectionPage() {
     if (!pid) return;
     setLoading(true);
     try {
-      const [proj, epDoc, adDoc] = await Promise.all([
+      const [proj, epDoc, adDoc, skillDoc, skills] = await Promise.all([
         getProject(pid),
         getDocument(pid, "episode"),
         getDocument(pid, "art_direction"),
+        getDocument(pid, "art_direction_skill"),
+        listArtDirectionSkills(),
       ]);
       setProject(proj);
       setEpisodeData(epDoc.data || {});
       setAnchors((adDoc.data?.anchors && typeof adDoc.data.anchors === "object") ? adDoc.data.anchors : {});
       setDocVersion(adDoc.version || 0);
+      setArtDirectionSkills(skills);
+      const storedSkillId = (skillDoc.data?.skill_id) || "";
+      setArtDirectionSkillId(skills.some((s) => s.id === storedSkillId) ? storedSkillId : (skills[0]?.id || ""));
+      setSkillVersion(skillDoc.version || 0);
       setIsDirty(false);
     } catch {
       message.error("读取美术定调数据失败");
@@ -198,6 +208,22 @@ export default function ArtDirectionPage() {
     }
   };
 
+  const handleArtDirectionSkillChange = async (skillId: string) => {
+    if (!pid || savingSkill) return;
+    const previousId = artDirectionSkillId;
+    setArtDirectionSkillId(skillId);
+    setSavingSkill(true);
+    try {
+      const result = await saveDocument(pid, "art_direction_skill", { skill_id: skillId }, skillVersion);
+      setSkillVersion(result.version);
+    } catch {
+      setArtDirectionSkillId(previousId);
+      message.error("保存美术指导 Skill 选择失败");
+    } finally {
+      setSavingSkill(false);
+    }
+  };
+
   // ── 通用图片查看器：定调图按场景左右切换；资产图为单张 ──
   const openAnchorViewer = (scene: string) => {
     const list = readyScenes.map((s) => ({
@@ -248,9 +274,20 @@ export default function ArtDirectionPage() {
         subtitle={`按场景确定光照/色彩/氛围母版参考 · ${scenes.length} 个场景 · ${segments.length} 个分段`}
         breadcrumb={[{ label: "项目列表", path: "/" }, { label: project?.name }]}
         extra={
-          <Button type="primary" icon={<PictureOutlined />} onClick={() => handleSave()} loading={saving}>
-            {saving ? "保存中…" : isDirty ? "立即保存 *" : "已保存"}
-          </Button>
+          <Space>
+            <Tooltip title={artDirectionSkills.find((s) => s.id === artDirectionSkillId)?.description || "选择起草美术定调提示词的写法"}>
+              <Select
+                value={artDirectionSkillId}
+                onChange={handleArtDirectionSkillChange}
+                loading={savingSkill}
+                style={{ width: 190 }}
+                options={artDirectionSkills.map((s) => ({ value: s.id, label: s.name }))}
+              />
+            </Tooltip>
+            <Button type="primary" icon={<PictureOutlined />} onClick={() => handleSave()} loading={saving}>
+              {saving ? "保存中…" : isDirty ? "立即保存 *" : "已保存"}
+            </Button>
+          </Space>
         }
       />
 

@@ -3,6 +3,7 @@ import { Drawer, Form, Input, Button, App, Spin, Typography, Tag, Tabs, Modal, S
 import {
   ArrowsAltOutlined,
   AudioOutlined,
+  BgColorsOutlined,
   CheckCircleFilled,
   CloseCircleFilled,
   EditOutlined,
@@ -18,6 +19,7 @@ import { useNavigate } from "react-router-dom";
 import { getSettings, updateSettings, getServiceStatus, AppSettings } from "../../api/client";
 import DirectingSkillManager from "../settings/DirectingSkillManager";
 import VideoPromptSkillManager from "../settings/VideoPromptSkillManager";
+import ArtDirectionSkillManager from "../settings/ArtDirectionSkillManager";
 
 const { Text } = Typography;
 
@@ -441,6 +443,13 @@ export default function SettingsModal({ open, onClose, initialTab = "basic" }: P
     </div>
   );
 
+  const artDirectionSkillPanel = (
+    <div>
+      {sectionTitle(<BgColorsOutlined />, "美术指导 Skill", null, "控制起草美术定调提示词（光位/主色调/色温/氛围）的写法；在美术定调页按项目选择。")}
+      <ArtDirectionSkillManager compact />
+    </div>
+  );
+
   return (
     <>
       <Drawer
@@ -478,6 +487,7 @@ export default function SettingsModal({ open, onClose, initialTab = "basic" }: P
                 { key: "video", label: "视频生成", children: <div style={{ padding: 18 }}>{videoPanel}</div> },
                 { key: "prompt", label: "提示词系统", children: <div style={{ padding: 18 }}>{promptPanel}</div> },
                 { key: "video-prompt-skill", label: "视频 Skill", children: <div style={{ padding: 18 }}>{videoPromptSkillPanel}</div> },
+                { key: "art-direction-skill", label: "美术指导 Skill", children: <div style={{ padding: 18 }}>{artDirectionSkillPanel}</div> },
                 { key: "directing-skill", label: "导演 Skill", children: <div style={{ padding: 18 }}>{directingSkillPanel}</div> },
               ]}
               style={{ flex: "1 1 auto", minHeight: 0 }}

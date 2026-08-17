@@ -16,6 +16,7 @@ SETTINGS_FILE = settings.data_dir / "settings.json"
 SKILL_FILE = settings.data_dir / "prompt_skill.md"
 DIRECTING_SKILLS_FILE = settings.data_dir / "directing_skills.json"
 VIDEO_PROMPT_SKILLS_FILE = settings.data_dir / "video_prompt_skills.json"
+ART_DIRECTION_SKILLS_FILE = settings.data_dir / "art_direction_skills.json"
 
 _BUILTIN_SKILL = Path(__file__).resolve().parents[3] / "prompts" / "prompt_skill.md"
 
@@ -36,6 +37,22 @@ LIVE_ACTION_VIDEO_PROMPT_SKILL = """# 实拍电影视频提示词 Skill
 
 _BUILTIN_VIDEO_PROMPT_SKILLS = [
     {"id": "live-action", "name": "实拍电影（基础版）", "description": "强调真实摄影、自然表演、人物肤质和物理可信的实拍质感。", "content": LIVE_ACTION_VIDEO_PROMPT_SKILL},
+]
+
+# 美术定调提示词起草的默认「美术指导」写法（与旧版硬编码 system 一致，保证旧项目不受影响）。
+ART_DIRECTION_DEFAULT_SYSTEM = (
+    "你是动画项目的美术指导。根据剧本与已确定的视觉资产，为一个场景写一段「美术定调提示词」。"
+    "只写该场景的光位、主色调、色温、对比度、空气/氛围、人物如何融入环境；"
+    "不写分镜、机位、景别、剪辑、对白或具体动作。输出中文，100 字以内，不要解释。"
+)
+
+_BUILTIN_ART_DIRECTION_SKILLS = [
+    {
+        "id": "default",
+        "name": "默认美术指导",
+        "description": "从剧本与资产推导场景的光位、主色调、色温、对比度与空气氛围，输出 100 字以内的中文定调提示词。",
+        "content": ART_DIRECTION_DEFAULT_SYSTEM,
+    },
 ]
 
 ASSET_GEN_SYSTEM_PROMPT_V2 = (
@@ -169,6 +186,32 @@ def _load_custom_video_prompt_skills() -> list[dict]:
 def _save_custom_video_prompt_skills(items: list[dict]) -> None:
     VIDEO_PROMPT_SKILLS_FILE.parent.mkdir(parents=True, exist_ok=True)
     VIDEO_PROMPT_SKILLS_FILE.write_text(json.dumps(items, ensure_ascii=False, indent=2), "utf-8")
+
+
+def _load_art_direction_skills() -> list[dict]:
+    """读取美术指导 Skill 库；首次使用写入可编辑的中文内置模板。"""
+    if not ART_DIRECTION_SKILLS_FILE.exists():
+        ART_DIRECTION_SKILLS_FILE.parent.mkdir(parents=True, exist_ok=True)
+        ART_DIRECTION_SKILLS_FILE.write_text(json.dumps(_BUILTIN_ART_DIRECTION_SKILLS, ensure_ascii=False, indent=2), "utf-8")
+        return [dict(item) for item in _BUILTIN_ART_DIRECTION_SKILLS]
+    try:
+        data = json.loads(ART_DIRECTION_SKILLS_FILE.read_text("utf-8"))
+    except (OSError, json.JSONDecodeError):
+        return [dict(item) for item in _BUILTIN_ART_DIRECTION_SKILLS]
+    return data if isinstance(data, list) else [dict(item) for item in _BUILTIN_ART_DIRECTION_SKILLS]
+
+
+def _save_art_direction_skills(items: list[dict]) -> None:
+    ART_DIRECTION_SKILLS_FILE.parent.mkdir(parents=True, exist_ok=True)
+    ART_DIRECTION_SKILLS_FILE.write_text(json.dumps(items, ensure_ascii=False, indent=2), "utf-8")
+
+
+def load_art_direction_skill(skill_id: str = "") -> str:
+    """按项目选择美术指导写法；未知值回退默认，保证旧项目可继续生成。"""
+    for skill in _load_art_direction_skills():
+        if skill.get("id") == skill_id:
+            return str(skill.get("content", "")) or ART_DIRECTION_DEFAULT_SYSTEM
+    return ART_DIRECTION_DEFAULT_SYSTEM
 
 
 def _clear_skill_cache():
@@ -313,6 +356,19 @@ class VideoPromptSkillDoc(BaseModel):
 
 
 class VideoPromptSkillCreate(BaseModel):
+    name: str
+    description: str = ""
+    content: str = ""
+
+
+class ArtDirectionSkillDoc(BaseModel):
+    id: str
+    name: str
+    description: str = ""
+    content: str
+
+
+class ArtDirectionSkillCreate(BaseModel):
     name: str
     description: str = ""
     content: str = ""
@@ -520,4 +576,44 @@ def create_directing_skill(body: DirectingSkillCreate) -> DirectingSkillDoc:
     )
     items.append(item.model_dump())
     _save_directing_skills(items)
+    return item
+
+
+@router.get("/art-direction-skills")
+def list_art_direction_skills() -> list[ArtDirectionSkillDoc]:
+    return [ArtDirectionSkillDoc(**item) for item in _load_art_direction_skills()]
+
+
+@router.put("/art-direction-skills/{skill_id}")
+def update_art_direction_skill(skill_id: str, body: ArtDirectionSkillDoc) -> ArtDirectionSkillDoc:
+    if body.id != skill_id:
+        raise HTTPException(400, "Skill id 不可修改")
+    items = _load_art_direction_skills()
+    index = next((i for i, item in enumerate(items) if item.get("id") == skill_id), None)
+    if index is None:
+        raise HTTPException(404, "美术指导 Skill 不存在")
+    items[index] = body.model_dump()
+    _save_art_direction_skills(items)
+    return body
+
+
+@router.post("/art-direction-skills")
+def create_art_direction_skill(body: ArtDirectionSkillCreate) -> ArtDirectionSkillDoc:
+    """新增自定义美术指导 Skill，新增后会立即出现在美术定调页的选择器中。"""
+    items = _load_art_direction_skills()
+    stem = re.sub(r"[^a-z0-9]+", "-", body.name.lower()).strip("-") or "custom-art-direction"
+    skill_id = stem
+    number = 2
+    existing = {str(item.get("id", "")) for item in items}
+    while skill_id in existing:
+        skill_id = f"{stem}-{number}"
+        number += 1
+    item = ArtDirectionSkillDoc(
+        id=skill_id,
+        name=body.name.strip() or "未命名美术指导",
+        description=body.description.strip(),
+        content=body.content.strip() or "# 自定义美术指导\n\n- 写清光位、主色调、色温、对比度、空气/氛围与人物融入环境的规则。\n",
+    )
+    items.append(item.model_dump())
+    _save_art_direction_skills(items)
     return item

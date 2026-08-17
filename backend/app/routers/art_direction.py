@@ -20,6 +20,7 @@ from sqlalchemy.orm import Session
 from ..database import SessionLocal, get_db
 from ..models import Document, Job, Project
 from ..routers.ai import _asset_to_data_uri
+from ..routers.settings import load_art_direction_skill
 from ..services.ai_clients import image_gen_client, llm_client
 from ..services.operation_logs import add_operation_log
 
@@ -79,7 +80,19 @@ def _scene_assets(scene: str, segments: list[dict], assets: list[dict]) -> list[
     ]
 
 
-async def _draft_art_prompt(scene: str, segments: list[dict], assets: list[dict]) -> str:
+def _project_art_direction_skill_id(db: Session, pid: str) -> str:
+    """读取项目选中的美术指导 Skill；旧项目没有记录时用默认写法。"""
+    doc = db.query(Document).filter_by(project_id=pid, kind="art_direction_skill").first()
+    if not doc:
+        return "default"
+    try:
+        skill_id = str(json.loads(doc.data).get("skill_id", "default"))
+    except (json.JSONDecodeError, AttributeError):
+        return "default"
+    return skill_id or "default"
+
+
+async def _draft_art_prompt(scene: str, segments: list[dict], assets: list[dict], skill_id: str = "default") -> str:
     """LLM 美术指导读剧本 + 资产，起草该场景的光/色/氛围定调提示词。失败回退默认模板。"""
     scene_segs = [s for s in segments if s.get("scene") == scene]
     asset_lines = []
@@ -96,11 +109,7 @@ async def _draft_art_prompt(scene: str, segments: list[dict], assets: list[dict]
         for s in scene_segs
     )
 
-    system = (
-        "你是动画项目的美术指导。根据剧本与已确定的视觉资产，为一个场景写一段「美术定调提示词」。"
-        "只写该场景的光位、主色调、色温、对比度、空气/氛围、人物如何融入环境；"
-        "不写分镜、机位、景别、剪辑、对白或具体动作。输出中文，100 字以内，不要解释。"
-    )
+    system = load_art_direction_skill(skill_id)
     user = (
         f"场景：{scene}\n\n"
         f"该场景剧本片段：\n{script_snippet or '（无）'}\n\n"
@@ -191,8 +200,9 @@ async def _run_art_direction_generate(pid: str, job_id: str, scene: str, prompt:
         ref_assets = _scene_assets(scene, segments, assets)
         ref_uris = [u for u in (_asset_to_data_uri(pid, a) for a in ref_assets) if u]
 
-        # 定调提示词：用户手写 > LLM 起草 > 默认模板
-        draft = prompt or await _draft_art_prompt(scene, segments, assets)
+        # 定调提示词：用户手写 > LLM 起草 > 默认模板；起草用项目选中的美术指导 Skill。
+        skill_id = _project_art_direction_skill_id(db, pid)
+        draft = prompt or await _draft_art_prompt(scene, segments, assets, skill_id)
         image_prompt = f"{draft.strip()}\n\n{_ART_ANCHOR_SUFFIX}"
 
         job = db.query(Job).filter_by(id=job_id).first()

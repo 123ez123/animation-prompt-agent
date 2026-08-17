@@ -316,6 +316,18 @@ export const updateDirectingSkill = (skill: DirectingSkill) =>
   api.put(`/settings/directing-skills/${skill.id}`, skill).then((r) => r.data as Promise<DirectingSkill>);
 export const createDirectingSkill = (body: Pick<DirectingSkill, "name" | "description"> & { content?: string }) =>
   api.post("/settings/directing-skills", body).then((r) => r.data as Promise<DirectingSkill>);
+export interface ArtDirectionSkill {
+  id: string;
+  name: string;
+  description: string;
+  content: string;
+}
+export const listArtDirectionSkills = () =>
+  api.get("/settings/art-direction-skills").then((r) => r.data as Promise<ArtDirectionSkill[]>);
+export const updateArtDirectionSkill = (skill: ArtDirectionSkill) =>
+  api.put(`/settings/art-direction-skills/${skill.id}`, skill).then((r) => r.data as Promise<ArtDirectionSkill>);
+export const createArtDirectionSkill = (body: Pick<ArtDirectionSkill, "name" | "description"> & { content?: string }) =>
+  api.post("/settings/art-direction-skills", body).then((r) => r.data as Promise<ArtDirectionSkill>);
 export const getServiceStatus = () =>
   api.get("/settings/status").then((r) => r.data as Promise<{
     llm_ready: boolean;

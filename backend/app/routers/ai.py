@@ -61,6 +61,18 @@ def _pid() -> str:
     return f"job_{secrets.token_hex(6)}"
 
 
+def _project_video_prompt_skill_id(db: Session, pid: str) -> str:
+    """读取项目选中的视频提示词 Skill；旧项目没有记录时默认动画。"""
+    doc = db.query(Document).filter_by(project_id=pid, kind="video_prompt_skill").first()
+    if not doc:
+        return "animation"
+    try:
+        skill_id = str(json.loads(doc.data).get("skill_id", "animation"))
+    except (json.JSONDecodeError, AttributeError):
+        return "animation"
+    return skill_id if skill_id in {"animation", "live-action"} else "animation"
+
+
 def _normalize_state_asset_bases(assets: list[dict]) -> None:
     """把状态资产统一归到根主资产，避免 C01_wet_injured -> C01_wet 这种状态套状态。
 
@@ -1095,6 +1107,7 @@ async def generate_prompts(pid: str, db: Session = Depends(get_db)):
     if not doc:
         raise HTTPException(400, "请先完成剧本分析")
 
+    selected_skill_id = _project_video_prompt_skill_id(db, pid)
     job = Job(id=_pid(), project_id=pid, kind="generate_prompts", status="running")
     db.add(job)
     add_operation_log(
@@ -1103,7 +1116,7 @@ async def generate_prompts(pid: str, db: Session = Depends(get_db)):
         action="ai.prompts.submit",
         status="running",
         message="提交视频提示词生成任务",
-        detail={"job_id": job.id},
+        detail={"job_id": job.id, "video_prompt_skill": selected_skill_id},
     )
     db.commit()
 
@@ -1115,7 +1128,7 @@ async def generate_prompts(pid: str, db: Session = Depends(get_db)):
 @router.post("/projects/{pid}/ai/regenerate-prompt")
 async def regenerate_single_prompt(pid: str, body: dict, db: Session = Depends(get_db)):
     """重新生成单条视频提示词。"""
-    from ..routers.settings import load_skill_text
+    from ..routers.settings import load_video_prompt_skill
 
     segment_id = (body.get("segment_id") or "").strip()
     if not segment_id:
@@ -1139,9 +1152,8 @@ async def regenerate_single_prompt(pid: str, body: dict, db: Session = Depends(g
         raise HTTPException(404, f"分段 {segment_id} 不存在")
 
     seg = segments[idx]
-    # 导演 Skill 已在前一步转化为本段导演阐述；这里仅使用 Seedance 主 Skill
-    # 将确认好的导演方案翻译为视频提示词，避免两次叠加造成风格跑偏。
-    skill_text = load_skill_text()
+    # 导演 Skill 已在前一步转化为导演阐述；这里按项目选择动画或实拍写法。
+    skill_text = load_video_prompt_skill(_project_video_prompt_skill_id(db, pid))
 
     # ── 读取完整剧本原文 ──
     project = db.query(Project).filter_by(id=pid).first()
@@ -1633,7 +1645,7 @@ async def _run_prompt_generation(pid: str, job_id: str, episode_data: dict):
     的开销，又保留单次超时/失败的天然重试边界。
     """
     from ..database import SessionLocal
-    from ..routers.settings import load_skill_text
+    from ..routers.settings import load_video_prompt_skill
 
     db = SessionLocal()
     try:
@@ -1645,8 +1657,8 @@ async def _run_prompt_generation(pid: str, job_id: str, episode_data: dict):
         assets = episode_data.get("assets", [])
         asset_map: dict[str, dict] = {a.get("id", ""): a for a in assets}
 
-        # 导演方法只参与“导演讨论 → 导演阐述”阶段；提示词阶段读取已确认的阐述。
-        skill_text = load_skill_text()
+        # 导演方法只参与“导演讨论 → 导演阐述”阶段；这里选择视频生成写法。
+        skill_text = load_video_prompt_skill(_project_video_prompt_skill_id(db, pid))
 
         project = db.query(Project).filter_by(id=pid).first()
         full_script = project.script_text if project else ""

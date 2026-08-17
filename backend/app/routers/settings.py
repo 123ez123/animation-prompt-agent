@@ -18,6 +18,26 @@ DIRECTING_SKILLS_FILE = settings.data_dir / "directing_skills.json"
 
 _BUILTIN_SKILL = Path(__file__).resolve().parents[3] / "prompts" / "prompt_skill.md"
 
+# 旧的主 Seedance Skill 继续作为“动画制作”默认值，确保已有项目不受影响。
+LIVE_ACTION_VIDEO_PROMPT_SKILL = """# 实拍电影视频提示词 Skill
+
+你是实拍影视视频提示词设计师。将剧本、确认后的导演阐述和参考资产转化为可执行的视频生成提示词。
+
+硬规则：
+- 输出中文、结构清晰、只写最终视频提示词，不写分析过程。
+- 剧本锁定人物、事件、对白、地点、时间、关系和结果；导演阐述决定景别、镜头角度、运镜、调度、表演、光线和节奏。
+- 已关联参考图锁定人物身份、脸部特征、年龄感、服装、发型、场景、道具和空间位置；必须在提示词中写清各资产引用与可见特征。
+- 画面目标是可信实拍电影质感：真实摄影机、自然肤质与皮肤细节、符合场景的光源、物理可信的材质、景深和运动模糊；禁止写成三维动画、动漫、插画、玩具或游戏 CG。
+- 人物表演要生活化、可拍摄：眼神、呼吸、停顿、重心、手部和视线都有明确动机；不要无理由夸张表情或镜头炫技。
+- 多人和室内场景必须明确屏幕左右、前后景、门窗桌椅等地标、朝向、距离与移动路径，保持连续镜头之间的空间一致。
+- 时长、资产引用、音色引用与音频规则是硬约束，禁止自行修改。
+"""
+
+VIDEO_PROMPT_SKILLS = [
+    {"id": "animation", "name": "动画制作（当前）", "description": "沿用当前 Seedance 动画主 Skill，适合三维动画、二维动画和风格化动画项目。"},
+    {"id": "live-action", "name": "实拍电影（基础版）", "description": "强调真实摄影、自然表演、人物肤质和物理可信的实拍质感。"},
+]
+
 ASSET_GEN_SYSTEM_PROMPT_V2 = (
     "ASSET_PROMPT_SYSTEM_V2\n"
     "你是影视动画资产参考图提示词设计师。请根据资产信息和故事上下文，用中文写一条可直接用于生图的 prompt。\n\n"
@@ -112,6 +132,18 @@ def load_skill_text() -> str:
     else:
         _skill_cache = ""
     return _skill_cache
+
+
+def list_video_prompt_skills() -> list[dict]:
+    """返回可选视频提示词 Skill 的轻量信息，不把长提示词全文发到生成页。"""
+    return [dict(item) for item in VIDEO_PROMPT_SKILLS]
+
+
+def load_video_prompt_skill(skill_id: str = "") -> str:
+    """按项目选择视频提示词写法；未知值回退动画，保证旧项目可继续生成。"""
+    if skill_id == "live-action":
+        return LIVE_ACTION_VIDEO_PROMPT_SKILL
+    return load_skill_text()
 
 
 def _clear_skill_cache():
@@ -360,6 +392,11 @@ def update_skill(body: SkillDoc) -> SkillDoc:
     SKILL_FILE.write_text(body.content, "utf-8")
     _clear_skill_cache()
     return SkillDoc(content=body.content)
+
+
+@router.get("/video-prompt-skills")
+def get_video_prompt_skills() -> list[dict]:
+    return list_video_prompt_skills()
 
 
 @router.get("/directing-skills")

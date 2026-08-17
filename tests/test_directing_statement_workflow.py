@@ -15,6 +15,7 @@ from backend.app.routers.ai import (
     _normalize_directing_discussion,
     _run_prompt_generation,
 )
+from backend.app.routers.settings import list_video_prompt_skills, load_video_prompt_skill
 
 
 def _episode(path: str = "") -> dict:
@@ -85,3 +86,11 @@ def test_directing_discussion_is_normalized_for_structured_display() -> None:
     assert result["observations"] == [{"asset_id": "C01", "observation": "黄色雨衣在暗处很醒目"}]
     assert result["ideas"] == ["先固定镜头，再缓慢推进"]
     assert result["questions"] == ["是否保留环境雨声？"]
+
+
+def test_video_prompt_skills_offer_animation_and_live_action() -> None:
+    skills = list_video_prompt_skills()
+    assert {skill["id"] for skill in skills} == {"animation", "live-action"}
+    assert "实拍电影" in load_video_prompt_skill("live-action")
+    # 未选择或旧项目的未知值一律回到已有的动画主 Skill。
+    assert load_video_prompt_skill("unknown") == load_video_prompt_skill("animation")

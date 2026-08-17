@@ -287,6 +287,13 @@ export const getSkill = () =>
   api.get("/settings/skill").then((r) => r.data);
 export const updateSkill = (content: string) =>
   api.put("/settings/skill", { content }).then((r) => r.data);
+export interface VideoPromptSkill {
+  id: string;
+  name: string;
+  description: string;
+}
+export const listVideoPromptSkills = () =>
+  api.get("/settings/video-prompt-skills").then((r) => r.data as VideoPromptSkill[]);
 export interface DirectingSkill {
   id: string;
   name: string;

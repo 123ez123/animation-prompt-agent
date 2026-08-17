@@ -12,6 +12,7 @@ import {
   Empty,
   Badge,
   Tooltip,
+  Select,
 } from "antd";
 import { RobotOutlined, CopyOutlined, CheckCircleOutlined, LoadingOutlined, FormOutlined, ReloadOutlined, StopOutlined } from "@ant-design/icons";
 import {
@@ -21,6 +22,8 @@ import {
   generatePrompts,
   regeneratePrompt,
   cancelJob,
+  listVideoPromptSkills,
+  type VideoPromptSkill,
 } from "../api/client";
 import { useJobStore } from "../store/jobStore";
 import { usePromptRegenStore } from "../store/promptRegenStore";
@@ -46,6 +49,10 @@ export default function PromptGenerationPage() {
   const [saving, setSaving] = useState(false);
   const [isDirty, setIsDirty] = useState(false);
   const [copiedId, setCopiedId] = useState<string | null>(null);
+  const [videoPromptSkills, setVideoPromptSkills] = useState<VideoPromptSkill[]>([]);
+  const [videoPromptSkillId, setVideoPromptSkillId] = useState("animation");
+  const [videoPromptSkillVersion, setVideoPromptSkillVersion] = useState(0);
+  const [savingVideoPromptSkill, setSavingVideoPromptSkill] = useState(false);
   const { regenerating, setRegenerating } = usePromptRegenStore();
 
   // ── Unsaved changes warning ──
@@ -83,14 +90,19 @@ export default function PromptGenerationPage() {
     if (!pid) return;
     setLoading(true);
     try {
-      const [proj, doc] = await Promise.all([
+      const [proj, doc, skillDoc, skills] = await Promise.all([
         getProject(pid),
         getDocument(pid, "prompts"),
+        getDocument(pid, "video_prompt_skill"),
+        listVideoPromptSkills(),
       ]);
       setProject(proj);
       const data = doc.data || { prompts: [] };
       setPrompts(data.prompts || []);
       setDocVersion(doc.version || 0);
+      setVideoPromptSkills(skills);
+      setVideoPromptSkillId(skillDoc.data?.skill_id || "animation");
+      setVideoPromptSkillVersion(skillDoc.version || 0);
       setIsDirty(false);
     } catch {}
     setLoading(false);
@@ -136,6 +148,22 @@ export default function PromptGenerationPage() {
       if (!showApiErrorModal(e, "llm", "启动生成失败")) {
         message.error(getApiErrorMessage(e) || "启动生成失败");
       }
+    }
+  };
+
+  const handleVideoPromptSkillChange = async (skillId: string) => {
+    if (!pid || savingVideoPromptSkill) return;
+    const previousId = videoPromptSkillId;
+    setVideoPromptSkillId(skillId);
+    setSavingVideoPromptSkill(true);
+    try {
+      const result = await saveDocument(pid, "video_prompt_skill", { skill_id: skillId }, videoPromptSkillVersion);
+      setVideoPromptSkillVersion(result.version);
+    } catch {
+      setVideoPromptSkillId(previousId);
+      message.error("保存视频生成 Skill 选择失败");
+    } finally {
+      setSavingVideoPromptSkill(false);
     }
   };
 
@@ -219,6 +247,16 @@ export default function PromptGenerationPage() {
         breadcrumb={[{ label: "项目列表", path: "/" }, { label: project?.name }]}
         extra={
           <Space>
+            <Tooltip title={videoPromptSkills.find((skill) => skill.id === videoPromptSkillId)?.description || "选择视频提示词的写法"}>
+              <Select
+                value={videoPromptSkillId}
+                onChange={handleVideoPromptSkillChange}
+                loading={savingVideoPromptSkill}
+                disabled={jobRunning}
+                style={{ width: 190 }}
+                options={videoPromptSkills.map((skill) => ({ value: skill.id, label: skill.name }))}
+              />
+            </Tooltip>
             <Button icon={<RobotOutlined />} onClick={handleGenerate} loading={jobRunning} disabled={jobRunning}>
               {jobRunning ? "AI 生成中..." : "生成提示词"}
             </Button>

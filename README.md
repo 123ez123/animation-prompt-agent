@@ -20,12 +20,20 @@ cd backend && pip install -r requirements.txt
 cd frontend && npm install
 ```
 
+Windows PowerShell 可使用同一套命令；建议先安装 Python 3.10+（安装时勾选 **Add Python to PATH**）和 Node.js 20+。若 `python3` 命令不存在，后续启动时改用 `python run.py`。
+
 ### 3. 配置 API Key
 
 复制并编辑 `.env` 文件：
 
 ```bash
 cp backend/.env.example backend/.env
+```
+
+Windows PowerShell：
+
+```powershell
+Copy-Item backend/.env.example backend/.env
 ```
 
 编辑 `backend/.env`，填入你的 Runninghub API Key：
@@ -46,6 +54,12 @@ cd frontend && npm run build
 
 ```bash
 python3 run.py
+```
+
+Windows PowerShell：
+
+```powershell
+python run.py
 ```
 
 访问：
@@ -134,3 +148,9 @@ animation-prompt-agent/
 - Runninghub API Key 需要 **Enterprise-Shared** 类型才能使用 LLM 和 Model API
 - 生成图片结果在 Runninghub 服务器上仅保留 24 小时，系统会自动下载到本地
 - 不要将 8866 端口暴露到公网（无登录鉴权）
+
+## 换电脑使用
+
+代码可以通过 Git 拉取；第一次在新电脑上需要按上面的步骤安装 Python/Node 依赖，并在设置页重新填写各服务 API Key。密钥不会随 Git 同步。
+
+项目、已生成图片/视频、版本历史和本地设置保存在 `data/`，同样不会提交到 Git。需要在公司电脑继续当前工作时，请在本机停止服务后，将整个 `data/` 文件夹通过受控方式复制到公司电脑项目根目录，再启动系统。不要把 `data/` 或 `.env` 提交到公开仓库。

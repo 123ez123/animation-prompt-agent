@@ -5,6 +5,7 @@ __pycache__/
 Thumbs.db
 .env
 .env.*
+!.env.example
 .venv/
 venv/
 projects/

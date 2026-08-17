@@ -17,6 +17,7 @@ import {
 import { useNavigate } from "react-router-dom";
 import { getSettings, updateSettings, getServiceStatus, AppSettings } from "../../api/client";
 import DirectingSkillManager from "../settings/DirectingSkillManager";
+import VideoPromptSkillManager from "../settings/VideoPromptSkillManager";
 
 const { Text } = Typography;
 
@@ -433,6 +434,13 @@ export default function SettingsModal({ open, onClose, initialTab = "basic" }: P
     </div>
   );
 
+  const videoPromptSkillPanel = (
+    <div>
+      {sectionTitle(<EditOutlined />, "视频生成 Skill", null, "控制动画、实拍或自定义项目的视频提示词写法；在提示词生成页按项目选择。")}
+      <VideoPromptSkillManager compact />
+    </div>
+  );
+
   return (
     <>
       <Drawer
@@ -469,6 +477,7 @@ export default function SettingsModal({ open, onClose, initialTab = "basic" }: P
                 { key: "voice", label: "声音设计", children: <div style={{ padding: 18 }}>{voicePanel}</div> },
                 { key: "video", label: "视频生成", children: <div style={{ padding: 18 }}>{videoPanel}</div> },
                 { key: "prompt", label: "提示词系统", children: <div style={{ padding: 18 }}>{promptPanel}</div> },
+                { key: "video-prompt-skill", label: "视频 Skill", children: <div style={{ padding: 18 }}>{videoPromptSkillPanel}</div> },
                 { key: "directing-skill", label: "导演 Skill", children: <div style={{ padding: 18 }}>{directingSkillPanel}</div> },
               ]}
               style={{ flex: "1 1 auto", minHeight: 0 }}

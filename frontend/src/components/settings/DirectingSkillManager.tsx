@@ -61,7 +61,7 @@ export default function DirectingSkillManager({ compact = false }: Props) {
             ))}
           </div>
           <Typography.Paragraph type="secondary" style={{ marginTop: 14, marginBottom: 0, fontSize: 12, lineHeight: 1.65 }}>
-            项目默认不使用导演 Skill；在视频提示词页选择后才会叠加。
+            项目默认不使用导演 Skill；在 AI 导演助手的“导演策划”中选择，用于生成分段导演阐述。
           </Typography.Paragraph>
         </div>
         <div style={{ minWidth: 0 }}>

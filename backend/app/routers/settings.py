@@ -15,6 +15,7 @@ router = APIRouter(prefix="/api/settings", tags=["settings"])
 SETTINGS_FILE = settings.data_dir / "settings.json"
 SKILL_FILE = settings.data_dir / "prompt_skill.md"
 DIRECTING_SKILLS_FILE = settings.data_dir / "directing_skills.json"
+VIDEO_PROMPT_SKILLS_FILE = settings.data_dir / "video_prompt_skills.json"
 
 _BUILTIN_SKILL = Path(__file__).resolve().parents[3] / "prompts" / "prompt_skill.md"
 
@@ -33,9 +34,8 @@ LIVE_ACTION_VIDEO_PROMPT_SKILL = """# 实拍电影视频提示词 Skill
 - 时长、资产引用、音色引用与音频规则是硬约束，禁止自行修改。
 """
 
-VIDEO_PROMPT_SKILLS = [
-    {"id": "animation", "name": "动画制作（当前）", "description": "沿用当前 Seedance 动画主 Skill，适合三维动画、二维动画和风格化动画项目。"},
-    {"id": "live-action", "name": "实拍电影（基础版）", "description": "强调真实摄影、自然表演、人物肤质和物理可信的实拍质感。"},
+_BUILTIN_VIDEO_PROMPT_SKILLS = [
+    {"id": "live-action", "name": "实拍电影（基础版）", "description": "强调真实摄影、自然表演、人物肤质和物理可信的实拍质感。", "content": LIVE_ACTION_VIDEO_PROMPT_SKILL},
 ]
 
 ASSET_GEN_SYSTEM_PROMPT_V2 = (
@@ -135,15 +135,40 @@ def load_skill_text() -> str:
 
 
 def list_video_prompt_skills() -> list[dict]:
-    """返回可选视频提示词 Skill 的轻量信息，不把长提示词全文发到生成页。"""
-    return [dict(item) for item in VIDEO_PROMPT_SKILLS]
+    """动画主 Skill + 可扩展实拍/自定义库，均可在设置中编辑。"""
+    return [{
+        "id": "animation",
+        "name": "动画制作（当前）",
+        "description": "当前主 Seedance Skill，适合三维动画、二维动画和风格化动画项目。",
+        "content": load_skill_text(),
+        "built_in": True,
+    }, *_load_custom_video_prompt_skills()]
 
 
 def load_video_prompt_skill(skill_id: str = "") -> str:
     """按项目选择视频提示词写法；未知值回退动画，保证旧项目可继续生成。"""
-    if skill_id == "live-action":
-        return LIVE_ACTION_VIDEO_PROMPT_SKILL
+    for skill in _load_custom_video_prompt_skills():
+        if skill.get("id") == skill_id:
+            return str(skill.get("content", "")) or load_skill_text()
     return load_skill_text()
+
+
+def _load_custom_video_prompt_skills() -> list[dict]:
+    """实拍与用户新增 Skill 保存在本地数据目录，动画主 Skill 保持旧文件兼容。"""
+    if not VIDEO_PROMPT_SKILLS_FILE.exists():
+        VIDEO_PROMPT_SKILLS_FILE.parent.mkdir(parents=True, exist_ok=True)
+        VIDEO_PROMPT_SKILLS_FILE.write_text(json.dumps(_BUILTIN_VIDEO_PROMPT_SKILLS, ensure_ascii=False, indent=2), "utf-8")
+        return [dict(item) for item in _BUILTIN_VIDEO_PROMPT_SKILLS]
+    try:
+        data = json.loads(VIDEO_PROMPT_SKILLS_FILE.read_text("utf-8"))
+    except (OSError, json.JSONDecodeError):
+        return [dict(item) for item in _BUILTIN_VIDEO_PROMPT_SKILLS]
+    return data if isinstance(data, list) else [dict(item) for item in _BUILTIN_VIDEO_PROMPT_SKILLS]
+
+
+def _save_custom_video_prompt_skills(items: list[dict]) -> None:
+    VIDEO_PROMPT_SKILLS_FILE.parent.mkdir(parents=True, exist_ok=True)
+    VIDEO_PROMPT_SKILLS_FILE.write_text(json.dumps(items, ensure_ascii=False, indent=2), "utf-8")
 
 
 def _clear_skill_cache():
@@ -279,6 +304,20 @@ class DirectingSkillCreate(BaseModel):
     content: str = ""
 
 
+class VideoPromptSkillDoc(BaseModel):
+    id: str
+    name: str
+    description: str = ""
+    content: str
+    built_in: bool = False
+
+
+class VideoPromptSkillCreate(BaseModel):
+    name: str
+    description: str = ""
+    content: str = ""
+
+
 _BUILTIN_DIRECTING_SKILLS = [
     {
         "id": "suspense-information-control",
@@ -395,8 +434,54 @@ def update_skill(body: SkillDoc) -> SkillDoc:
 
 
 @router.get("/video-prompt-skills")
-def get_video_prompt_skills() -> list[dict]:
-    return list_video_prompt_skills()
+def get_video_prompt_skills() -> list[VideoPromptSkillDoc]:
+    return [VideoPromptSkillDoc(**item) for item in list_video_prompt_skills()]
+
+
+@router.put("/video-prompt-skills/{skill_id}")
+def update_video_prompt_skill(skill_id: str, body: VideoPromptSkillDoc) -> VideoPromptSkillDoc:
+    """编辑动画主 Skill 或实拍/自定义视频生成 Skill。"""
+    if body.id != skill_id:
+        raise HTTPException(400, "Skill id 不可修改")
+    if skill_id == "animation":
+        SKILL_FILE.parent.mkdir(parents=True, exist_ok=True)
+        SKILL_FILE.write_text(body.content, "utf-8")
+        _clear_skill_cache()
+        return VideoPromptSkillDoc(
+            id="animation", name="动画制作（当前）",
+            description="当前主 Seedance Skill，适合三维动画、二维动画和风格化动画项目。",
+            content=load_skill_text(), built_in=True,
+        )
+    items = _load_custom_video_prompt_skills()
+    index = next((i for i, item in enumerate(items) if item.get("id") == skill_id), None)
+    if index is None:
+        raise HTTPException(404, "视频生成 Skill 不存在")
+    items[index] = {**body.model_dump(), "built_in": skill_id == "live-action"}
+    _save_custom_video_prompt_skills(items)
+    return VideoPromptSkillDoc(**items[index])
+
+
+@router.post("/video-prompt-skills")
+def create_video_prompt_skill(body: VideoPromptSkillCreate) -> VideoPromptSkillDoc:
+    """新增自定义视频生成 Skill，新增后会立即出现在提示词页的选择器中。"""
+    items = _load_custom_video_prompt_skills()
+    stem = re.sub(r"[^a-z0-9]+", "-", body.name.lower()).strip("-") or "custom-video"
+    skill_id = stem
+    number = 2
+    existing = {"animation", *(str(item.get("id", "")) for item in items)}
+    while skill_id in existing:
+        skill_id = f"{stem}-{number}"
+        number += 1
+    item = VideoPromptSkillDoc(
+        id=skill_id,
+        name=body.name.strip() or "未命名视频 Skill",
+        description=body.description.strip(),
+        content=body.content.strip() or "# 自定义视频生成 Skill\n\n- 写清画面风格、摄影、表演和必须遵守的生成规则。\n",
+        built_in=False,
+    )
+    items.append(item.model_dump())
+    _save_custom_video_prompt_skills(items)
+    return item
 
 
 @router.get("/directing-skills")

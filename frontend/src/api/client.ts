@@ -291,9 +291,15 @@ export interface VideoPromptSkill {
   id: string;
   name: string;
   description: string;
+  content: string;
+  built_in?: boolean;
 }
 export const listVideoPromptSkills = () =>
   api.get("/settings/video-prompt-skills").then((r) => r.data as VideoPromptSkill[]);
+export const updateVideoPromptSkill = (skill: VideoPromptSkill) =>
+  api.put(`/settings/video-prompt-skills/${skill.id}`, skill).then((r) => r.data as VideoPromptSkill);
+export const createVideoPromptSkill = (body: Pick<VideoPromptSkill, "name" | "description"> & { content?: string }) =>
+  api.post("/settings/video-prompt-skills", body).then((r) => r.data as VideoPromptSkill);
 export interface DirectingSkill {
   id: string;
   name: string;

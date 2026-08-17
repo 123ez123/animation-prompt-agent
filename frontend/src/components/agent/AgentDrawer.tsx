@@ -1,6 +1,7 @@
 import { useEffect, useRef, useState } from "react";
-import { Drawer, Input, Button, Typography, message, Space, Select, Popconfirm, Alert } from "antd";
-import { CopyOutlined, SendOutlined, VideoCameraOutlined, CheckCircleOutlined, LoadingOutlined } from "@ant-design/icons";
+import { Drawer, Input, Button, Typography, message, Space, Select, Popconfirm, Alert, Modal, Tag } from "antd";
+import { CopyOutlined, SendOutlined, VideoCameraOutlined, CheckCircleOutlined, LoadingOutlined, EyeOutlined, BulbOutlined, QuestionCircleOutlined } from "@ant-design/icons";
+import { useNavigate } from "react-router-dom";
 import { useProjectStore } from "../../store/projectStore";
 import {
   agentChat, getChatHistory, reviewProjectText, listDirectingSkills,
@@ -30,8 +31,10 @@ export default function AgentDrawer({ pid }: { pid: string }) {
   const [directingSkillId, setDirectingSkillId] = useState("");
   const [directingInput, setDirectingInput] = useState("");
   const [directingLoading, setDirectingLoading] = useState(false);
+  const [directingPhase, setDirectingPhase] = useState("");
   const listRef = useRef<HTMLDivElement>(null);
   const queryClient = useQueryClient();
+  const navigate = useNavigate();
   const activeJob = useJobStore((s) => s.active);
   const startTracking = useJobStore((s) => s.startTracking);
   const directingRunning = activeJob.kind === "generate_director_statements" && activeJob.status === "running";
@@ -106,38 +109,65 @@ export default function AgentDrawer({ pid }: { pid: string }) {
     return "导演讨论失败，请重试";
   }
 
-  async function startDirecting() {
+  function missingAssets(error: any): string[] {
+    const items = error?.response?.data?.detail?.missing_assets;
+    return Array.isArray(items) ? items : [];
+  }
+
+  async function startDirecting(allowMissingAssets = false) {
     if (directingLoading) return;
     setDirectingLoading(true);
+    setDirectingPhase(allowMissingAssets ? "正在阅读现有资产，并标记缺失参考…" : "正在阅读剧本、分段和资产参考图…");
     try {
-      const res = await startDirectingSession(pid, directingSkillId, directingInput.trim());
+      const res = await startDirectingSession(pid, directingSkillId, directingInput.trim(), allowMissingAssets);
       setDirectingSession(res.session);
       setDirectingInput("");
     } catch (error: any) {
-      message.error(directingError(error), 6);
+      const missing = missingAssets(error);
+      if (missing.length && !allowMissingAssets) {
+        Modal.confirm({
+          title: "关联资产还不完整",
+          content: <div>导演暂时看不到以下参考图：<br />{missing.map((item) => <div key={item} style={{ marginTop: 4 }}>{item}</div>)}<br /><br />你可以先补齐资产，也可以让导演基于现有参考继续给出暂定方案。</div>,
+          okText: "仍然开始讨论",
+          cancelText: "去检查资产",
+          closable: false,
+          maskClosable: false,
+          onOk: () => { void startDirecting(true); },
+          onCancel: () => { setOpen(false); navigate(`/projects/${pid}/assets`); },
+        });
+      } else {
+        message.error(directingError(error), 6);
+      }
     } finally {
       setDirectingLoading(false);
+      setDirectingPhase("");
     }
   }
 
   async function continueDirecting() {
     const text = directingInput.trim();
     if (!text || directingLoading) return;
+    const previousSession = directingSession;
+    setDirectingSession((current) => current ? { ...current, messages: [...current.messages, { role: "user", content: text }] } : current);
     setDirectingLoading(true);
+    setDirectingPhase("正在结合你的回复重新审视剧本与资产…");
     try {
       const res = await continueDirectingSession(pid, text);
       setDirectingSession(res.session);
       setDirectingInput("");
     } catch (error: any) {
+      setDirectingSession(previousSession);
       message.error(directingError(error), 6);
     } finally {
       setDirectingLoading(false);
+      setDirectingPhase("");
     }
   }
 
   async function confirmDirecting() {
     if (directingLoading || directingRunning) return;
     setDirectingLoading(true);
+    setDirectingPhase("正在把确认方向整理成每段导演阐述…");
     try {
       const res = await generateDirectorStatements(pid);
       setDirectingSession((current) => current ? { ...current, status: "generating" } : current);
@@ -147,6 +177,7 @@ export default function AgentDrawer({ pid }: { pid: string }) {
       message.error(directingError(error), 6);
     } finally {
       setDirectingLoading(false);
+      setDirectingPhase("");
     }
   }
 
@@ -198,6 +229,15 @@ export default function AgentDrawer({ pid }: { pid: string }) {
             <Typography.Paragraph type="secondary" style={{ fontSize: 12, lineHeight: 1.65, marginBottom: 12 }}>
               导演会先阅读剧本和已完成的关联资产图，再提出拍摄想法与需要你确认的问题。确认前不会修改任何分段。
             </Typography.Paragraph>
+            {directingSession?.visual_reference_count !== undefined && (
+              <Alert
+                type={directingSession.asset_warnings?.length ? "warning" : "info"}
+                showIcon
+                message={`本轮已附带 ${directingSession.visual_reference_count} 张可读取的视觉资产图`}
+                description={directingSession.asset_warnings?.length ? `暂缺：${directingSession.asset_warnings.join("；")}` : "导演回复会先列出资产观察，再给出拍摄建议。"}
+                style={{ marginBottom: 12 }}
+              />
+            )}
             {!directingSession?.messages?.length && (
               <>
                 <Select
@@ -212,7 +252,7 @@ export default function AgentDrawer({ pid }: { pid: string }) {
                   autoSize={{ minRows: 3, maxRows: 6 }}
                   placeholder="可选：先告诉导演这集最想突出的感觉或限制…"
                 />
-                <Button type="primary" block icon={<VideoCameraOutlined />} loading={directingLoading} onClick={startDirecting} style={{ marginTop: 10 }}>
+                <Button type="primary" block icon={<VideoCameraOutlined />} loading={directingLoading} onClick={() => void startDirecting()} style={{ marginTop: 10 }}>
                   让导演阅读剧本与资产
                 </Button>
               </>
@@ -220,15 +260,35 @@ export default function AgentDrawer({ pid }: { pid: string }) {
             {directingSession?.messages?.map((item, index) => (
               <div key={`${item.role}-${index}`} style={{ marginBottom: 12, textAlign: item.role === "user" ? "right" : "left" }}>
                 <div style={{ display: "inline-block", maxWidth: "90%", padding: "10px 12px", borderRadius: 8, background: item.role === "user" ? "#3477dc" : "#1e2530", color: "#ecf0f5", whiteSpace: "pre-wrap", wordBreak: "break-word", textAlign: "left" }}>
-                  {item.content}
+                  <div>{item.content}</div>
+                  {item.role === "assistant" && item.observations?.length ? (
+                    <div style={{ marginTop: 9, paddingTop: 8, borderTop: "1px solid rgba(255,255,255,.16)", lineHeight: 1.65 }}>
+                      <Typography.Text strong style={{ color: "#b8d5ff", fontSize: 12 }}><EyeOutlined /> 资产观察</Typography.Text>
+                      {item.observations.map((observation, observationIndex) => <div key={`${observation.asset_id}-${observationIndex}`} style={{ marginTop: 3 }}><Tag color="blue" style={{ marginInlineEnd: 5 }}>{observation.asset_id}</Tag>{observation.observation}</div>)}
+                    </div>
+                  ) : null}
+                  {item.role === "assistant" && item.ideas?.length ? (
+                    <div style={{ marginTop: 9, paddingTop: 8, borderTop: "1px solid rgba(255,255,255,.16)", lineHeight: 1.65 }}>
+                      <Typography.Text strong style={{ color: "#f5d27c", fontSize: 12 }}><BulbOutlined /> 导演想法</Typography.Text>
+                      {item.ideas.map((idea, ideaIndex) => <div key={ideaIndex} style={{ marginTop: 3 }}>{ideaIndex + 1}. {idea}</div>)}
+                    </div>
+                  ) : null}
                   {item.questions?.length ? (
-                    <div style={{ marginTop: 8, paddingTop: 8, borderTop: "1px solid rgba(255,255,255,.16)", lineHeight: 1.65 }}>
-                      {item.questions.map((question, questionIndex) => <div key={questionIndex}>{questionIndex + 1}. {question}</div>)}
+                    <div style={{ marginTop: 9, paddingTop: 8, borderTop: "1px solid rgba(255,255,255,.16)", lineHeight: 1.65 }}>
+                      <Typography.Text strong style={{ color: "#f5b5b5", fontSize: 12 }}><QuestionCircleOutlined /> 需要确认</Typography.Text>
+                      {item.questions.map((question, questionIndex) => <div key={questionIndex} style={{ marginTop: 3 }}>{questionIndex + 1}. {question}</div>)}
                     </div>
                   ) : null}
                 </div>
               </div>
             ))}
+            {directingPhase && (
+              <div style={{ marginBottom: 12 }}>
+                <div style={{ display: "inline-flex", gap: 8, alignItems: "center", padding: "9px 12px", borderRadius: 8, background: "#1e2530", color: "#b8d5ff", fontSize: 13 }}>
+                  <LoadingOutlined /> {directingPhase}
+                </div>
+              </div>
+            )}
             {directingRunning && (
               <Alert type="info" showIcon icon={<LoadingOutlined />} message="正在把确认的方向写成分段导演阐述" description="生成完成后，可在“导演阐述”页面逐段修改。" />
             )}

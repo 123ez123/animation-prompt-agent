@@ -144,16 +144,25 @@ export interface DirectingSessionMessage {
   role: "user" | "assistant";
   content: string;
   questions?: string[];
+  ideas?: string[];
+  observations?: Array<{ asset_id: string; observation: string }>;
 }
 export interface DirectingSession {
   style_skill_id: string;
   messages: DirectingSessionMessage[];
   status: "discussing" | "generating" | "completed" | string;
+  asset_warnings?: string[];
+  allow_missing_assets?: boolean;
+  visual_reference_count?: number;
 }
 export const getDirectingSession = (pid: string) =>
   api.get(`/projects/${pid}/ai/directing-session`).then((r) => r.data as { data: DirectingSession; version: number });
-export const startDirectingSession = (pid: string, styleSkillId: string, message?: string) =>
-  api.post(`/projects/${pid}/ai/directing-session/start`, { style_skill_id: styleSkillId, message: message || "" }).then((r) => r.data as { session: DirectingSession });
+export const startDirectingSession = (pid: string, styleSkillId: string, message?: string, allowMissingAssets = false) =>
+  api.post(`/projects/${pid}/ai/directing-session/start`, {
+    style_skill_id: styleSkillId,
+    message: message || "",
+    allow_missing_assets: allowMissingAssets,
+  }).then((r) => r.data as { session: DirectingSession });
 export const continueDirectingSession = (pid: string, message: string) =>
   api.post(`/projects/${pid}/ai/directing-session/message`, { message }).then((r) => r.data as { session: DirectingSession });
 export const generateDirectorStatements = (pid: string) =>

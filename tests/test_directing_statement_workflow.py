@@ -12,6 +12,7 @@ from backend.app.models import Project
 from backend.app.routers.ai import (
     _build_directing_reference_message,
     _directing_asset_errors,
+    _normalize_directing_discussion,
     _run_prompt_generation,
 )
 
@@ -74,3 +75,13 @@ def test_video_prompt_stage_no_longer_applies_directing_skill() -> None:
     source = inspect.getsource(_run_prompt_generation)
     assert "compose_prompt_skill" not in source
     assert "导演方法只参与“导演讨论 → 导演阐述”阶段" in source
+
+
+def test_directing_discussion_is_normalized_for_structured_display() -> None:
+    result = _normalize_directing_discussion(
+        '{"summary":"先建立戒备感","observations":[{"asset_id":"C01","observation":"黄色雨衣在暗处很醒目"}],"ideas":["先固定镜头，再缓慢推进"],"questions":["是否保留环境雨声？"]}'
+    )
+    assert result["summary"] == "先建立戒备感"
+    assert result["observations"] == [{"asset_id": "C01", "observation": "黄色雨衣在暗处很醒目"}]
+    assert result["ideas"] == ["先固定镜头，再缓慢推进"]
+    assert result["questions"] == ["是否保留环境雨声？"]

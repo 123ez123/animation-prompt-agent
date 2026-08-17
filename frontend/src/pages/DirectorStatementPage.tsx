@@ -139,6 +139,21 @@ export default function DirectorStatementPage() {
             }
             style={{ marginBottom: 8, border: "1px solid var(--border-default)", background: "var(--bg-card)" }}
           >
+            {segment.director_fields && Object.values(segment.director_fields).some(Boolean) && (
+              <div style={{ display: "grid", gridTemplateColumns: "repeat(2, minmax(0, 1fr))", gap: 8, marginBottom: 12 }}>
+                {[
+                  ["情绪", segment.director_fields.emotion_intent],
+                  ["镜头", segment.director_fields.camera_must_show],
+                  ["调度", segment.director_fields.spatial_relationship],
+                  ["表演", segment.director_fields.performance_scale],
+                ].filter(([, value]) => Boolean(value)).map(([label, value]) => (
+                  <div key={label as string} style={{ padding: "7px 9px", background: "var(--bg-input)", border: "1px solid var(--border-default)", borderRadius: "var(--radius-sm)", minWidth: 0 }}>
+                    <Typography.Text type="secondary" style={{ fontSize: 12 }}>{label}</Typography.Text>
+                    <div style={{ marginTop: 2, fontSize: 13, lineHeight: 1.55, wordBreak: "break-word" }}>{value as string}</div>
+                  </div>
+                ))}
+              </div>
+            )}
             <div style={{ display: "grid", gridTemplateColumns: "1fr 1fr", gap: 16 }}>
               <div>
                 <Typography.Text strong>剧本原文</Typography.Text>
@@ -153,7 +168,7 @@ export default function DirectorStatementPage() {
                 </div>
               </div>
               <div>
-                <Typography.Text strong>导演阐述</Typography.Text>
+                <Typography.Text strong>导演阐述（四项执行版）</Typography.Text>
                 <ExpandableTextArea
                   value={segDirectorMap[segment.segment_id] || ""}
                   onChange={(event) => {

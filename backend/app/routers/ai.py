@@ -53,6 +53,7 @@ DIRECTING_STATEMENT_RULES = """\
 3. 用户已确认的创作方向优先于导演方法；导演方法只是提供构图、运镜、调度、表演和节奏的思考方式。
 4. 分段阐述必须短、可执行。每段只说明情绪重点、镜头/运镜、人物调度、表演尺度四件事；不要复述剧本，不要写散文，不要写模型参数。
 5. 若剧本中的镜头建议与用户确认的导演方向冲突，摄影执行导演方向；但不能借此改变剧情事实。
+6. 收到参考图时，必须先依据图片中可见的角色外观、服装、空间、道具、色彩或光线作出“资产观察”，再提出拍摄建议。不得只根据资产名称或文字 notes 假装看过图片。
 """
 
 
@@ -726,6 +727,19 @@ def _directing_asset_errors(episode_data: dict) -> list[str]:
     return errors
 
 
+def _directing_visual_reference_count(pid: str, episode_data: dict) -> int:
+    """只统计能够实际读到本地文件的视觉参考，避免把空路径算作已看资产。"""
+    assets = {str(item.get("id", "")): item for item in episode_data.get("assets", [])}
+    used_ids = {
+        str(aid) for segment in episode_data.get("segments", [])
+        for aid in segment.get("asset_ids", [])
+    }
+    return sum(
+        1 for aid in used_ids
+        if assets.get(aid, {}).get("type") != "sound" and _asset_to_data_uri(pid, assets.get(aid, {}))
+    )
+
+
 def _parse_json_response(raw: str) -> dict:
     """兼容模型偶尔包上的 Markdown 代码块，只接受 JSON 对象。"""
     text = (raw or "").strip()
@@ -740,6 +754,31 @@ def _parse_json_response(raw: str) -> dict:
     if not isinstance(data, dict):
         raise ValueError("模型返回格式不正确")
     return data
+
+
+def _normalize_directing_discussion(raw: str) -> dict:
+    """把讨论输出收束成前端可清晰展示的固定结构。"""
+    try:
+        data = _parse_json_response(raw)
+    except (ValueError, json.JSONDecodeError):
+        return {"summary": (raw or "请补充导演方向后重试。").strip()[:800], "observations": [], "ideas": [], "questions": []}
+
+    observations = []
+    for item in data.get("observations", []):
+        if not isinstance(item, dict):
+            continue
+        asset_id = str(item.get("asset_id", "")).strip()
+        observation = str(item.get("observation", "")).strip()
+        if asset_id and observation:
+            observations.append({"asset_id": asset_id, "observation": observation[:120]})
+    ideas = [str(item).strip()[:120] for item in data.get("ideas", []) if str(item).strip()][:4]
+    questions = [str(item).strip()[:120] for item in data.get("questions", []) if str(item).strip()][:3]
+    return {
+        "summary": str(data.get("summary", data.get("reply", ""))).strip()[:500],
+        "observations": observations[:8],
+        "ideas": ideas,
+        "questions": questions,
+    }
 
 
 def _build_directing_reference_message(
@@ -855,7 +894,8 @@ async def start_directing_session(pid: str, body: dict, db: Session = Depends(ge
         raise HTTPException(400, "请先完成剧本分析")
     episode_data = json.loads(episode_doc.data)
     errors = _directing_asset_errors(episode_data)
-    if errors:
+    allow_missing_assets = bool(body.get("allow_missing_assets", False))
+    if errors and not allow_missing_assets:
         raise HTTPException(400, {"message": "请先补齐关联视觉资产，再开始导演讨论", "missing_assets": errors})
 
     skill_id = str(body.get("style_skill_id", "")).strip()
@@ -866,19 +906,21 @@ async def start_directing_session(pid: str, body: dict, db: Session = Depends(ge
     messages = _build_directing_reference_message(
         pid=pid, project=project, episode_data=episode_data, conversation=conversation,
         selected_skill_id=skill_id,
-        task="先提出不超过 4 条简洁的导演想法，并列出最多 3 个会影响拍法、必须由用户确认的问题。只输出 JSON：{\"reply\":\"...\",\"questions\":[\"...\"]}。不要生成分段导演阐述。",
+        task="先阅读附带的资产参考图。只输出 JSON：{\"summary\":\"一句总判断\",\"observations\":[{\"asset_id\":\"C01\",\"observation\":\"只写图片中可见的关键视觉事实\"}],\"ideas\":[\"不超过4条简洁导演想法\"],\"questions\":[\"最多3个必须由用户确认的问题\"]}。不要生成分段导演阐述。若没有附带图，必须明确说明哪些资产未看见，只能给暂定建议。",
     )
     raw = await llm_client.chat(messages, max_tokens=4000, reasoning_effort="low")
-    try:
-        result = _parse_json_response(raw)
-        reply = str(result.get("reply", "")).strip()
-        questions = [str(item).strip() for item in result.get("questions", []) if str(item).strip()][:3]
-    except (ValueError, json.JSONDecodeError):
-        reply, questions = (raw or "请补充导演方向后重试。").strip(), []
-    conversation.append({"role": "assistant", "content": reply, "questions": questions})
-    session = {"style_skill_id": skill_id, "messages": conversation, "status": "discussing"}
+    discussion = _normalize_directing_discussion(raw)
+    conversation.append({"role": "assistant", "content": discussion["summary"], **discussion})
+    session = {
+        "style_skill_id": skill_id,
+        "messages": conversation,
+        "status": "discussing",
+        "asset_warnings": errors,
+        "allow_missing_assets": allow_missing_assets,
+        "visual_reference_count": _directing_visual_reference_count(pid, episode_data),
+    }
     _save_directing_session(db, pid, session)
-    add_operation_log(db, project_id=pid, action="ai.directing.discussion.start", message="导演已阅读剧本与资产，提出创作讨论", detail={"skill_id": skill_id})
+    add_operation_log(db, project_id=pid, action="ai.directing.discussion.start", status="warning" if errors else "success", message="导演已阅读剧本与资产，提出创作讨论", detail={"skill_id": skill_id, "visual_reference_count": session["visual_reference_count"], "asset_warning_count": len(errors)})
     db.commit()
     return {"session": session}
 
@@ -899,16 +941,12 @@ async def continue_directing_session(pid: str, body: dict, db: Session = Depends
     messages = _build_directing_reference_message(
         pid=pid, project=project, episode_data=json.loads(episode_doc.data), conversation=conversation,
         selected_skill_id=str(session.get("style_skill_id", "")),
-        task="回应用户的最新想法，给出简洁、可执行的拍摄建议；若仍有关键不确定项，最多追问 2 个问题。只输出 JSON：{\"reply\":\"...\",\"questions\":[\"...\"]}。不要生成分段导演阐述。",
+        task="回应用户的最新想法。只输出 JSON：{\"summary\":\"一句当前共识\",\"observations\":[{\"asset_id\":\"C01\",\"observation\":\"本轮新增的图片观察；无新增则空数组\"}],\"ideas\":[\"最多4条可执行拍法\"],\"questions\":[\"最多2个仍需确认的问题\"]}。不要生成分段导演阐述。",
     )
     raw = await llm_client.chat(messages, max_tokens=4000, reasoning_effort="low")
-    try:
-        result = _parse_json_response(raw)
-        reply = str(result.get("reply", "")).strip()
-        questions = [str(item).strip() for item in result.get("questions", []) if str(item).strip()][:2]
-    except (ValueError, json.JSONDecodeError):
-        reply, questions = (raw or "请继续补充方向。").strip(), []
-    conversation.append({"role": "assistant", "content": reply, "questions": questions})
+    discussion = _normalize_directing_discussion(raw)
+    discussion["questions"] = discussion["questions"][:2]
+    conversation.append({"role": "assistant", "content": discussion["summary"], **discussion})
     session.update({"messages": conversation, "status": "discussing"})
     _save_directing_session(db, pid, session)
     db.commit()
@@ -925,9 +963,9 @@ async def generate_director_statements(pid: str, db: Session = Depends(get_db)):
         raise HTTPException(400, "请先完成导演讨论")
     episode_data = json.loads(episode_doc.data)
     errors = _directing_asset_errors(episode_data)
-    if errors:
-        raise HTTPException(400, {"message": "资产尚未齐备，不能生成导演阐述", "missing_assets": errors})
     session = json.loads(session_doc.data)
+    if errors and not session.get("allow_missing_assets"):
+        raise HTTPException(400, {"message": "资产尚未齐备，不能生成导演阐述", "missing_assets": errors})
     if not session.get("messages"):
         raise HTTPException(400, "请先完成导演讨论并确认方向")
     job = Job(id=_pid(), project_id=pid, kind="generate_director_statements", status="running")
@@ -961,7 +999,7 @@ async def _run_director_statement_generation(pid: str, job_id: str) -> None:
         messages = _build_directing_reference_message(
             pid=pid, project=project, episode_data=episode_data, conversation=session.get("messages", []),
             selected_skill_id=str(session.get("style_skill_id", "")),
-            task="为每一个已拆分段落生成简洁导演阐述。只输出 JSON：{\"statements\":[{\"segment_id\":\"S01\",\"director_description\":\"不超过 110 个中文字符，情绪；镜头/运镜；调度；表演。\",\"director_fields\":{\"emotion_intent\":\"不超过 40 字\",\"spatial_relationship\":\"不超过 40 字\",\"camera_must_show\":\"不超过 40 字\",\"performance_scale\":\"必须含克制或夸张，不超过 40 字\"}}]}。必须覆盖全部段落；不得改写原文、时长、资产或戏剧目标。",
+            task="为每一个已拆分段落生成简洁、结构化的导演阐述。只输出 JSON：{\"statements\":[{\"segment_id\":\"S01\",\"director_fields\":{\"emotion_intent\":\"不超过 40 字，明确情绪重点\",\"spatial_relationship\":\"不超过 40 字，说明人物/道具/空间调度\",\"camera_must_show\":\"不超过 40 字，必须包含景别或运镜\",\"performance_scale\":\"必须含克制或夸张，不超过 40 字\"}}]}。必须覆盖全部段落；不得改写原文、时长、资产或戏剧目标。",
         )
         try:
             raw = await llm_client.chat(messages, max_tokens=12000, reasoning_effort="low")
@@ -985,9 +1023,9 @@ async def _run_director_statement_generation(pid: str, job_id: str) -> None:
                 continue
             fields = incoming.get("director_fields") if isinstance(incoming.get("director_fields"), dict) else {}
             clean_fields = {key: str(fields.get(key, "")).strip()[:80] for key in ("emotion_intent", "spatial_relationship", "camera_must_show", "performance_scale")}
-            description = str(incoming.get("director_description", "")).strip()[:120]
             segment["director_fields"] = clean_fields
-            segment["director_description"] = description or compose_director_description(clean_fields)
+            # 页面与下游提示词都读取同一套四行结构，避免一段一大坨文字难以审阅。
+            segment["director_description"] = compose_director_description(clean_fields)
             segment["director_generated_by_skill"] = str(session.get("style_skill_id", ""))
             segment["director_text_edited"] = False
             updated += 1

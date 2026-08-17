@@ -17,7 +17,7 @@ import {
   Divider,
   Select,
 } from "antd";
-import { AppstoreOutlined, AudioOutlined, DownloadOutlined, EditOutlined, FullscreenOutlined, HistoryOutlined, InboxOutlined, CheckCircleOutlined, CloseCircleOutlined, MoreOutlined, RobotOutlined } from "@ant-design/icons";
+import { AppstoreOutlined, AudioOutlined, DownloadOutlined, EditOutlined, FullscreenOutlined, HistoryOutlined, InboxOutlined, CheckCircleOutlined, CloseCircleOutlined, MoreOutlined, RobotOutlined, ArrowLeftOutlined, ArrowRightOutlined } from "@ant-design/icons";
 import type { MenuProps } from "antd";
 import {
   getProject,
@@ -199,6 +199,8 @@ export default function AssetManagementPage() {
   const batchJobIdRef = useRef<string>("");
   const [viewAsset, setViewAsset] = useState<AssetItem | null>(null);
   const [previewAsset, setPreviewAsset] = useState<AssetItem | null>(null);
+  const [previewList, setPreviewList] = useState<AssetItem[]>([]);
+  const [previewPath, setPreviewPath] = useState("");
   const [versionAsset, setVersionAsset] = useState<AssetItem | null>(null);
   const [imageDims, setImageDims] = useState<Record<string, { width: number; height: number }>>({});
   const [hoveredImageId, setHoveredImageId] = useState("");
@@ -235,8 +237,31 @@ export default function AssetManagementPage() {
 
   const openImagePreview = (asset: AssetItem) => {
     if (!asset.path) return;
+    // 全屏查看可左右切换：列表 = 有可用主图的可视资产（声音除外）。
+    const list = assets.filter((a) => a.type !== "sound" && a.status === "ready" && !!a.path);
+    setPreviewList(list);
     setPreviewAsset(asset);
+    setPreviewPath(asset.path);
   };
+
+  const movePreview = useCallback((dir: 1 | -1) => {
+    if (previewList.length <= 1 || !previewAsset) return;
+    const idx = previewList.findIndex((a) => a.id === previewAsset.id);
+    if (idx < 0) return;
+    const next = previewList[(idx + dir + previewList.length) % previewList.length];
+    setPreviewAsset(next);
+    setPreviewPath(next.path || "");
+  }, [previewList, previewAsset]);
+
+  useEffect(() => {
+    if (!previewAsset || previewList.length <= 1) return;
+    const handler = (e: KeyboardEvent) => {
+      if (e.key === "ArrowRight") { e.preventDefault(); movePreview(1); }
+      else if (e.key === "ArrowLeft") { e.preventDefault(); movePreview(-1); }
+    };
+    window.addEventListener("keydown", handler);
+    return () => window.removeEventListener("keydown", handler);
+  }, [previewAsset, previewList, movePreview]);
 
   const rememberImageSize = (assetId: string, img: HTMLImageElement) => {
     const width = img.naturalWidth || 0;
@@ -1158,24 +1183,39 @@ export default function AssetManagementPage() {
           body: {
             minHeight: "calc(100vh - 58px)",
             display: "flex",
+            flexDirection: "column",
             alignItems: "center",
             justifyContent: "center",
+            gap: 16,
             padding: 18,
           },
         }}
       >
-        {previewAsset?.path && (
+        {previewPath && (
           <img
-            src={resolveUrl(previewAsset.path, pid!)}
-            alt={previewAsset.name}
+            src={resolveUrl(previewPath, pid!)}
+            alt={previewAsset?.name || ""}
             style={{
               maxWidth: "calc(100vw - 48px)",
-              maxHeight: "calc(100vh - 104px)",
+              maxHeight: "calc(100vh - 148px)",
               objectFit: "contain",
               borderRadius: 8,
               background: "#05070a",
             }}
           />
+        )}
+        {previewList.length > 1 && (
+          <Space size={16} align="center">
+            <Button icon={<ArrowLeftOutlined />} onClick={() => movePreview(-1)}>
+              上一张
+            </Button>
+            <Typography.Text style={{ color: "#cfd6e0", fontSize: 13 }}>
+              {(previewList.findIndex((a) => a.id === previewAsset?.id) + 1)} / {previewList.length} · 按 ← → 键切换
+            </Typography.Text>
+            <Button icon={<ArrowRightOutlined />} onClick={() => movePreview(1)}>
+              下一张
+            </Button>
+          </Space>
         )}
       </Modal>
 
@@ -1238,7 +1278,13 @@ export default function AssetManagementPage() {
                   <Space direction="vertical" size={6}>
                     <Button
                       size="small"
-                      onClick={() => item.path && setPreviewAsset({ ...versionAsset, path: item.path })}
+                      onClick={() => {
+                        if (!item.path) return;
+                        const list = assets.filter((a) => a.type !== "sound" && a.status === "ready" && !!a.path);
+                        setPreviewList(list);
+                        setPreviewAsset(versionAsset);
+                        setPreviewPath(item.path);
+                      }}
                       disabled={!item.path}
                     >
                       查看

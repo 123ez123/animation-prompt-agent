@@ -57,6 +57,13 @@ DIRECTING_STATEMENT_RULES = """\
 """
 
 
+# 美术定调锚点图注入规则：只在“存在定调图”时才追加到指令里，无定调图时该条不出现，
+# 从而保证没有定调图的旧项目生成结果与改造前逐字一致。
+_ART_ANCHOR_INSTRUCTION = """\
+- 若提供了「美术定调锚点图」：先观察它，把该场景的光照、主色调、对比度、空气/氛围用文字写进对应段提示词，并注明它是「美术母版参考（仅光照色彩），不作为任何画面帧/镜头参考」；机位与构图仍按导演阐述执行，不跟随锚点图。
+"""
+
+
 def _pid() -> str:
     return f"job_{secrets.token_hex(6)}"
 
@@ -346,6 +353,25 @@ def _asset_to_data_uri(pid: str, asset: dict, max_px: int = 1536) -> str | None:
             return None
 
 
+def _load_art_direction_anchors(db: Session, pid: str) -> dict[str, dict]:
+    """读取美术定调文档，只返回 status=ready 且有本地图片路径的锚点（{scene: anchor}）。
+
+    无文档 / 异常一律返回空 dict —— 保证「可选」特性：没有定调图时整条流程零改动。
+    """
+    try:
+        doc = db.query(Document).filter_by(project_id=pid, kind="art_direction").first()
+        if not doc:
+            return {}
+        data = json.loads(doc.data)
+        anchors = data.get("anchors") if isinstance(data.get("anchors"), dict) else {}
+        return {
+            scene: a for scene, a in anchors.items()
+            if isinstance(a, dict) and a.get("status") == "ready" and a.get("image_path")
+        }
+    except Exception:
+        return {}
+
+
 def _detail_mode_instruction() -> str:
     """按 prompt_detail_mode 设置，向提示词注入显式模式要求。
 
@@ -385,6 +411,7 @@ def _build_batch_multimodal_prompt(
     segments: list[dict],
     asset_map: dict[str, dict],
     pid: str,
+    art_anchors: dict[str, dict] | None = None,
 ) -> list[dict[str, Any]]:
     """构建批量多模态消息 — 全部段落 + 全部资产图片一次发给 Kimi。
 
@@ -524,6 +551,33 @@ def _build_batch_multimodal_prompt(
             "image_url": {"url": data_uri},
         })
 
+    # ── 嵌入美术定调锚点图（本批涉及、且已有 ready 锚点的场景，去重后各一张）──
+    embedded_anchor = False
+    if art_anchors:
+        anchor_scenes: list[str] = []
+        seen_scenes: set[str] = set()
+        for seg in segments:
+            sc = seg.get("scene", "")
+            if sc and sc not in seen_scenes:
+                seen_scenes.add(sc)
+                anchor_scenes.append(sc)
+        for sc in anchor_scenes:
+            anchor = art_anchors.get(sc)
+            if not anchor:
+                continue
+            anchor_uri = _asset_to_data_uri(pid, {"path": anchor["image_path"]})
+            if not anchor_uri:
+                continue
+            user_content.append({
+                "type": "text",
+                "text": f"📷 美术定调锚点图（场景《{sc}》）：本场景光照/色彩/氛围母版参考，不是分镜构图。",
+            })
+            user_content.append({
+                "type": "image_url",
+                "image_url": {"url": anchor_uri},
+            })
+            embedded_anchor = True
+
     # ── 最终指令（一次生成全部段落）──
     instruction = f"""
 请根据以上 Skill 规则、完整剧本、导演阐述、所有分段信息，以及资产参考图，为以下 {total} 个分段逐一生成视频提示词。
@@ -545,7 +599,7 @@ def _build_batch_multimodal_prompt(
 - 三人以上、多人同房间、正反打、桌边对坐、门窗/桌椅/杯子等位置关系必须包含“GEO 空间图”区块，写清画面左/右、门/窗/桌/椅地标、角色坐站位置、朝向、距离和道具移动路径
 - 同一物理房间的连续分段必须重复或明确更新 GEO 空间图，禁止只写“延续上一段”
 - 输出设置不得臆造界面没有提供的帧率、分辨率或编码参数；未提供时只写“使用平台当前设置/最高可用原生分辨率”，不要写 24fps、25fps、30fps 等具体帧率
-{_detail_mode_instruction()}- 不要输出思考过程、分析或解释
+{_detail_mode_instruction()}{_ART_ANCHOR_INSTRUCTION if embedded_anchor else ""}- 不要输出思考过程、分析或解释
 - 严格使用 ========== segment_id ========== 作为分隔标记"""
     user_content.append({"type": "text", "text": instruction})
 
@@ -567,6 +621,7 @@ def _build_single_multimodal_prompt(
     asset_map: dict[str, dict],
     seg_asset_ids: list[str],
     pid: str,
+    art_anchors: dict[str, dict] | None = None,
 ) -> list[dict[str, Any]]:
     """构建单段多模态消息 — 给 regenerate 接口用。"""
 
@@ -669,6 +724,24 @@ def _build_single_multimodal_prompt(
             "image_url": {"url": data_uri},
         })
 
+    # ── 嵌入本段所属场景的美术定调锚点图（若已有 ready 锚点）──
+    embedded_anchor = False
+    if art_anchors:
+        sc = seg.get("scene", "")
+        anchor = art_anchors.get(sc)
+        if anchor:
+            anchor_uri = _asset_to_data_uri(pid, {"path": anchor["image_path"]})
+            if anchor_uri:
+                user_content.append({
+                    "type": "text",
+                    "text": f"📷 美术定调锚点图（场景《{sc}》）：本场景光照/色彩/氛围母版参考，不是分镜构图。",
+                })
+                user_content.append({
+                    "type": "image_url",
+                    "image_url": {"url": anchor_uri},
+                })
+                embedded_anchor = True
+
     instruction = f"""
 请根据以上 Skill 规则、完整剧本、分段信息，以及资产参考图，为当前分段生成视频生成提示词。
 
@@ -681,7 +754,7 @@ def _build_single_multimodal_prompt(
 - 三人以上、多人同房间、正反打、桌边对坐、门窗/桌椅/杯子等位置关系必须包含“GEO 空间图”区块，写清画面左/右、门/窗/桌/椅地标、角色坐站位置、朝向、距离和道具移动路径
 - 同一物理房间的连续分段必须重复或明确更新 GEO 空间图，禁止只写“延续上一段”
 - 输出设置不得臆造界面没有提供的帧率、分辨率或编码参数；未提供时只写“使用平台当前设置/最高可用原生分辨率”，不要写 24fps、25fps、30fps 等具体帧率
-{_detail_mode_instruction()}- 不要输出思考过程、分析或解释——只输出最终提示词文本。"""
+{_detail_mode_instruction()}{_ART_ANCHOR_INSTRUCTION if embedded_anchor else ""}- 不要输出思考过程、分析或解释——只输出最终提示词文本。"""
     user_content.append({"type": "text", "text": instruction})
 
     return [
@@ -1160,6 +1233,7 @@ async def regenerate_single_prompt(pid: str, body: dict, db: Session = Depends(g
     full_script = project.script_text if project else ""
 
     # ── 构建多模态消息（文本 + 资产图片）──
+    anchors = _load_art_direction_anchors(db, pid)
     messages = _build_single_multimodal_prompt(
         skill_text=skill_text,
         full_script=full_script,
@@ -1171,6 +1245,7 @@ async def regenerate_single_prompt(pid: str, body: dict, db: Session = Depends(g
         asset_map={a.get("id", ""): a for a in assets},
         seg_asset_ids=seg.get("asset_ids", []),
         pid=pid,
+        art_anchors=anchors,
     )
 
     fallback_text_only = False
@@ -1663,6 +1738,9 @@ async def _run_prompt_generation(pid: str, job_id: str, episode_data: dict):
         project = db.query(Project).filter_by(id=pid).first()
         full_script = project.script_text if project else ""
 
+        # 美术定调锚点图（可选）：无文档/无 ready 锚点时为空 dict，本函数行为与改造前一致。
+        anchors = _load_art_direction_anchors(db, pid)
+
         # ── 更新进度 ──
         job = db.query(Job).filter_by(id=job_id).first()
         if job:
@@ -1714,6 +1792,7 @@ async def _run_prompt_generation(pid: str, job_id: str, episode_data: dict):
                 segments=chunk,
                 asset_map=asset_map,
                 pid=pid,
+                art_anchors=anchors,
             )
 
             try:

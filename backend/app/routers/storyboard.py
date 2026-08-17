@@ -393,6 +393,27 @@ async def render_video_node(pid: str, body: dict, db: Session = Depends(get_db))
     model = str(body.get("model") or "") or None
     duration = _normalize_video_duration(model, int(body.get("duration") or 5))
 
+    # ── 可选：把该视频节点所属场景的「美术定调锚点图」作为 reference_image 喂给 Seedance ──
+    # 解析失败或没有定调图时静默跳过，保持原有流程不变。
+    try:
+        segment_id = re.sub(r"^(?:video-)+", "", node_id)
+        ep = db.query(Document).filter_by(project_id=pid, kind="episode").first()
+        seg = next(
+            (s for s in json.loads(ep.data).get("segments", []) if s.get("segment_id") == segment_id),
+            {},
+        ) if ep else {}
+        ad = db.query(Document).filter_by(project_id=pid, kind="art_direction").first()
+        anchor = json.loads(ad.data).get("anchors", {}).get(seg.get("scene", "")) if ad else None
+        if anchor and anchor.get("status") == "ready" and anchor.get("image_path"):
+            reference_media = [*reference_media, {
+                "url": anchor["image_path"],
+                "role": "美术母版参考（仅光照色彩，不作为任何画面帧）",
+                "name": "美术定调锚点图",
+                "media_type": "image",
+            }]
+    except Exception:
+        pass
+
     content, ref_stats = _build_video_content(pid, prompt, reference_media)
     # 构图图通常已经包含人物站位与画面关系；发生真人误判时可作为视觉兜底，声音参考继续保留。
     fallback_media = [

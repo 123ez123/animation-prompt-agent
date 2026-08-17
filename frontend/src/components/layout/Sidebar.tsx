@@ -8,6 +8,7 @@ import {
   FileSearchOutlined,
   EditOutlined,
   AppstoreOutlined,
+  BgColorsOutlined,
   BulbOutlined,
   NodeIndexOutlined,
   SettingOutlined,
@@ -160,6 +161,12 @@ export default function Sidebar({ collapsed, setCollapsed }: SidebarProps) {
         icon: <AppstoreOutlined style={{ color: currentPage === "assets" ? undefined : "var(--color-character)" }} />,
         label: "资产设定",
         onClick: () => navigate(`/projects/${pid}/assets`),
+      },
+      {
+        key: "art-direction",
+        icon: <BgColorsOutlined style={{ color: currentPage === "art-direction" ? undefined : "var(--color-warning)" }} />,
+        label: "美术定调",
+        onClick: () => navigate(`/projects/${pid}/art-direction`),
       },
       {
         key: "prompts",

@@ -6,6 +6,7 @@ import NewProjectPage from "./pages/NewProjectPage";
 import ScriptAnalysisPage from "./pages/ScriptAnalysisPage";
 import DirectorStatementPage from "./pages/DirectorStatementPage";
 import AssetManagementPage from "./pages/AssetManagementPage";
+import ArtDirectionPage from "./pages/ArtDirectionPage";
 import PromptGenerationPage from "./pages/PromptGenerationPage";
 import StoryboardCanvasPage from "./pages/StoryboardCanvasPage";
 import SkillEditorPage from "./pages/SkillEditorPage";
@@ -21,6 +22,7 @@ export default function App() {
           <Route path="/projects/:pid/analyze" element={<ScriptAnalysisPage />} />
           <Route path="/projects/:pid/director" element={<DirectorStatementPage />} />
           <Route path="/projects/:pid/assets" element={<AssetManagementPage />} />
+          <Route path="/projects/:pid/art-direction" element={<ArtDirectionPage />} />
           <Route path="/projects/:pid/prompts" element={<PromptGenerationPage />} />
           <Route path="/projects/:pid/storyboard" element={<StoryboardCanvasPage />} />
           <Route path="/skill-editor" element={<SkillEditorPage />} />

@@ -167,6 +167,10 @@ export const continueDirectingSession = (pid: string, message: string) =>
   api.post(`/projects/${pid}/ai/directing-session/message`, { message }).then((r) => r.data as { session: DirectingSession });
 export const generateDirectorStatements = (pid: string) =>
   api.post(`/projects/${pid}/ai/generate-director-statements`).then((r) => r.data as { job_id: string });
+
+// ── 美术定调 ──
+export const generateArtDirectionAnchor = (pid: string, scene: string, prompt?: string) =>
+  api.post(`/projects/${pid}/art-direction/generate`, { scene, prompt: prompt || undefined }).then((r) => r.data as { job_id: string });
 export interface JobItem {
   id: string;
   project_id: string;

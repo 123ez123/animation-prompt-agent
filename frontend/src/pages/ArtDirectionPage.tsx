@@ -1,0 +1,477 @@
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { useParams } from "react-router-dom";
+import { Alert, App, Button, Card, Empty, Modal, Space, Spin, Tag, Typography } from "antd";
+import {
+  BgColorsOutlined,
+  ReloadOutlined,
+  PictureOutlined,
+  ZoomInOutlined,
+  ArrowLeftOutlined,
+  ArrowRightOutlined,
+} from "@ant-design/icons";
+import { generateArtDirectionAnchor, getDocument, getJob, getProject, saveDocument } from "../api/client";
+import { resolveUrl } from "../api/utils";
+import PageHeader from "../components/layout/PageHeader";
+import ExpandableTextArea from "../components/common/ExpandableTextArea";
+
+const REF_ASSET_TYPES = ["location", "character", "prop", "vehicle"];
+
+interface SceneGroup {
+  scene: string;
+  segments: any[];
+  assets: any[];
+}
+
+interface ViewerItem {
+  key: string;
+  src: string;
+  title: string;
+}
+
+export default function ArtDirectionPage() {
+  const { pid } = useParams<{ pid: string }>();
+  const { message } = App.useApp();
+
+  const [project, setProject] = useState<any>(null);
+  const [episodeData, setEpisodeData] = useState<any>(null);
+  const [anchors, setAnchors] = useState<Record<string, any>>({});
+  const [docVersion, setDocVersion] = useState(0);
+  const [loading, setLoading] = useState(true);
+  const [saving, setSaving] = useState(false);
+  const [isDirty, setIsDirty] = useState(false);
+  const [generating, setGenerating] = useState<Record<string, boolean>>({});
+  const [viewerList, setViewerList] = useState<ViewerItem[] | null>(null);
+  const [viewerIndex, setViewerIndex] = useState(0);
+
+  const pollTimers = useRef<Record<string, ReturnType<typeof setInterval>>>({});
+
+  const load = useCallback(async () => {
+    if (!pid) return;
+    setLoading(true);
+    try {
+      const [proj, epDoc, adDoc] = await Promise.all([
+        getProject(pid),
+        getDocument(pid, "episode"),
+        getDocument(pid, "art_direction"),
+      ]);
+      setProject(proj);
+      setEpisodeData(epDoc.data || {});
+      setAnchors((adDoc.data?.anchors && typeof adDoc.data.anchors === "object") ? adDoc.data.anchors : {});
+      setDocVersion(adDoc.version || 0);
+      setIsDirty(false);
+    } catch {
+      message.error("读取美术定调数据失败");
+    } finally {
+      setLoading(false);
+    }
+  }, [message, pid]);
+
+  useEffect(() => { load(); }, [load]);
+
+  // 按 scene 分组段，并聚合各段关联的可视资产（场景/角色/道具/载具，且有本地参考图）。
+  const scenes = useMemo<SceneGroup[]>(() => {
+    const segs = episodeData?.segments || [];
+    const assetList = episodeData?.assets || [];
+    const order: string[] = [];
+    const segMap: Record<string, any[]> = {};
+    for (const seg of segs) {
+      const sc = seg.scene || "未命名场景";
+      if (!segMap[sc]) { segMap[sc] = []; order.push(sc); }
+      segMap[sc].push(seg);
+    }
+    const assetById: Record<string, any> = {};
+    for (const a of assetList) assetById[String(a.id)] = a;
+    return order.map((sc) => {
+      const sceneSegs = segMap[sc];
+      const ids: string[] = [];
+      const seen = new Set<string>();
+      for (const seg of sceneSegs) {
+        for (const aid of seg.asset_ids || []) {
+          const key = String(aid);
+          if (!seen.has(key)) { seen.add(key); ids.push(key); }
+        }
+      }
+      const assets = ids
+        .map((id) => assetById[id])
+        .filter((a) => a && REF_ASSET_TYPES.includes(a.type) && String(a.path || "").startsWith("/files/"));
+      return { scene: sc, segments: sceneSegs, assets };
+    });
+  }, [episodeData]);
+
+  // 有 ready 定调图的场景（按页面顺序），供大图查看器左右切换。
+  const readyScenes = useMemo(
+    () => scenes.filter((g) => {
+      const a = anchors[g.scene];
+      return a && a.status === "ready" && a.image_path;
+    }),
+    [scenes, anchors],
+  );
+
+  const updateAnchor = useCallback((scene: string, patch: Partial<any>) => {
+    setAnchors((prev) => ({
+      ...prev,
+      [scene]: { ...(prev[scene] || { scene, prompt: "", image_path: "", status: "" }), ...patch },
+    }));
+  }, []);
+
+  const handleSave = useCallback(async (silent = false) => {
+    if (!pid) return;
+    setSaving(true);
+    try {
+      const res = await saveDocument(pid, "art_direction", { anchors }, docVersion);
+      setDocVersion(res.version);
+      setIsDirty(false);
+      if (!silent) message.success("已保存");
+    } catch (error: any) {
+      if (error?.response?.status === 409) {
+        message.warning("定调数据已被修改，请刷新后重试");
+        load();
+      } else {
+        message.error("保存失败");
+      }
+    } finally {
+      setSaving(false);
+    }
+  }, [pid, anchors, docVersion, message, load]);
+
+  useEffect(() => {
+    if (!isDirty || saving || !pid) return;
+    const timer = window.setTimeout(() => void handleSave(true), 800);
+    return () => window.clearTimeout(timer);
+  }, [isDirty, saving, pid, anchors, docVersion, handleSave]);
+
+  const stopPoll = useCallback((scene: string) => {
+    const timer = pollTimers.current[scene];
+    if (timer) { clearInterval(timer); delete pollTimers.current[scene]; }
+  }, []);
+
+  const pollScene = useCallback((scene: string, jobId: string) => {
+    if (!pid || !jobId || pollTimers.current[scene]) return;
+    const pollOnce = async () => {
+      try {
+        const job = await getJob(jobId);
+        if (job.status === "success") {
+          stopPoll(scene);
+          setGenerating((prev) => ({ ...prev, [scene]: false }));
+          await load();
+          message.success(`场景《${scene}》定调图已生成`);
+        } else if (job.status === "failed") {
+          stopPoll(scene);
+          setGenerating((prev) => ({ ...prev, [scene]: false }));
+          await load();
+          message.error(job.error || "定调图生成失败，请检查 API 配置或余额");
+        }
+      } catch {
+        // 查询偶发失败不打断任务，下一轮继续查。
+      }
+    };
+    pollTimers.current[scene] = setInterval(pollOnce, 3000);
+    pollOnce();
+  }, [pid, load, message, stopPoll]);
+
+  // 切页 / 刷新回来：恢复「生成中」的 anchor，继续轮询对应 job，状态不丢。
+  useEffect(() => {
+    if (!pid) return;
+    Object.entries(anchors).forEach(([scene, a]) => {
+      if (a && a.status === "generating" && a.render_job_id) {
+        setGenerating((prev) => (prev[scene] ? prev : { ...prev, [scene]: true }));
+        pollScene(scene, a.render_job_id);
+      }
+    });
+  }, [anchors, pid, pollScene]);
+
+  useEffect(() => () => {
+    Object.values(pollTimers.current).forEach((t) => clearInterval(t));
+    pollTimers.current = {};
+  }, []);
+
+  const handleGenerate = async (scene: string) => {
+    if (!pid || generating[scene]) return;
+    const prompt = anchors[scene]?.prompt || undefined;
+    setGenerating((prev) => ({ ...prev, [scene]: true }));
+    try {
+      const res = await generateArtDirectionAnchor(pid, scene, prompt);
+      pollScene(scene, res.job_id);
+    } catch (error: any) {
+      setGenerating((prev) => ({ ...prev, [scene]: false }));
+      message.error(error?.message || "提交定调图生成失败");
+    }
+  };
+
+  // ── 通用图片查看器：定调图按场景左右切换；资产图为单张 ──
+  const openAnchorViewer = (scene: string) => {
+    const list = readyScenes.map((s) => ({
+      key: s.scene,
+      src: resolveUrl(anchors[s.scene].image_path, pid!),
+      title: `美术定调图 · 场景《${s.scene}》`,
+    }));
+    setViewerList(list);
+    setViewerIndex(Math.max(0, list.findIndex((v) => v.key === scene)));
+  };
+
+  const openAssetViewer = (asset: any) => {
+    setViewerList([{
+      key: String(asset.id),
+      src: resolveUrl(asset.path, pid!),
+      title: `${asset.type} · ${asset.name || asset.id}`,
+    }]);
+    setViewerIndex(0);
+  };
+
+  const moveViewer = useCallback((dir: 1 | -1) => {
+    if (!viewerList || viewerList.length <= 1) return;
+    setViewerIndex((i) => (i + dir + viewerList.length) % viewerList.length);
+  }, [viewerList]);
+
+  useEffect(() => {
+    if (!viewerList || viewerList.length <= 1) return;
+    const handler = (e: KeyboardEvent) => {
+      if (e.key === "ArrowRight") { e.preventDefault(); moveViewer(1); }
+      else if (e.key === "ArrowLeft") { e.preventDefault(); moveViewer(-1); }
+    };
+    window.addEventListener("keydown", handler);
+    return () => window.removeEventListener("keydown", handler);
+  }, [viewerList, moveViewer]);
+
+  const currentViewer = viewerList ? viewerList[viewerIndex] : null;
+
+  if (loading) return <Spin size="large" style={{ display: "block", margin: "100px auto" }} />;
+
+  const segments = episodeData?.segments || [];
+  const hasAnyAnchor = Object.values(anchors).some((a) => a && a.status === "ready");
+
+  return (
+    <div className="page-enter workspace-page">
+      <PageHeader
+        icon={<BgColorsOutlined />}
+        title={project?.name + " · 美术定调"}
+        subtitle={`按场景确定光照/色彩/氛围母版参考 · ${scenes.length} 个场景 · ${segments.length} 个分段`}
+        breadcrumb={[{ label: "项目列表", path: "/" }, { label: project?.name }]}
+        extra={
+          <Button type="primary" icon={<PictureOutlined />} onClick={() => handleSave()} loading={saving}>
+            {saving ? "保存中…" : isDirty ? "立即保存 *" : "已保存"}
+          </Button>
+        }
+      />
+
+      {!hasAnyAnchor && (
+        <Alert
+          type="info"
+          showIcon
+          style={{ marginBottom: 14, border: "1px solid var(--border-default)", background: "var(--bg-card)" }}
+          message="尚未定调，视频提示词将按原流程生成"
+          description="本步骤为可选：没有定调锚点图时，提示词生成与 Seedance 视频均不引用任何美术定调图。为某个场景生成定调图后，写视频提示词前会先观察该图并把光照/色彩/氛围写入提示词。"
+        />
+      )}
+
+      {scenes.length === 0 ? (
+        <Empty description="暂无分段数据，请先完成剧本分析" style={{ marginTop: 40 }} />
+      ) : (
+        scenes.map((group) => {
+          const anchor = anchors[group.scene];
+          const status = anchor?.status || "";
+          const isReady = status === "ready" && !!anchor?.image_path;
+          const isGen = generating[group.scene] || status === "generating";
+          return (
+            <Card
+              key={group.scene}
+              size="small"
+              title={
+                <Space size={8} wrap>
+                  <Tag color="gold">{group.scene}</Tag>
+                  <span style={{ color: "var(--text-secondary)", fontSize: 13 }}>
+                    {group.segments.length} 段 · {group.assets.length} 个参考资产
+                  </span>
+                </Space>
+              }
+              style={{ marginBottom: 12, border: "1px solid var(--border-default)", background: "var(--bg-card)" }}
+            >
+              <div style={{ display: "grid", gridTemplateColumns: "minmax(0, 1fr) minmax(360px, 480px)", gap: 18 }}>
+                <div style={{ minWidth: 0 }}>
+                  <Typography.Text strong>场景剧本片段</Typography.Text>
+                  <div style={{ marginTop: 4, maxHeight: 120, overflow: "auto" }}>
+                    {group.segments.map((seg) => (
+                      <div
+                        key={seg.segment_id}
+                        style={{
+                          fontSize: 12.5, lineHeight: 1.6, color: "var(--text-secondary)",
+                          padding: "4px 0", borderBottom: "1px dashed var(--border-default)",
+                        }}
+                      >
+                        <Tag style={{ marginRight: 6 }}>{seg.segment_id}</Tag>
+                        {String(seg.original_script_text || "").slice(0, 120)}
+                      </div>
+                    ))}
+                  </div>
+
+                  {group.assets.length > 0 && (
+                    <>
+                      <Typography.Text strong style={{ display: "block", marginTop: 12 }}>
+                        关联资产参考
+                      </Typography.Text>
+                      <Space wrap size={8} style={{ marginTop: 6 }}>
+                        {group.assets.map((a) => (
+                          <img
+                            key={a.id}
+                            src={resolveUrl(a.path, pid!)}
+                            alt={a.name || a.id}
+                            title={`${a.type} · ${a.name || a.id}`}
+                            onClick={() => openAssetViewer(a)}
+                            style={{
+                              width: 76, height: 76, objectFit: "contain", borderRadius: 8, cursor: "zoom-in",
+                              border: "1px solid var(--border-strong)", background: "var(--bg-input)", padding: 3,
+                            }}
+                          />
+                        ))}
+                      </Space>
+                    </>
+                  )}
+
+                  <Typography.Text strong style={{ display: "block", marginTop: 12 }}>
+                    定调提示词（光照/色彩/氛围，可编辑）
+                  </Typography.Text>
+                  <ExpandableTextArea
+                    value={anchor?.prompt || ""}
+                    onChange={(event) => {
+                      updateAnchor(group.scene, { prompt: event.target.value });
+                      setIsDirty(true);
+                    }}
+                    rows={6}
+                    expandTitle="放大编辑定调提示词"
+                    placeholder="留空则由 AI 美术指导根据剧本与资产自动起草…"
+                    style={{ marginTop: 4, fontSize: 13, lineHeight: 1.8 }}
+                  />
+                </div>
+
+                <div style={{ minWidth: 0 }}>
+                  {isGen ? (
+                    <div
+                      style={{
+                        position: "relative", height: 260, borderRadius: 10, overflow: "hidden",
+                        border: "1px solid var(--border-strong)",
+                      }}
+                    >
+                      {anchor?.image_path ? (
+                        <img
+                          src={resolveUrl(anchor.image_path, pid!)}
+                          alt=""
+                          style={{
+                            width: "100%", height: "100%", objectFit: "cover",
+                            filter: "blur(16px) saturate(0.8) brightness(0.7)",
+                            transform: "scale(1.08)",
+                          }}
+                        />
+                      ) : (
+                        <div
+                          style={{
+                            position: "absolute", inset: 0,
+                            background: "linear-gradient(135deg, rgba(120,140,180,0.22), rgba(60,80,120,0.12))",
+                            backdropFilter: "blur(8px)",
+                          }}
+                        />
+                      )}
+                      <div
+                        style={{
+                          position: "absolute", inset: 0, display: "flex", flexDirection: "column",
+                          alignItems: "center", justifyContent: "center", gap: 12,
+                          background: "rgba(10, 14, 21, 0.28)", backdropFilter: "blur(3px)",
+                        }}
+                      >
+                        <Spin size="large" />
+                        <Typography.Text style={{ color: "#fff", fontSize: 13, textShadow: "0 1px 4px rgba(0,0,0,0.6)" }}>
+                          正在生成定调图…
+                        </Typography.Text>
+                      </div>
+                    </div>
+                  ) : isReady ? (
+                    <div
+                      style={{
+                        position: "relative", cursor: "zoom-in", borderRadius: 10, overflow: "hidden",
+                        border: "1px solid var(--border-strong)",
+                      }}
+                      onClick={() => openAnchorViewer(group.scene)}
+                      title="点击查看大图"
+                    >
+                      <img
+                        src={resolveUrl(anchor.image_path, pid!)}
+                        alt={`${group.scene} 定调图`}
+                        style={{ width: "100%", height: 260, objectFit: "cover", display: "block" }}
+                      />
+                      <div
+                        style={{
+                          position: "absolute", right: 8, top: 8, width: 30, height: 30, display: "flex",
+                          alignItems: "center", justifyContent: "center", borderRadius: 6,
+                          background: "rgba(10, 14, 21, 0.55)", color: "#fff", fontSize: 15, backdropFilter: "blur(4px)",
+                        }}
+                      >
+                        <ZoomInOutlined />
+                      </div>
+                    </div>
+                  ) : status === "failed" ? (
+                    <div style={{ padding: 12, fontSize: 12, color: "var(--color-danger, #ff4d4f)", lineHeight: 1.6, border: "1px dashed var(--border-strong)", borderRadius: 10 }}>
+                      <Typography.Text type="danger">生成失败</Typography.Text>
+                      <div style={{ marginTop: 4, wordBreak: "break-all" }}>{anchor?.error || "未知错误"}</div>
+                    </div>
+                  ) : (
+                    <div
+                      style={{
+                        height: 260, display: "flex", alignItems: "center", justifyContent: "center",
+                        border: "1px dashed var(--border-strong)", borderRadius: 10,
+                      }}
+                    >
+                      <Typography.Text type="secondary" style={{ fontSize: 12 }}>尚未生成定调图</Typography.Text>
+                    </div>
+                  )}
+
+                  <Button
+                    block
+                    type={isReady ? "default" : "primary"}
+                    icon={isReady ? <ReloadOutlined /> : <PictureOutlined />}
+                    loading={isGen}
+                    disabled={isGen}
+                    onClick={() => handleGenerate(group.scene)}
+                    style={{ marginTop: 12 }}
+                  >
+                    {isReady ? "重新生成" : "生成定调图"}
+                  </Button>
+                </div>
+              </div>
+            </Card>
+          );
+        })
+      )}
+
+      <Modal
+        open={!!currentViewer}
+        onCancel={() => setViewerList(null)}
+        footer={null}
+        centered
+        width="min(960px, 94vw)"
+        title={currentViewer?.title || ""}
+      >
+        {currentViewer && (
+          <div style={{ textAlign: "center" }}>
+            <img
+              src={currentViewer.src}
+              alt={currentViewer.title}
+              style={{ maxWidth: "100%", maxHeight: "70vh", borderRadius: 8, objectFit: "contain" }}
+            />
+            {viewerList && viewerList.length > 1 && (
+              <div style={{ display: "flex", justifyContent: "center", alignItems: "center", gap: 16, marginTop: 14 }}>
+                <Button icon={<ArrowLeftOutlined />} onClick={() => moveViewer(-1)}>
+                  上一张
+                </Button>
+                <Typography.Text type="secondary" style={{ fontSize: 13 }}>
+                  {viewerIndex + 1} / {viewerList.length} · 按 ← → 键切换
+                </Typography.Text>
+                <Button icon={<ArrowRightOutlined />} onClick={() => moveViewer(1)}>
+                  下一张
+                </Button>
+              </div>
+            )}
+          </div>
+        )}
+      </Modal>
+    </div>
+  );
+}

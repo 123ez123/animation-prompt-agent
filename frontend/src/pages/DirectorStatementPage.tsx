@@ -14,6 +14,7 @@ export default function DirectorStatementPage() {
   const [docVersion, setDocVersion] = useState(0);
   const [overviewText, setOverviewText] = useState("");
   const [segDirectorMap, setSegDirectorMap] = useState<Record<string, string>>({});
+  const [originalSegDirectorMap, setOriginalSegDirectorMap] = useState<Record<string, string>>({});
   const [loading, setLoading] = useState(true);
   const [saving, setSaving] = useState(false);
   const [isDirty, setIsDirty] = useState(false);
@@ -37,6 +38,7 @@ export default function DirectorStatementPage() {
       setDocVersion(doc.version || 0);
       setOverviewText(epData?.episode?.director_overview || "");
       setSegDirectorMap(dirMap);
+      setOriginalSegDirectorMap(dirMap);
       setIsDirty(false);
     } catch {
       message.error("读取导演阐述失败");
@@ -55,16 +57,23 @@ export default function DirectorStatementPage() {
     // 但只更新导演相关字段，避免误改资产清单。
     const data = { ...episodeData };
     data.episode = { ...(data.episode || {}), director_overview: overviewText };
-    data.segments = (data.segments || []).map((segment: any) =>
-      segment.segment_id && segDirectorMap[segment.segment_id] !== undefined
-        ? { ...segment, director_description: segDirectorMap[segment.segment_id] }
-        : segment,
-    );
+    data.segments = (data.segments || []).map((segment: any) => {
+      if (!segment.segment_id || segDirectorMap[segment.segment_id] === undefined) return segment;
+      const nextText = segDirectorMap[segment.segment_id];
+      // 用户在结果页修改过的段落不会被下一次 AI 批量生成覆盖。
+      const edited = nextText !== (originalSegDirectorMap[segment.segment_id] || "");
+      return {
+        ...segment,
+        director_description: nextText,
+        director_text_edited: edited || Boolean(segment.director_text_edited),
+      };
+    });
     setEpisodeData(data);
 
     try {
       const res = await saveDocument(pid, "episode", data, docVersion);
       setDocVersion(res.version);
+      setOriginalSegDirectorMap(segDirectorMap);
       setIsDirty(false);
       if (!silent) message.success("已保存");
     } catch (error: any) {

@@ -12,7 +12,6 @@ import {
   Empty,
   Badge,
   Tooltip,
-  Select,
 } from "antd";
 import { RobotOutlined, CopyOutlined, CheckCircleOutlined, LoadingOutlined, FormOutlined, ReloadOutlined, StopOutlined } from "@ant-design/icons";
 import {
@@ -22,8 +21,6 @@ import {
   generatePrompts,
   regeneratePrompt,
   cancelJob,
-  listDirectingSkills,
-  type DirectingSkill,
 } from "../api/client";
 import { useJobStore } from "../store/jobStore";
 import { usePromptRegenStore } from "../store/promptRegenStore";
@@ -49,9 +46,6 @@ export default function PromptGenerationPage() {
   const [saving, setSaving] = useState(false);
   const [isDirty, setIsDirty] = useState(false);
   const [copiedId, setCopiedId] = useState<string | null>(null);
-  const [styleSkills, setStyleSkills] = useState<DirectingSkill[]>([]);
-  const [selectedStyleId, setSelectedStyleId] = useState("");
-  const [styleDocVersion, setStyleDocVersion] = useState(0);
   const { regenerating, setRegenerating } = usePromptRegenStore();
 
   // ── Unsaved changes warning ──
@@ -89,19 +83,14 @@ export default function PromptGenerationPage() {
     if (!pid) return;
     setLoading(true);
     try {
-      const [proj, doc, styleDoc, styles] = await Promise.all([
+      const [proj, doc] = await Promise.all([
         getProject(pid),
         getDocument(pid, "prompts"),
-        getDocument(pid, "directing_style"),
-        listDirectingSkills(),
       ]);
       setProject(proj);
       const data = doc.data || { prompts: [] };
       setPrompts(data.prompts || []);
       setDocVersion(doc.version || 0);
-      setStyleSkills(styles);
-      setSelectedStyleId(styleDoc.data?.style_skill_id || "");
-      setStyleDocVersion(styleDoc.version || 0);
       setIsDirty(false);
     } catch {}
     setLoading(false);
@@ -147,19 +136,6 @@ export default function PromptGenerationPage() {
       if (!showApiErrorModal(e, "llm", "启动生成失败")) {
         message.error(getApiErrorMessage(e) || "启动生成失败");
       }
-    }
-  };
-
-  const handleStyleChange = async (styleSkillId: string) => {
-    if (!pid) return;
-    const previous = selectedStyleId;
-    setSelectedStyleId(styleSkillId);
-    try {
-      const result = await saveDocument(pid, "directing_style", { style_skill_id: styleSkillId }, styleDocVersion);
-      setStyleDocVersion(result.version);
-    } catch {
-      setSelectedStyleId(previous);
-      message.error("保存风格 Skill 选择失败");
     }
   };
 
@@ -243,15 +219,6 @@ export default function PromptGenerationPage() {
         breadcrumb={[{ label: "项目列表", path: "/" }, { label: project?.name }]}
         extra={
           <Space>
-            <Select
-              value={selectedStyleId}
-              onChange={handleStyleChange}
-              style={{ width: 210 }}
-              options={[
-                { value: "", label: "无风格 Skill（默认）" },
-                ...styleSkills.map((skill) => ({ value: skill.id, label: skill.name })),
-              ]}
-            />
             <Button icon={<RobotOutlined />} onClick={handleGenerate} loading={jobRunning} disabled={jobRunning}>
               {jobRunning ? "AI 生成中..." : "生成提示词"}
             </Button>

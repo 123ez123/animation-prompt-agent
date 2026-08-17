@@ -10,6 +10,7 @@ import re
 import secrets
 from datetime import datetime
 from pathlib import Path
+from typing import Any
 
 from fastapi import APIRouter, Depends, HTTPException, Query
 from sqlalchemy.orm import Session
@@ -19,6 +20,7 @@ from ..database import get_db
 from ..models import Document, Job, Project
 from ..schemas import JobListItem, JobResponse
 from ..services.ai_clients import llm_client
+from ..validators import compose_director_description
 from ..services.asset_library import (
     collect_reusable_assets,
     merge_assets_with_reuse,
@@ -40,6 +42,18 @@ PROMPT_SOURCE_PRIORITY = """\
 2. 本段已关联的资产和参考图锁定角色/场景/道具的身份、外形、服装或状态、比例与音色；不得串脸、换身份或忽略已关联的状态资产。
 3. 导演阐述拥有表演与摄影的最高决定权：本段导演阐述优先于整集导演总阐述，决定景别、镜头角度、运镜、剪辑、调度、表演尺度、节奏、光线和氛围；整集导演总阐述提供世界观、长期角色性格、总体风格和全局情绪基调。
 冲突处理：剧本中出现的“特写、广角、全景、俯拍、主观镜头”等属于编剧的镜头建议，不是剧情事实；与导演阐述冲突时，执行导演阐述。例如剧本写“特写”、导演阐述写“广角”时，执行广角。导演也不得借此改写对白、事件、地点、时间、人物关系或结局。"""
+
+
+DIRECTING_STATEMENT_RULES = """\
+你是动画项目的导演。你的职责是在不改写剧情事实的前提下，阅读剧本、已完成的视觉资产和用户确认的创作方向，设计每一段“怎么拍”。
+
+硬规则：
+1. 剧本锁定人物、事件、对白、地点、时间、关系与结果，不能改写。
+2. 资产参考图锁定角色身份、外形、服装/状态、场景与道具；只能围绕已给资产设计调度。
+3. 用户已确认的创作方向优先于导演方法；导演方法只是提供构图、运镜、调度、表演和节奏的思考方式。
+4. 分段阐述必须短、可执行。每段只说明情绪重点、镜头/运镜、人物调度、表演尺度四件事；不要复述剧本，不要写散文，不要写模型参数。
+5. 若剧本中的镜头建议与用户确认的导演方向冲突，摄影执行导演方向；但不能借此改变剧情事实。
+"""
 
 
 def _pid() -> str:
@@ -687,6 +701,326 @@ def _messages_without_images(messages: list[dict[str, Any]]) -> list[dict[str, A
     return stripped
 
 
+def _directing_asset_errors(episode_data: dict) -> list[str]:
+    """导演在正式写镜头前必须看见本段会用到的视觉资产图。"""
+    assets = {str(item.get("id", "")): item for item in episode_data.get("assets", [])}
+    used_ids = {
+        str(aid) for segment in episode_data.get("segments", [])
+        for aid in segment.get("asset_ids", [])
+    }
+    errors: list[str] = []
+    visual_asset_count = 0
+    for aid in sorted(used_ids):
+        asset = assets.get(aid)
+        if not asset:
+            errors.append(f"{aid} 不存在")
+            continue
+        # 音色不属于构图参考；导演讨论不因音频未生成而被阻断。
+        if asset.get("type") == "sound":
+            continue
+        visual_asset_count += 1
+        if asset.get("status") != "ready" or not asset.get("path"):
+            errors.append(f"{aid}「{asset.get('name', aid)}」尚未生成或上传参考图")
+    if visual_asset_count == 0:
+        errors.append("当前分段没有可供导演查看的视觉资产，请先关联并生成角色、场景或道具参考图")
+    return errors
+
+
+def _parse_json_response(raw: str) -> dict:
+    """兼容模型偶尔包上的 Markdown 代码块，只接受 JSON 对象。"""
+    text = (raw or "").strip()
+    if text.startswith("```"):
+        text = text.split("\n", 1)[1] if "\n" in text else ""
+    if text.endswith("```"):
+        text = text.rsplit("```", 1)[0].strip()
+    start, end = text.find("{"), text.rfind("}")
+    if start < 0 or end <= start:
+        raise ValueError("模型没有返回 JSON 对象")
+    data = json.loads(text[start:end + 1])
+    if not isinstance(data, dict):
+        raise ValueError("模型返回格式不正确")
+    return data
+
+
+def _build_directing_reference_message(
+    *,
+    pid: str,
+    project: Project,
+    episode_data: dict,
+    conversation: list[dict],
+    selected_skill_id: str,
+    task: str,
+) -> list[dict[str, Any]]:
+    """将剧本、已关联资产图与导演讨论上下文交给模型。"""
+    from ..routers.settings import get_directing_skill
+
+    assets = {str(item.get("id", "")): item for item in episode_data.get("assets", [])}
+    used_ids: list[str] = []
+    for segment in episode_data.get("segments", []):
+        for aid in segment.get("asset_ids", []):
+            if aid not in used_ids:
+                used_ids.append(aid)
+
+    asset_lines: list[str] = []
+    image_blocks: list[dict[str, Any]] = []
+    for aid in used_ids:
+        asset = assets.get(str(aid), {})
+        if not asset:
+            continue
+        if asset.get("type") == "sound":
+            continue
+        asset_lines.append(
+            f"- {aid}｜{asset.get('type', 'asset')}｜{asset.get('name', '')}："
+            f"{asset.get('notes', '')} {asset.get('state_changes', '')}".strip()
+        )
+        data_uri = _asset_to_data_uri(pid, asset)
+        if data_uri:
+            image_blocks.extend([
+                {"type": "text", "text": f"参考图：{aid}《{asset.get('name', aid)}》"},
+                {"type": "image_url", "image_url": {"url": data_uri}},
+            ])
+
+    segment_lines = []
+    for segment in episode_data.get("segments", []):
+        segment_lines.append(
+            f"【{segment.get('segment_id', '')}｜{segment.get('duration', '')}秒｜{segment.get('scene', '')}】\n"
+            f"原文：{segment.get('original_script_text', '')}\n"
+            f"戏剧变化：{segment.get('beat_goal', '')}\n"
+            f"关联资产：{'、'.join(segment.get('asset_ids', []))}"
+        )
+
+    dialogue = "\n".join(
+        f"{'用户' if item.get('role') == 'user' else '导演助手'}：{str(item.get('content', ''))[:1600]}"
+        for item in conversation[-12:]
+        if item.get("role") in {"user", "assistant"}
+    ) or "（尚未讨论）"
+    selected = get_directing_skill(selected_skill_id)
+    skill_name = selected.get("name", "无风格 Skill") if selected else "无风格 Skill"
+    skill_content = selected.get("content", "保持叙事清晰、镜头服务人物与情绪。") if selected else "保持叙事清晰、镜头服务人物与情绪。"
+    text = f"""## 当前剧本
+{project.script_text[:12000]}
+
+## 整集导演总阐述
+{episode_data.get('episode', {}).get('director_overview', '')}
+
+## 已完成的视觉资产
+{chr(10).join(asset_lines)}
+
+## 已拆分段落
+{chr(10).join(segment_lines)}
+
+## 选中的导演 Skill
+名称：{skill_name}
+方法：{skill_content}
+
+## 当前导演讨论
+{dialogue}
+
+## 当前任务
+{task}
+"""
+    return [
+        {"role": "system", "content": DIRECTING_STATEMENT_RULES},
+        {"role": "user", "content": [{"type": "text", "text": text}, *image_blocks]},
+    ]
+
+
+def _save_directing_session(db: Session, pid: str, data: dict) -> Document:
+    doc = db.query(Document).filter_by(project_id=pid, kind="directing_session").first()
+    if doc:
+        doc.data = json.dumps(data, ensure_ascii=False)
+        doc.version += 1
+        doc.updated_at = datetime.now().isoformat(timespec="seconds")
+        return doc
+    doc = Document(project_id=pid, kind="directing_session", data=json.dumps(data, ensure_ascii=False), version=1)
+    db.add(doc)
+    return doc
+
+
+@router.get("/projects/{pid}/ai/directing-session")
+def get_directing_session(pid: str, db: Session = Depends(get_db)):
+    """读取导演讨论草稿；独立保存，不污染普通 Agent 聊天记录。"""
+    if not db.query(Project).filter_by(id=pid).first():
+        raise HTTPException(404, "项目不存在")
+    doc = db.query(Document).filter_by(project_id=pid, kind="directing_session").first()
+    return {"data": json.loads(doc.data) if doc else {}, "version": doc.version if doc else 0}
+
+
+@router.post("/projects/{pid}/ai/directing-session/start")
+async def start_directing_session(pid: str, body: dict, db: Session = Depends(get_db)):
+    """导演先看剧本与资产，提出创作想法和必须确认的问题，不写入分段阐述。"""
+    project = db.query(Project).filter_by(id=pid).first()
+    episode_doc = db.query(Document).filter_by(project_id=pid, kind="episode").first()
+    if not project or not episode_doc:
+        raise HTTPException(400, "请先完成剧本分析")
+    episode_data = json.loads(episode_doc.data)
+    errors = _directing_asset_errors(episode_data)
+    if errors:
+        raise HTTPException(400, {"message": "请先补齐关联视觉资产，再开始导演讨论", "missing_assets": errors})
+
+    skill_id = str(body.get("style_skill_id", "")).strip()
+    user_note = str(body.get("message", "")).strip()[:2000]
+    conversation = []
+    if user_note:
+        conversation.append({"role": "user", "content": user_note})
+    messages = _build_directing_reference_message(
+        pid=pid, project=project, episode_data=episode_data, conversation=conversation,
+        selected_skill_id=skill_id,
+        task="先提出不超过 4 条简洁的导演想法，并列出最多 3 个会影响拍法、必须由用户确认的问题。只输出 JSON：{\"reply\":\"...\",\"questions\":[\"...\"]}。不要生成分段导演阐述。",
+    )
+    raw = await llm_client.chat(messages, max_tokens=4000, reasoning_effort="low")
+    try:
+        result = _parse_json_response(raw)
+        reply = str(result.get("reply", "")).strip()
+        questions = [str(item).strip() for item in result.get("questions", []) if str(item).strip()][:3]
+    except (ValueError, json.JSONDecodeError):
+        reply, questions = (raw or "请补充导演方向后重试。").strip(), []
+    conversation.append({"role": "assistant", "content": reply, "questions": questions})
+    session = {"style_skill_id": skill_id, "messages": conversation, "status": "discussing"}
+    _save_directing_session(db, pid, session)
+    add_operation_log(db, project_id=pid, action="ai.directing.discussion.start", message="导演已阅读剧本与资产，提出创作讨论", detail={"skill_id": skill_id})
+    db.commit()
+    return {"session": session}
+
+
+@router.post("/projects/{pid}/ai/directing-session/message")
+async def continue_directing_session(pid: str, body: dict, db: Session = Depends(get_db)):
+    """在同一个导演讨论内回应用户，继续收敛创作方向。"""
+    project = db.query(Project).filter_by(id=pid).first()
+    episode_doc = db.query(Document).filter_by(project_id=pid, kind="episode").first()
+    session_doc = db.query(Document).filter_by(project_id=pid, kind="directing_session").first()
+    message = str(body.get("message", "")).strip()
+    if not project or not episode_doc or not session_doc:
+        raise HTTPException(400, "请先开始导演讨论")
+    if not message:
+        raise HTTPException(400, "请输入你的想法或对问题的回答")
+    session = json.loads(session_doc.data)
+    conversation = list(session.get("messages", [])) + [{"role": "user", "content": message[:2000]}]
+    messages = _build_directing_reference_message(
+        pid=pid, project=project, episode_data=json.loads(episode_doc.data), conversation=conversation,
+        selected_skill_id=str(session.get("style_skill_id", "")),
+        task="回应用户的最新想法，给出简洁、可执行的拍摄建议；若仍有关键不确定项，最多追问 2 个问题。只输出 JSON：{\"reply\":\"...\",\"questions\":[\"...\"]}。不要生成分段导演阐述。",
+    )
+    raw = await llm_client.chat(messages, max_tokens=4000, reasoning_effort="low")
+    try:
+        result = _parse_json_response(raw)
+        reply = str(result.get("reply", "")).strip()
+        questions = [str(item).strip() for item in result.get("questions", []) if str(item).strip()][:2]
+    except (ValueError, json.JSONDecodeError):
+        reply, questions = (raw or "请继续补充方向。").strip(), []
+    conversation.append({"role": "assistant", "content": reply, "questions": questions})
+    session.update({"messages": conversation, "status": "discussing"})
+    _save_directing_session(db, pid, session)
+    db.commit()
+    return {"session": session}
+
+
+@router.post("/projects/{pid}/ai/generate-director-statements")
+async def generate_director_statements(pid: str, db: Session = Depends(get_db)):
+    """用户明确确认讨论方向后，后台写入简洁的分段导演阐述。"""
+    project = db.query(Project).filter_by(id=pid).first()
+    episode_doc = db.query(Document).filter_by(project_id=pid, kind="episode").first()
+    session_doc = db.query(Document).filter_by(project_id=pid, kind="directing_session").first()
+    if not project or not episode_doc or not session_doc:
+        raise HTTPException(400, "请先完成导演讨论")
+    episode_data = json.loads(episode_doc.data)
+    errors = _directing_asset_errors(episode_data)
+    if errors:
+        raise HTTPException(400, {"message": "资产尚未齐备，不能生成导演阐述", "missing_assets": errors})
+    session = json.loads(session_doc.data)
+    if not session.get("messages"):
+        raise HTTPException(400, "请先完成导演讨论并确认方向")
+    job = Job(id=_pid(), project_id=pid, kind="generate_director_statements", status="running")
+    db.add(job)
+    session["status"] = "generating"
+    _save_directing_session(db, pid, session)
+    add_operation_log(db, project_id=pid, action="ai.directing.generate.submit", status="running", message="确认导演方向，开始生成分段导演阐述", detail={"job_id": job.id, "skill_id": session.get("style_skill_id", "")})
+    db.commit()
+    asyncio.create_task(_run_director_statement_generation(pid, job.id))
+    return {"job_id": job.id}
+
+
+async def _run_director_statement_generation(pid: str, job_id: str) -> None:
+    """只写导演字段；绝不改写剧本、分段、时长或资产。"""
+    from ..database import SessionLocal
+
+    db = SessionLocal()
+    try:
+        project = db.query(Project).filter_by(id=pid).first()
+        episode_doc = db.query(Document).filter_by(project_id=pid, kind="episode").first()
+        session_doc = db.query(Document).filter_by(project_id=pid, kind="directing_session").first()
+        if not project or not episode_doc or not session_doc:
+            raise RuntimeError("项目或导演讨论不存在")
+        episode_data = json.loads(episode_doc.data)
+        session = json.loads(session_doc.data)
+        job = db.query(Job).filter_by(id=job_id).first()
+        if job:
+            job.result = json.dumps({"stage": "reading", "progress": 0, "total": len(episode_data.get("segments", [])), "message": "正在阅读剧本、资产和确认的导演方向…"}, ensure_ascii=False)
+            db.commit()
+
+        messages = _build_directing_reference_message(
+            pid=pid, project=project, episode_data=episode_data, conversation=session.get("messages", []),
+            selected_skill_id=str(session.get("style_skill_id", "")),
+            task="为每一个已拆分段落生成简洁导演阐述。只输出 JSON：{\"statements\":[{\"segment_id\":\"S01\",\"director_description\":\"不超过 110 个中文字符，情绪；镜头/运镜；调度；表演。\",\"director_fields\":{\"emotion_intent\":\"不超过 40 字\",\"spatial_relationship\":\"不超过 40 字\",\"camera_must_show\":\"不超过 40 字\",\"performance_scale\":\"必须含克制或夸张，不超过 40 字\"}}]}。必须覆盖全部段落；不得改写原文、时长、资产或戏剧目标。",
+        )
+        try:
+            raw = await llm_client.chat(messages, max_tokens=12000, reasoning_effort="low")
+        except Exception:
+            raw = await llm_client.chat(_messages_without_images(messages), max_tokens=12000, reasoning_effort="low")
+        result = _parse_json_response(raw)
+        statements = result.get("statements", [])
+        if not isinstance(statements, list):
+            raise ValueError("导演阐述返回缺少 statements")
+        by_id = {str(item.get("segment_id", "")): item for item in statements if isinstance(item, dict)}
+        updated = 0
+        skipped: list[str] = []
+        for segment in episode_data.get("segments", []):
+            sid = str(segment.get("segment_id", ""))
+            incoming = by_id.get(sid)
+            if not incoming:
+                skipped.append(sid)
+                continue
+            if segment.get("director_text_edited"):
+                skipped.append(sid)
+                continue
+            fields = incoming.get("director_fields") if isinstance(incoming.get("director_fields"), dict) else {}
+            clean_fields = {key: str(fields.get(key, "")).strip()[:80] for key in ("emotion_intent", "spatial_relationship", "camera_must_show", "performance_scale")}
+            description = str(incoming.get("director_description", "")).strip()[:120]
+            segment["director_fields"] = clean_fields
+            segment["director_description"] = description or compose_director_description(clean_fields)
+            segment["director_generated_by_skill"] = str(session.get("style_skill_id", ""))
+            segment["director_text_edited"] = False
+            updated += 1
+        if not updated:
+            raise ValueError("没有可写入的分段导演阐述；手动编辑的段落会被保留")
+        episode_doc.data = json.dumps(episode_data, ensure_ascii=False)
+        episode_doc.version += 1
+        episode_doc.updated_at = datetime.now().isoformat(timespec="seconds")
+        session["status"] = "completed"
+        _save_directing_session(db, pid, session)
+        job = db.query(Job).filter_by(id=job_id).first()
+        if job:
+            job.status = "success"
+            job.result = json.dumps({"stage": "done", "progress": updated, "total": len(episode_data.get("segments", [])), "count": updated, "skipped": skipped, "message": "分段导演阐述已生成"}, ensure_ascii=False)
+        add_operation_log(db, project_id=pid, action="ai.directing.generate.complete", message="分段导演阐述生成完成", detail={"job_id": job_id, "count": updated, "skipped": skipped})
+        db.commit()
+    except Exception as exc:
+        logger.exception("分段导演阐述生成失败")
+        job = db.query(Job).filter_by(id=job_id).first()
+        if job:
+            job.status = "failed"
+            job.error = str(exc)
+        session_doc = db.query(Document).filter_by(project_id=pid, kind="directing_session").first()
+        if session_doc:
+            session = json.loads(session_doc.data)
+            session["status"] = "discussing"
+            _save_directing_session(db, pid, session)
+        add_operation_log(db, project_id=pid, action="ai.directing.generate.failed", status="failed", message="分段导演阐述生成失败", detail={"job_id": job_id, "error": str(exc)[:300]})
+        db.commit()
+    finally:
+        db.close()
+
+
 @router.post("/projects/{pid}/ai/analyze")
 async def analyze_script(pid: str, db: Session = Depends(get_db)):
     """启动剧本分析 Job。"""
@@ -743,7 +1077,7 @@ async def generate_prompts(pid: str, db: Session = Depends(get_db)):
 @router.post("/projects/{pid}/ai/regenerate-prompt")
 async def regenerate_single_prompt(pid: str, body: dict, db: Session = Depends(get_db)):
     """重新生成单条视频提示词。"""
-    from ..routers.settings import compose_prompt_skill, load_skill_text
+    from ..routers.settings import load_skill_text
 
     segment_id = (body.get("segment_id") or "").strip()
     if not segment_id:
@@ -767,9 +1101,9 @@ async def regenerate_single_prompt(pid: str, body: dict, db: Session = Depends(g
         raise HTTPException(404, f"分段 {segment_id} 不存在")
 
     seg = segments[idx]
-    style_doc = db.query(Document).filter_by(project_id=pid, kind="directing_style").first()
-    style_data = json.loads(style_doc.data) if style_doc else {}
-    skill_text = compose_prompt_skill(load_skill_text(), str(style_data.get("style_skill_id", "")))
+    # 导演 Skill 已在前一步转化为本段导演阐述；这里仅使用 Seedance 主 Skill
+    # 将确认好的导演方案翻译为视频提示词，避免两次叠加造成风格跑偏。
+    skill_text = load_skill_text()
 
     # ── 读取完整剧本原文 ──
     project = db.query(Project).filter_by(id=pid).first()
@@ -1261,7 +1595,7 @@ async def _run_prompt_generation(pid: str, job_id: str, episode_data: dict):
     的开销，又保留单次超时/失败的天然重试边界。
     """
     from ..database import SessionLocal
-    from ..routers.settings import compose_prompt_skill, load_skill_text
+    from ..routers.settings import load_skill_text
 
     db = SessionLocal()
     try:
@@ -1273,9 +1607,8 @@ async def _run_prompt_generation(pid: str, job_id: str, episode_data: dict):
         assets = episode_data.get("assets", [])
         asset_map: dict[str, dict] = {a.get("id", ""): a for a in assets}
 
-        style_doc = db.query(Document).filter_by(project_id=pid, kind="directing_style").first()
-        style_data = json.loads(style_doc.data) if style_doc else {}
-        skill_text = compose_prompt_skill(load_skill_text(), str(style_data.get("style_skill_id", "")))
+        # 导演方法只参与“导演讨论 → 导演阐述”阶段；提示词阶段读取已确认的阐述。
+        skill_text = load_skill_text()
 
         project = db.query(Project).filter_by(id=pid).first()
         full_script = project.script_text if project else ""

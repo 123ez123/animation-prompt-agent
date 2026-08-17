@@ -1,0 +1,76 @@
+"""导演讨论到分段导演阐述的关键边界测试，不调用外部模型。"""
+from __future__ import annotations
+
+import inspect
+import shutil
+from pathlib import Path
+
+from PIL import Image
+
+from backend.app.config import settings
+from backend.app.models import Project
+from backend.app.routers.ai import (
+    _build_directing_reference_message,
+    _directing_asset_errors,
+    _run_prompt_generation,
+)
+
+
+def _episode(path: str = "") -> dict:
+    return {
+        "episode": {"director_overview": "整体保持克制的悬疑感。"},
+        "assets": [{
+            "id": "C01", "type": "character", "name": "林夏", "status": "ready",
+            "path": path, "notes": "短发，黄色雨衣",
+        }],
+        "segments": [{
+            "segment_id": "S01", "duration": 8, "scene": "泵站内 夜",
+            "original_script_text": "林夏推开泵站铁门，停在门口。",
+            "beat_goal": "建立她对陌生空间的戒备", "asset_ids": ["C01"],
+        }],
+    }
+
+
+def test_directing_session_blocks_missing_visual_assets() -> None:
+    data = _episode("")
+    assert _directing_asset_errors(data) == ["C01「林夏」尚未生成或上传参考图"]
+
+
+def test_directing_session_requires_at_least_one_visual_reference() -> None:
+    data = _episode()
+    data["assets"] = [{"id": "V01", "type": "sound", "status": "ready", "path": "/files/test/voice.mp3"}]
+    data["segments"][0]["asset_ids"] = ["V01"]
+    assert _directing_asset_errors(data) == ["当前分段没有可供导演查看的视觉资产，请先关联并生成角色、场景或道具参考图"]
+
+
+def test_directing_discussion_receives_referenced_asset_image() -> None:
+    pid = "unit_directing_discussion"
+    root = Path(settings.data_dir) / "projects" / pid / "assets" / "characters"
+    image_path = root / "C01.png"
+    try:
+        root.mkdir(parents=True, exist_ok=True)
+        Image.new("RGB", (64, 64), "yellow").save(image_path)
+        data = _episode(f"/files/{pid}/assets/characters/C01.png")
+        project = Project(id=pid, name="测试", script_text="林夏进入废弃泵站。")
+        messages = _build_directing_reference_message(
+            pid=pid,
+            project=project,
+            episode_data=data,
+            conversation=[{"role": "user", "content": "希望她先克制，后面再爆发。"}],
+            selected_skill_id="",
+            task="提出需要确认的问题。",
+        )
+        content = messages[1]["content"]
+        text = "\n".join(item.get("text", "") for item in content if item.get("type") == "text")
+        assert any(item.get("type") == "image_url" for item in content)
+        assert "C01《林夏》" in text
+        assert "希望她先克制" in text
+        assert "提出需要确认的问题" in text
+    finally:
+        shutil.rmtree(Path(settings.data_dir) / "projects" / pid, ignore_errors=True)
+
+
+def test_video_prompt_stage_no_longer_applies_directing_skill() -> None:
+    source = inspect.getsource(_run_prompt_generation)
+    assert "compose_prompt_skill" not in source
+    assert "导演方法只参与“导演讨论 → 导演阐述”阶段" in source

@@ -140,6 +140,24 @@ export const generatePrompts = (pid: string) =>
   api.post(`/projects/${pid}/ai/generate-prompts`).then((r) => r.data);
 export const regeneratePrompt = (pid: string, segmentId: string) =>
   api.post(`/projects/${pid}/ai/regenerate-prompt`, { segment_id: segmentId }).then((r) => r.data);
+export interface DirectingSessionMessage {
+  role: "user" | "assistant";
+  content: string;
+  questions?: string[];
+}
+export interface DirectingSession {
+  style_skill_id: string;
+  messages: DirectingSessionMessage[];
+  status: "discussing" | "generating" | "completed" | string;
+}
+export const getDirectingSession = (pid: string) =>
+  api.get(`/projects/${pid}/ai/directing-session`).then((r) => r.data as { data: DirectingSession; version: number });
+export const startDirectingSession = (pid: string, styleSkillId: string, message?: string) =>
+  api.post(`/projects/${pid}/ai/directing-session/start`, { style_skill_id: styleSkillId, message: message || "" }).then((r) => r.data as { session: DirectingSession });
+export const continueDirectingSession = (pid: string, message: string) =>
+  api.post(`/projects/${pid}/ai/directing-session/message`, { message }).then((r) => r.data as { session: DirectingSession });
+export const generateDirectorStatements = (pid: string) =>
+  api.post(`/projects/${pid}/ai/generate-director-statements`).then((r) => r.data as { job_id: string });
 export interface JobItem {
   id: string;
   project_id: string;

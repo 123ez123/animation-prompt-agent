@@ -323,7 +323,7 @@ export default function ArtDirectionPage() {
               }
               style={{ marginBottom: 12, border: "1px solid var(--border-default)", background: "var(--bg-card)" }}
             >
-              <div style={{ display: "grid", gridTemplateColumns: "minmax(0, 1fr) minmax(360px, 480px)", gap: 18 }}>
+              <div className="art-direction-grid">
                 <div style={{ minWidth: 0 }}>
                   <Typography.Text strong>场景剧本片段</Typography.Text>
                   <div style={{ marginTop: 4, maxHeight: 120, overflow: "auto" }}>
@@ -383,8 +383,9 @@ export default function ArtDirectionPage() {
                 <div style={{ minWidth: 0 }}>
                   {isGen ? (
                     <div
+                      className="art-direction-preview"
                       style={{
-                        position: "relative", height: 260, borderRadius: 10, overflow: "hidden",
+                        position: "relative", borderRadius: 10, overflow: "hidden",
                         border: "1px solid var(--border-strong)",
                       }}
                     >
@@ -430,9 +431,10 @@ export default function ArtDirectionPage() {
                       title="点击查看大图"
                     >
                       <img
+                        className="art-direction-preview"
                         src={resolveUrl(anchor.image_path, pid!)}
                         alt={`${group.scene} 定调图`}
-                        style={{ width: "100%", height: 260, objectFit: "cover", display: "block" }}
+                        style={{ width: "100%", objectFit: "cover", display: "block" }}
                       />
                       <div
                         style={{
@@ -451,8 +453,9 @@ export default function ArtDirectionPage() {
                     </div>
                   ) : (
                     <div
+                      className="art-direction-preview"
                       style={{
-                        height: 260, display: "flex", alignItems: "center", justifyContent: "center",
+                        display: "flex", alignItems: "center", justifyContent: "center",
                         border: "1px dashed var(--border-strong)", borderRadius: 10,
                       }}
                     >
@@ -483,7 +486,8 @@ export default function ArtDirectionPage() {
         onCancel={() => setViewerList(null)}
         footer={null}
         centered
-        width="min(960px, 94vw)"
+        width="min(1500px, 96vw)"
+        styles={{ body: { padding: 8 } }}
         title={currentViewer?.title || ""}
       >
         {currentViewer && (
@@ -491,7 +495,7 @@ export default function ArtDirectionPage() {
             <img
               src={currentViewer.src}
               alt={currentViewer.title}
-              style={{ maxWidth: "100%", maxHeight: "70vh", borderRadius: 8, objectFit: "contain" }}
+              style={{ maxWidth: "100%", maxHeight: "84vh", borderRadius: 8, objectFit: "contain" }}
             />
             {viewerList && viewerList.length > 1 && (
               <div style={{ display: "flex", justifyContent: "center", alignItems: "center", gap: 16, marginTop: 14 }}>

@@ -3,6 +3,7 @@ import { Handle, Position, useReactFlow, type NodeProps } from "@xyflow/react";
 import { Button, Modal, Space, Spin, Tag, Tooltip } from "antd";
 import { PictureOutlined, CaretDownOutlined, CaretRightOutlined, EditOutlined, HistoryOutlined, StarFilled } from "@ant-design/icons";
 import { collectInputImages, type InputImage } from "../../utils/canvasUtils";
+import { canvasPreviewUrl } from "../../api/utils";
 
 interface StoryboardNodeData {
   segmentId: string;
@@ -160,8 +161,6 @@ function StoryboardNode({ data, selected, id }: NodeProps) {
         border: selected ? "1.5px solid #70a7ff" : "1.5px solid rgba(30,41,59,0.7)",
         borderRadius: 12,
         fontSize: 13,
-        backdropFilter: "blur(12px)",
-        WebkitBackdropFilter: "blur(12px)",
         boxShadow: selected
           ? "0 0 0 1px rgba(112,167,255,0.25), 0 8px 32px rgba(0,0,0,0.5), inset 0 1px 0 rgba(255,255,255,0.03)"
           : "0 4px 16px rgba(0,0,0,0.4), inset 0 1px 0 rgba(255,255,255,0.02)",
@@ -319,7 +318,7 @@ function StoryboardNode({ data, selected, id }: NodeProps) {
         ) : imageUrl ? (
           <>
             <img
-              src={imageUrl}
+              src={canvasPreviewUrl(imageUrl, 640)}
               alt={segmentId}
               style={{
                 width: "100%",

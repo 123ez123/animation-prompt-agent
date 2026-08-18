@@ -33,15 +33,6 @@ function GradientEdge({
   });
 
   // Shifted paths for glow layers
-  const [glowPath] = getBezierPath({
-    sourceX,
-    sourceY: sourceY + 1,
-    sourcePosition,
-    targetX,
-    targetY: targetY + 1,
-    targetPosition,
-  });
-
   return (
     <>
       {/* ── SVG defs ── */}
@@ -58,33 +49,9 @@ function GradientEdge({
           <stop offset="50%" stopColor="#a78bfa" />
           <stop offset="100%" stopColor="#60a5fa" />
         </linearGradient>
-        <filter
-          id={`edge-glow-${id}`}
-          x="-50%"
-          y="-50%"
-          width="200%"
-          height="200%"
-        >
-          <feGaussianBlur in="SourceGraphic" stdDeviation={selected ? 4 : 2} result="blur" />
-          <feMerge>
-            <feMergeNode in="blur" />
-            <feMergeNode in="blur" />
-            <feMergeNode in="SourceGraphic" />
-          </feMerge>
-        </filter>
       </defs>
 
       {/* ── Outer glow ── */}
-      <path
-        d={glowPath}
-        fill="none"
-        stroke={`url(#edge-grad-${id})`}
-        strokeWidth={selected || highlighted ? 9 : 5}
-        strokeOpacity={dimmed ? 0.04 : selected || highlighted ? 0.38 : 0.25}
-        filter={`url(#edge-glow-${id})`}
-        style={{ pointerEvents: "none" }}
-      />
-
       {/* ── Core edge ── */}
       <BaseEdge
         id={id}
@@ -94,8 +61,7 @@ function GradientEdge({
           stroke: `url(#edge-grad-${id})`,
           strokeWidth: selected || highlighted ? 3 : 1.8,
           opacity: dimmed ? 0.16 : 1,
-          filter: selected || highlighted ? `url(#edge-glow-${id})` : undefined,
-          transition: "stroke-width 0.15s, filter 0.15s",
+          transition: "stroke-width 0.15s, opacity 0.15s",
         }}
         markerEnd={markerEnd}
       />

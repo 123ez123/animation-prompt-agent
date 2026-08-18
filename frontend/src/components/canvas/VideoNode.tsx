@@ -128,8 +128,6 @@ function VideoNode({ data, selected, id }: NodeProps) {
           : "1.5px solid rgba(167,139,250,0.35)",
         borderRadius: 12,
         fontSize: 13,
-        backdropFilter: "blur(12px)",
-        WebkitBackdropFilter: "blur(12px)",
         boxShadow: selected
           ? "0 0 0 1px rgba(167,139,250,0.25), 0 8px 32px rgba(0,0,0,0.5)"
           : "0 4px 16px rgba(0,0,0,0.4)",

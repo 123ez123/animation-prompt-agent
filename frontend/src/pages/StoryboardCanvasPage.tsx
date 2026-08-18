@@ -925,6 +925,9 @@ function InnerCanvas({
   // ── Node/edge changes with auto-save + magnetic snap ──
   const onNodesChange = useCallback(
     (changes: NodeChange[]) => {
+      const isActiveDrag = changes.some(
+        (change) => change.type === "position" && change.dragging,
+      );
       setNodes((nds) => {
         // Apply magnetic snap to position changes
         const snapped = changes.map((ch) => {
@@ -970,8 +973,10 @@ function InnerCanvas({
           return ch;
         });
         const next = applyNodeChanges(snapped, nds);
-        onLayoutChange(next, edges, false); // don't snapshot during drag
-        if (pid) debouncedSave(pid, next, edges, saveTimerRef);
+        if (!isActiveDrag) {
+          onLayoutChange(next, edges, false);
+          if (pid) debouncedSave(pid, next, edges, saveTimerRef);
+        }
         return next;
       });
     },
@@ -1259,9 +1264,12 @@ function InnerCanvas({
   const handleNodeDragStop = useCallback(
     (_e: any, node: Node) => {
       // ── History snapshot on drag end ──
-      snapshotHistory();
-
-      if (!altCloneRef.current) return;
+      if (!altCloneRef.current) {
+        onLayoutChange(nodes, edges, false);
+        snapshotHistory(nodes, edges);
+        if (pid) debouncedSave(pid, nodes, edges, saveTimerRef);
+        return;
+      }
       const original = altCloneRef.current;
       altCloneRef.current = null;
       // Create clone at original position (the dragged node stayed there via Alt key)
@@ -1280,58 +1288,84 @@ function InnerCanvas({
       };
       setNodes((nds) => {
         const updated = [...nds, cloned];
-        onLayoutChange(updated, edges);
+        onLayoutChange(updated, edges, false);
+        snapshotHistory(updated, edges);
         if (pid) debouncedSave(pid, updated, edges, saveTimerRef);
         return updated;
       });
     },
-    [edges, pid, onLayoutChange, saveTimerRef, setNodes, snapshotHistory],
+    [nodes, edges, pid, onLayoutChange, saveTimerRef, setNodes, snapshotHistory],
   );
 
   // ── Inject stable callbacks + rendering flag into node data ──
   // NOTE: connectedImages and onPromptChange are computed inside StoryboardNode
   // (via useReactFlow + window events) to avoid O(N×E) work on every drag frame.
+  const injectedNodeCacheRef = useRef(new Map<string, {
+    source: Node;
+    sourceData: Node["data"];
+    result: Node;
+    injectedData: Node["data"];
+    onRender: typeof onRender;
+    onGenerateVideo: typeof onGenerateVideo;
+    onImageClick: typeof handleImageClick;
+    busy: boolean;
+  }>());
   const nodesWithCallbacks = useMemo(
-    () =>
-      nodes.map((n) => {
+    () => {
+      const activeIds = new Set(nodes.map((node) => node.id));
+      for (const id of injectedNodeCacheRef.current.keys()) {
+        if (!activeIds.has(id)) injectedNodeCacheRef.current.delete(id);
+      }
+      return nodes.map((n) => {
+        const busy = renderingJobs.has(n.id);
+        const cached = injectedNodeCacheRef.current.get(n.id);
+        const cacheMatches = cached
+          && cached.sourceData === n.data
+          && cached.onRender === onRender
+          && cached.onGenerateVideo === onGenerateVideo
+          && cached.onImageClick === handleImageClick
+          && cached.busy === busy;
+        if (cacheMatches && cached.source === n) return cached.result;
+
+        let injectedData = cacheMatches ? cached.injectedData : n.data;
         if (n.type === "storyboardNode") {
-          return {
-            ...n,
-            data: {
+          if (!cacheMatches) injectedData = {
               ...(n.data as Record<string, unknown>),
               onRender,
-              isRendering: renderingJobs.has(n.id),
+              isRendering: busy,
               onImageClick: handleImageClick,
-            },
           };
-        }
-        if (n.type === "videoNode") {
-          return {
-            ...n,
-            data: {
+        } else if (n.type === "videoNode") {
+          if (!cacheMatches) injectedData = {
               ...(n.data as Record<string, unknown>),
               _nodeId: n.id,
               onGenerateVideo,
-              isGenerating: renderingJobs.has(n.id),
-            },
+              isGenerating: busy,
           };
-        }
-        if (n.type === "exportImageNode") {
-          return {
-            ...n,
-            data: {
+        } else if (n.type === "exportImageNode") {
+          if (!cacheMatches) injectedData = {
               ...(n.data as Record<string, unknown>),
               onImageClick: handleImageClick,
-            },
           };
         }
-        return n;
-      }),
+        const result = injectedData === n.data ? n : { ...n, data: injectedData };
+        injectedNodeCacheRef.current.set(n.id, {
+          source: n, sourceData: n.data, result, injectedData,
+          onRender, onGenerateVideo, onImageClick: handleImageClick, busy,
+        });
+        return result;
+      });
+    },
     [nodes, onRender, onGenerateVideo, renderingJobs, handleImageClick],
   );
+  const edgeNodeContextKey = nodes
+    .map((node) => `${node.id}:${node.type}:${node.selected ? 1 : 0}:${String((node.data as any)?.kind || "")}`)
+    .join("|");
   const edgesWithLabels = useMemo(
     () => enrichEdgesWithReferenceLabels(edges, nodes),
-    [edges, nodes],
+    // Node positions do not affect labels; avoid rebuilding all 237 edge objects while dragging.
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+    [edges, edgeNodeContextKey],
   );
 
   // ── Context menu items ──
@@ -1709,7 +1743,8 @@ function InnerCanvas({
         deleteKeyCode={isLocked ? null : ["Backspace", "Delete"]}
         multiSelectionKeyCode="Shift"
         selectionOnDrag={!isLocked && !panMode}
-        panOnScroll
+        panOnScroll={false}
+        zoomOnScroll
         panOnDrag={panMode ? true : [1]}  // 手形模式可左键拖动画布；编辑模式保留中键平移。
         minZoom={0.08}
         maxZoom={3}

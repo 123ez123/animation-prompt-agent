@@ -176,7 +176,7 @@ export default function ScriptAnalysisPage() {
   ];
 
   return (
-    <div className="page-enter" style={{ maxWidth: 1200, margin: "0 auto" }}>
+    <div className="page-enter workspace-page">
       <PageHeader
         icon={<FileTextOutlined />}
         title={project.name + " · 剧本分析"}

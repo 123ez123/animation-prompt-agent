@@ -9,6 +9,7 @@ import secrets
 import threading
 import time
 import base64
+import hashlib
 from datetime import datetime
 from io import BytesIO
 from pathlib import Path
@@ -1414,11 +1415,30 @@ async def _run_batch_generate(pid: str, job_id: str):
 
 
 @router.get("/files/{project_id}/{relative_path:path}")
-def serve_file(project_id: str, relative_path: str):
+def serve_file(project_id: str, relative_path: str, thumb: int | None = None):
     path = safe_file_path(project_id, relative_path)
     if not path:
         raise HTTPException(404, "文件不存在")
     from fastapi.responses import FileResponse
+    if thumb and path.suffix.lower() in ALLOWED_IMAGE_EXTENSIONS:
+        size = max(128, min(int(thumb), 1024))
+        cache_dir = project_data_dir(project_id) / ".thumbnails"
+        cache_dir.mkdir(parents=True, exist_ok=True)
+        cache_key = hashlib.sha1(
+            f"{path.resolve()}:{path.stat().st_mtime_ns}:{size}".encode("utf-8")
+        ).hexdigest()
+        cached = cache_dir / f"{cache_key}.webp"
+        if not cached.exists():
+            with Image.open(path) as image:
+                image.thumbnail((size, size), Image.Resampling.LANCZOS)
+                if image.mode not in ("RGB", "RGBA"):
+                    image = image.convert("RGBA" if "transparency" in image.info else "RGB")
+                image.save(cached, "WEBP", quality=78, method=4)
+        return FileResponse(
+            cached,
+            media_type="image/webp",
+            headers={"Cache-Control": "public, max-age=31536000, immutable"},
+        )
     return FileResponse(path)
 
 

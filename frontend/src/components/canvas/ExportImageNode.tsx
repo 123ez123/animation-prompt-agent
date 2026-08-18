@@ -1,4 +1,5 @@
 import { memo, useState, useCallback } from "react";
+import { canvasPreviewUrl } from "../../api/utils";
 import { Handle, Position, type NodeProps } from "@xyflow/react";
 import { PictureOutlined } from "@ant-design/icons";
 
@@ -67,8 +68,6 @@ function ExportImageNode({ data, selected }: NodeProps) {
           : "1.5px solid rgba(74,222,128,0.3)",
         borderRadius: 10,
         fontSize: 12,
-        backdropFilter: "blur(12px)",
-        WebkitBackdropFilter: "blur(12px)",
         boxShadow: selected
           ? "0 0 0 1px rgba(74,222,128,0.25), 0 6px 22px rgba(0,0,0,0.5)"
           : "0 3px 12px rgba(0,0,0,0.35)",
@@ -172,7 +171,7 @@ function ExportImageNode({ data, selected }: NodeProps) {
         {hasImage ? (
           <>
             <img
-              src={imageUrl}
+              src={canvasPreviewUrl(imageUrl, 640)}
               alt={`result-${sourceNodeId}`}
               style={{ width: "100%", height: "100%", objectFit: "cover" }}
               onError={handleImgError}

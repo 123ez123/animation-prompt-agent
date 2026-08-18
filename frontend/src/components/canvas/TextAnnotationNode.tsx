@@ -47,8 +47,6 @@ function TextAnnotationNode({ data, selected }: NodeProps) {
           : "1.5px solid rgba(244,165,77,0.35)",
         borderRadius: 10,
         fontSize: 12,
-        backdropFilter: "blur(12px)",
-        WebkitBackdropFilter: "blur(12px)",
         boxShadow: selected
           ? "0 0 0 1px rgba(244,165,77,0.25), 0 6px 24px rgba(0,0,0,0.5)"
           : "0 3px 12px rgba(0,0,0,0.35)",

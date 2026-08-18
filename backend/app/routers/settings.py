@@ -18,6 +18,14 @@ DIRECTING_SKILLS_FILE = settings.data_dir / "directing_skills.json"
 VIDEO_PROMPT_SKILLS_FILE = settings.data_dir / "video_prompt_skills.json"
 ART_DIRECTION_SKILLS_FILE = settings.data_dir / "art_direction_skills.json"
 
+
+def _resolve_secret_value(new_value: str, saved_value: str, env_value: str) -> str:
+    """设置页未挂载的标签会提交空值；空值和脱敏值都必须保留原密钥。"""
+    value = str(new_value or "").strip()
+    if not value or "****" in value:
+        return str(saved_value or env_value or "")
+    return new_value
+
 _BUILTIN_SKILL = Path(__file__).resolve().parents[3] / "prompts" / "prompt_skill.md"
 
 # 旧的主 Seedance Skill 继续作为“动画制作”默认值，确保已有项目不受影响。
@@ -285,9 +293,7 @@ def update_settings(body: AppSettings) -> AppSettings:
     saved = _load_from_file()
 
     def resolve(new_val: str, saved_key: str, env_val: str) -> str:
-        if new_val and "****" in new_val:
-            return saved.get(saved_key, "") or env_val
-        return new_val
+        return _resolve_secret_value(new_val, saved.get(saved_key, ""), env_val)
 
     data = {
         "llm_api_key": resolve(body.llm_api_key, "llm_api_key", settings.llm_api_key),

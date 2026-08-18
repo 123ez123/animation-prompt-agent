@@ -16,3 +16,10 @@ export function resolveUrl(pathOrUrl: string | undefined | null, pid: string): s
   }
   return `/files/${pid}/${pathOrUrl}`;
 }
+
+/** Load a compact canvas preview while keeping the original URL for the full-screen viewer. */
+export function canvasPreviewUrl(url: string | undefined | null, size = 640): string {
+  if (!url || !url.startsWith("/files/")) return url || "";
+  const separator = url.includes("?") ? "&" : "?";
+  return `${url}${separator}thumb=${size}`;
+}

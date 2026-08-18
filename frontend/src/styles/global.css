@@ -197,8 +197,28 @@ html, body, #root {
 /* 商业工作台基础样式：降低厚重边框，让页面更像稳定的生产平台。 */
 .workspace-page {
   width: 100%;
-  max-width: 1200px;
+  max-width: 1680px;
   margin: 0 auto;
+}
+
+.art-direction-grid {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) minmax(520px, 720px);
+  gap: 18px;
+}
+
+.art-direction-preview {
+  height: clamp(320px, 30vw, 420px);
+}
+
+@media (max-width: 1100px) {
+  .art-direction-grid {
+    grid-template-columns: minmax(0, 1fr);
+  }
+
+  .art-direction-preview {
+    height: clamp(280px, 52vw, 400px);
+  }
 }
 
 .workspace-panel {

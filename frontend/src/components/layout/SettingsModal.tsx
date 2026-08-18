@@ -79,6 +79,8 @@ const IMAGE_MODEL_PRESETS = [
 
 export default function SettingsModal({ open, onClose, initialTab = "basic" }: Props) {
   const [form] = Form.useForm<AppSettings>();
+  const selectedTextImageEndpoint = Form.useWatch("image_endpoint", form);
+  const selectedImageToImageEndpoint = Form.useWatch("image_to_image_endpoint", form);
   const [loading, setLoading] = useState(false);
   const [fetching, setFetching] = useState(false);
   const [status, setStatus] = useState<{
@@ -140,7 +142,13 @@ export default function SettingsModal({ open, onClose, initialTab = "basic" }: P
 
   const apiKeyField = (name: SettingKey, label: string, placeholder: string) => (
     <Form.Item label={label} name={name}>
-      <Input.Password placeholder={placeholder} visibilityToggle />
+      <Input.Password
+        placeholder={placeholder}
+        visibilityToggle
+        autoComplete="new-password"
+        data-form-type="other"
+        data-lpignore="true"
+      />
     </Form.Item>
   );
 
@@ -316,18 +324,16 @@ export default function SettingsModal({ open, onClose, initialTab = "basic" }: P
       </Form.Item>
       <Form.Item label="图片模型预设">
         <Select
+          value={IMAGE_MODEL_PRESETS.find((preset) =>
+            preset.textEndpoint === selectedTextImageEndpoint
+            && preset.imageEndpoint === selectedImageToImageEndpoint
+          )?.value}
           placeholder="选择一个预设后，会自动填入文生图/图生图端点"
           options={IMAGE_MODEL_PRESETS.map((preset) => ({
             value: preset.value,
-            label: (
-              <div>
-                <div style={{ color: "#dbeafe", fontSize: 13 }}>{preset.label}</div>
-                <div style={{ color: "#64748b", fontSize: 11 }}>{preset.hint}</div>
-              </div>
-            ),
+            label: preset.label,
           }))}
           onChange={applyImagePreset}
-          optionLabelProp="label"
         />
       </Form.Item>
       <Form.Item label="文生图端点" name="image_endpoint">

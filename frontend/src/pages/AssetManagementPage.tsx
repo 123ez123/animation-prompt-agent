@@ -367,6 +367,34 @@ export default function AssetManagementPage() {
     });
   }, [assets, pollAssetJob]);
 
+  // 生成任务可能在用户离开页面后继续执行。重新进入页面时，本地只知道聚合 job id，
+  // 不能从聚合 job 的结果里获得每张已完成图片，因此在仍有生成中资产时增量同步资产列表。
+  // 这样单张图片一完成就立即出现在卡片上，无需等待整批结束或手动刷新网址。
+  const hasGeneratingAssets = assets.some((asset) => isAssetGenerating(asset));
+  useEffect(() => {
+    if (!pid || !hasGeneratingAssets) return;
+    let disposed = false;
+    let syncing = false;
+    const syncAssets = async () => {
+      if (syncing) return;
+      syncing = true;
+      try {
+        const latestAssets = await listAssets(pid);
+        if (!disposed) setAssets(latestAssets);
+      } catch {
+        // 短暂网络失败留给下一轮同步，不打断正在进行的生成任务。
+      } finally {
+        syncing = false;
+      }
+    };
+    const timer = setInterval(syncAssets, 3000);
+    void syncAssets();
+    return () => {
+      disposed = true;
+      clearInterval(timer);
+    };
+  }, [hasGeneratingAssets, pid]);
+
   useEffect(() => {
     return () => {
       Object.values(assetJobTimers.current).forEach((timer) => clearInterval(timer));

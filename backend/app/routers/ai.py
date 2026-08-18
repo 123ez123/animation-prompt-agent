@@ -24,6 +24,7 @@ from ..validators import compose_director_description
 from ..services.asset_library import (
     collect_reusable_assets,
     merge_assets_with_reuse,
+    normalize_asset_name,
     project_series_id,
     reusable_assets_summary,
     save_assets_to_series_library,
@@ -33,6 +34,9 @@ from ..services.operation_logs import add_operation_log
 logger = logging.getLogger(__name__)
 
 router = APIRouter(prefix="/api", tags=["ai"])
+
+ANALYSIS_LONG_SCRIPT_THRESHOLD = 3000
+ANALYSIS_BATCH_CHAR_LIMIT = 2000
 
 # 视频提示词的事实裁决规则。它必须同时进入批量和单条重生成功能，
 # 否则同一个项目第一次生成与之后修订的行为会不一致。
@@ -66,6 +70,174 @@ _ART_ANCHOR_INSTRUCTION = """\
 
 def _pid() -> str:
     return f"job_{secrets.token_hex(6)}"
+
+
+def _split_script_for_analysis(text: str, limit: int = ANALYSIS_BATCH_CHAR_LIMIT) -> list[str]:
+    """按自然行边界拆分长剧本，并保证拼接后与原文逐字一致。"""
+    if limit <= 0 or len(text) <= ANALYSIS_LONG_SCRIPT_THRESHOLD:
+        return [text]
+
+    chunks: list[str] = []
+    buffer = ""
+    for line in text.splitlines(keepends=True):
+        if buffer and len(buffer) + len(line) > limit:
+            chunks.append(buffer)
+            buffer = ""
+        if len(line) <= limit:
+            buffer += line
+            continue
+
+        # 极端情况下单行本身超过阈值，按句号等自然标点继续拆，仍不丢字符。
+        pieces = max(2, math.ceil(len(line) / limit))
+        for part in _split_text_by_natural_units(line, pieces):
+            if buffer and len(buffer) + len(part) > limit:
+                chunks.append(buffer)
+                buffer = ""
+            if len(part) > limit:
+                for start in range(0, len(part), limit):
+                    fragment = part[start:start + limit]
+                    if buffer:
+                        chunks.append(buffer)
+                        buffer = ""
+                    chunks.append(fragment)
+            else:
+                buffer += part
+    if buffer:
+        chunks.append(buffer)
+
+    if "".join(chunks) != text:
+        raise ValueError("长剧本分批失败：分批文本与原剧本不一致")
+    return chunks
+
+
+def _clean_analysis_json(raw: str) -> dict:
+    text = raw.strip()
+    if text.startswith("```"):
+        lines = text.split("\n")
+        text = "\n".join(lines[1:]) if len(lines) > 1 else text
+    if text.endswith("```"):
+        text = text.rsplit("```", 1)[0]
+    return json.loads(text)
+
+
+def _restore_batch_original_text(parsed: dict, source_text: str) -> None:
+    """用本地原文重新锚定模型分段，消除模型漏抄或轻微改写造成的字符损失。"""
+    segments = list(parsed.get("segments", []))
+    if not segments:
+        raise ValueError("模型未返回任何分段")
+    if len(segments) == 1:
+        segments[0]["original_script_text"] = source_text
+        return
+
+    cursor = 0
+    restored: list[str] = []
+    exact_alignment = True
+    for segment in segments[:-1]:
+        returned = str(segment.get("original_script_text", ""))
+        position = source_text.find(returned, cursor) if returned else -1
+        if position < cursor:
+            exact_alignment = False
+            break
+        end = position + len(returned)
+        restored.append(source_text[cursor:end])
+        cursor = end
+    if exact_alignment and cursor < len(source_text):
+        restored.append(source_text[cursor:])
+    else:
+        restored = _split_text_by_natural_units(source_text, len(segments))
+        if len(restored) != len(segments):
+            restored = []
+            for index in range(len(segments)):
+                start = round(len(source_text) * index / len(segments))
+                end = round(len(source_text) * (index + 1) / len(segments))
+                restored.append(source_text[start:end])
+
+    for segment, original in zip(segments, restored):
+        segment["original_script_text"] = original
+    if "".join(restored) != source_text:
+        raise ValueError("本地原文重新锚定失败")
+
+
+def _analysis_asset_key(asset: dict, base_id: str = "") -> tuple[str, str, str, str]:
+    asset_type = str(asset.get("type", "")).strip()
+    name = normalize_asset_name(str(asset.get("name", "")))
+    state = re.sub(r"\s+", "", str(asset.get("state_name", "")).strip().lower())
+    return asset_type, name, state, base_id
+
+
+def _merge_analysis_batches(results: list[dict], original_script: str) -> dict:
+    """合并分批结果，去重资产、消除批次内 ID 撞号并统一分段顺序。"""
+    assets: list[dict] = []
+    segments: list[dict] = []
+    asset_by_key: dict[tuple[str, str, str, str], str] = {}
+    used_ids: set[str] = set()
+    overviews: list[str] = []
+
+    for batch_no, result in enumerate(results, start=1):
+        overview = str(result.get("overview", "")).strip()
+        if overview:
+            overviews.append(overview)
+        local_assets = list(result.get("assets", []))
+        id_map: dict[str, str] = {}
+
+        # 先处理基础资产，确保状态资产和音色资产能绑定到统一主资产。
+        ordered_assets = sorted(
+            local_assets,
+            key=lambda a: (
+                2 if (a.get("state_variant") or a.get("base_asset_id"))
+                else 1 if str(a.get("type")) == "sound"
+                else 0
+            ),
+        )
+        for source in ordered_assets:
+            asset = dict(source)
+            old_id = str(asset.get("id", "")).strip() or f"A{len(assets) + 1:02d}"
+            base_id = id_map.get(str(asset.get("base_asset_id", "")).strip(), str(asset.get("base_asset_id", "")).strip())
+            character_id = id_map.get(str(asset.get("character_asset_id", "")).strip(), str(asset.get("character_asset_id", "")).strip())
+            if base_id:
+                asset["base_asset_id"] = base_id
+            if character_id:
+                asset["character_asset_id"] = character_id
+            key_base = base_id or (character_id if str(asset.get("type")) == "sound" else "")
+            key = _analysis_asset_key(asset, key_base)
+            existing_id = asset_by_key.get(key) if key[1] else None
+            if existing_id:
+                id_map[old_id] = existing_id
+                continue
+
+            new_id = old_id
+            if new_id in used_ids:
+                new_id = f"{old_id}_B{batch_no}"
+                suffix = 2
+                while new_id in used_ids:
+                    new_id = f"{old_id}_B{batch_no}_{suffix}"
+                    suffix += 1
+            asset["id"] = new_id
+            id_map[old_id] = new_id
+            used_ids.add(new_id)
+            if key[1]:
+                asset_by_key[key] = new_id
+            assets.append(asset)
+
+        for source in result.get("segments", []):
+            segment = dict(source)
+            segment["asset_ids"] = list(dict.fromkeys(
+                id_map.get(str(asset_id), str(asset_id))
+                for asset_id in segment.get("asset_ids", [])
+            ))
+            segment["order"] = len(segments) + 1
+            segment["segment_id"] = f"S{len(segments) + 1:02d}"
+            segments.append(segment)
+
+    reconstructed = "".join(str(s.get("original_script_text", "")) for s in segments)
+    if reconstructed != original_script:
+        raise ValueError(
+            f"长剧本分批分析原文闭环失败：原文 {len(original_script)} 字，返回 {len(reconstructed)} 字"
+        )
+    overview = "\n".join(overviews)
+    if len(overview) > 500:
+        overview = overview[:500]
+    return {"overview": overview, "assets": assets, "segments": segments}
 
 
 def _project_video_prompt_skill_id(db: Session, pid: str) -> str:
@@ -1487,15 +1659,60 @@ async def _run_analysis(pid: str, job_id: str, script_text: str):
 - 所有状态资产都必须从主资产母图分叉派生，禁止状态套状态；例如 C01_mother -> C01_hospital、C01_mother -> C01_swimsuit、C01_mother -> C01_injured，禁止 C01_wet -> C01_wet_injured 这种连续变体链
 - 分段 asset_ids 只引用当前画面实际状态：普通状态引用主资产，湿身/受伤/战损画面引用对应状态资产，不要同时引用主资产和状态资产造成状态污染
 - original_script_text 必须逐字复制原文，不得修改"""
-        messages = [
-            {"role": "system", "content": f"""你是专业3D动画导演。分析剧本，输出JSON（不要代码块）。
+        system_prompt = f"""你是专业3D动画导演。分析剧本，输出JSON（不要代码块）。
 {compact_rules}
 {reuse_instruction}
-格式: {{"overview":"200-500字总阐述","assets":[{{"id":"C01","type":"character","name":"名","notes":"默认状态描述","state_variant":false,"base_asset_id":"","state_name":"","state_changes":""}},{{"id":"V01","type":"sound","name":"名 音色","notes":"角色音色资产，用于该角色所有对白和可听表演","status":"","path":"","sound_kind":"voice","character_asset_id":"C01","voice_profile":"清亮但克制的少女声线，中速，情绪爆发时略带气声","sample_text":"你把杯子推过来。"}},{{"id":"C01_wet","type":"character","name":"名 湿身状态","notes":"同一身份、脸型、体型比例和服装基础结构，只增加湿发、湿衣和水痕","state_variant":true,"base_asset_id":"C01","state_name":"湿身","state_changes":"头发湿贴、衣服吸水变深、皮肤有水珠"}}],"segments":[{{"segment_id":"S01","order":1,"duration":30,"scene":"场景 内/外 日/夜","original_script_text":"原文逐字","beat_goal":"状态变化","starting_state":"起始","ending_beat":"落点","timing_breakdown":{{"dialogue_sec":0,"pause_reaction_sec":0,"action_sec":0,"camera_transition_sec":0,"safety_buffer_sec":0}},"timing_method":"依据","timing_confidence":"medium","director_description":"","director_fields":{{}},"asset_ids":["C01","V01"],"forced_split":false,"split_reason":""}}]}}"""},
-            {"role": "user", "content": script_text},
-        ]
+格式: {{"overview":"200-500字总阐述","assets":[{{"id":"C01","type":"character","name":"名","notes":"默认状态描述","state_variant":false,"base_asset_id":"","state_name":"","state_changes":""}},{{"id":"V01","type":"sound","name":"名 音色","notes":"角色音色资产，用于该角色所有对白和可听表演","status":"","path":"","sound_kind":"voice","character_asset_id":"C01","voice_profile":"清亮但克制的少女声线，中速，情绪爆发时略带气声","sample_text":"你把杯子推过来。"}},{{"id":"C01_wet","type":"character","name":"名 湿身状态","notes":"同一身份、脸型、体型比例和服装基础结构，只增加湿发、湿衣和水痕","state_variant":true,"base_asset_id":"C01","state_name":"湿身","state_changes":"头发湿贴、衣服吸水变深、皮肤有水珠"}}],"segments":[{{"segment_id":"S01","order":1,"duration":30,"scene":"场景 内/外 日/夜","original_script_text":"原文逐字","beat_goal":"状态变化","starting_state":"起始","ending_beat":"落点","timing_breakdown":{{"dialogue_sec":0,"pause_reaction_sec":0,"action_sec":0,"camera_transition_sec":0,"safety_buffer_sec":0}},"timing_method":"依据","timing_confidence":"medium","director_description":"","director_fields":{{}},"asset_ids":["C01","V01"],"forced_split":false,"split_reason":""}}]}}"""
 
-        result_text = await llm_client.chat(messages, max_tokens=16384, reasoning_effort="low")
+        script_batches = _split_script_for_analysis(script_text)
+        batch_results: list[dict] = []
+        for batch_index, batch_text in enumerate(script_batches, start=1):
+            if _is_job_canceled(db, job_id):
+                return
+            job = db.query(Job).filter_by(id=job_id).first()
+            if job and len(script_batches) > 1:
+                job.result = json.dumps({
+                    "stage": "analyzing",
+                    "message": f"长剧本分批分析中：{batch_index}/{len(script_batches)}",
+                    "batch": batch_index,
+                    "batch_count": len(script_batches),
+                }, ensure_ascii=False)
+                db.commit()
+
+            messages = [
+                {"role": "system", "content": system_prompt},
+                {"role": "user", "content": batch_text},
+            ]
+            last_error: Exception | None = None
+            for attempt in range(2):
+                try:
+                    if attempt:
+                        messages = [
+                            {"role": "system", "content": system_prompt + "\n这是纠错重试：必须返回完整合法 JSON，且所有 original_script_text 拼接后与输入逐字一致。"},
+                            {"role": "user", "content": batch_text},
+                        ]
+                    result_text = await llm_client.chat(messages, max_tokens=16384, reasoning_effort="low")
+                    batch_parsed = _clean_analysis_json(result_text)
+                    returned_text = "".join(
+                        str(segment.get("original_script_text", ""))
+                        for segment in batch_parsed.get("segments", [])
+                    )
+                    if returned_text != batch_text and attempt == 0:
+                        raise ValueError(
+                            f"第 {batch_index} 批原文闭环失败：输入 {len(batch_text)} 字，返回 {len(returned_text)} 字"
+                        )
+                    if returned_text != batch_text:
+                        _restore_batch_original_text(batch_parsed, batch_text)
+                    batch_results.append(batch_parsed)
+                    last_error = None
+                    break
+                except (json.JSONDecodeError, ValueError) as exc:
+                    last_error = exc
+                    logger.warning("长剧本第 %s/%s 批第 %s 次解析失败: %s", batch_index, len(script_batches), attempt + 1, exc)
+            if last_error is not None:
+                raise last_error
+
+        parsed = _merge_analysis_batches(batch_results, script_text)
         if _is_job_canceled(db, job_id):
             return
 
@@ -1505,15 +1722,6 @@ async def _run_analysis(pid: str, job_id: str, script_text: str):
             job.result = json.dumps({"stage": "parsing", "message": "正在解析分析结果..."}, ensure_ascii=False)
         db.commit()
 
-        # 清理可能的 markdown 代码块
-        result_text = result_text.strip()
-        if result_text.startswith("```"):
-            lines = result_text.split("\n")
-            result_text = "\n".join(lines[1:]) if len(lines) > 1 else result_text
-        if result_text.endswith("```"):
-            result_text = result_text.rsplit("```", 1)[0]
-
-        parsed = json.loads(result_text)
         _ensure_context_state_assets(parsed)
         _normalize_state_asset_bases(parsed.get("assets", []))
         parsed["segments"] = _enforce_segment_duration_limit(parsed.get("segments", []), hard_max)

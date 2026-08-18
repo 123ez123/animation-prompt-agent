@@ -1,6 +1,7 @@
 import { memo, useEffect, useState } from "react";
 import { Handle, Position, type NodeProps } from "@xyflow/react";
 import { AudioOutlined, FileImageOutlined } from "@ant-design/icons";
+import { canvasPreviewUrl } from "../../api/utils";
 
 interface AssetNodeData {
   assetId: string;
@@ -51,8 +52,6 @@ function AssetNode({ data, selected }: NodeProps) {
           : `1px solid rgba(167,139,250,0.25)`,
         borderRadius: isSound ? 8 : 10,
         fontSize: 12,
-        backdropFilter: "blur(12px)",
-        WebkitBackdropFilter: "blur(12px)",
         boxShadow: selected
           ? `0 0 0 1px ${cfg.color}22, 0 6px 22px rgba(0,0,0,0.5)`
           : "0 3px 12px rgba(0,0,0,0.35)",
@@ -114,7 +113,7 @@ function AssetNode({ data, selected }: NodeProps) {
           </div>
         ) : showImage ? (
           <img
-            src={imageUrl}
+            src={canvasPreviewUrl(imageUrl, 384)}
             alt={name}
             style={{ width: "100%", height: "100%", objectFit: "cover" }}
             onLoad={(event) => {

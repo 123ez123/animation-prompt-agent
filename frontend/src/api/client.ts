@@ -99,6 +99,8 @@ export const markAssetNone = (pid: string, aid: string) =>
   api.post(`/projects/${pid}/assets/${aid}/none`).then((r) => r.data);
 export const restoreAssetFromNone = (pid: string, aid: string) =>
   api.post(`/projects/${pid}/assets/${aid}/restore`).then((r) => r.data);
+export const selectAssetVersion = (pid: string, aid: string, path: string) =>
+  api.post(`/projects/${pid}/assets/${aid}/select-version`, { path }).then((r) => r.data);
 export const generateAssetImage = (pid: string, aid: string, prompt?: string) =>
   api.post(`/projects/${pid}/assets/${aid}/generate`, prompt ? { prompt } : {}).then((r) => r.data);
 export const generateAssetImageJob = (pid: string, aid: string, prompt?: string) =>
@@ -118,6 +120,24 @@ export const generateAssetVoiceDesignJob = (
   aid: string,
   body?: { prompt?: string; preview_text?: string }
 ) => api.post(`/projects/${pid}/assets/${aid}/voice-design-job`, body || {}).then((r) => r.data);
+
+// ── AI 音乐 ──
+export const getMusicProject = (pid: string) =>
+  api.get(`/projects/${pid}/music`).then((r) => r.data);
+export const saveMusicProject = (pid: string, data: unknown) =>
+  api.put(`/projects/${pid}/music`, { data }).then((r) => r.data);
+export const analyzeMusicProject = (pid: string) =>
+  api.post(`/projects/${pid}/music/analyze`).then((r) => r.data);
+export const composeMusicPrompt = (pid: string, body: unknown) =>
+  api.post(`/projects/${pid}/music/compose`, body).then((r) => r.data);
+export const composeAllMusicPrompts = (pid: string) =>
+  api.post(`/projects/${pid}/music/compose-all`).then((r) => r.data);
+export const generateMusicProject = (pid: string, body: {
+  title: string; styles: string; lyrics: string; vocal_mode: string;
+  groups: number; batch_mode?: "same" | "explore"; prompt_version_id?: string; cue_id?: string; user_requirements?: Record<string, string>;
+}) => api.post(`/projects/${pid}/music/generate`, body).then((r) => r.data);
+export const generateAllMusicProject = (pid: string, body: { cues: Array<Record<string, unknown>>; groups: number }) =>
+  api.post(`/projects/${pid}/music/generate-all`, body).then((r) => r.data);
 export const createAsset = (
   pid: string,
   body: {

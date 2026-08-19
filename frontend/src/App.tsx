@@ -9,6 +9,7 @@ import AssetManagementPage from "./pages/AssetManagementPage";
 import ArtDirectionPage from "./pages/ArtDirectionPage";
 import PromptGenerationPage from "./pages/PromptGenerationPage";
 import StoryboardCanvasPage from "./pages/StoryboardCanvasPage";
+import MusicGenerationPage from "./pages/MusicGenerationPage";
 import SkillEditorPage from "./pages/SkillEditorPage";
 import DirectingSkillLibraryPage from "./pages/DirectingSkillLibraryPage";
 
@@ -25,6 +26,7 @@ export default function App() {
           <Route path="/projects/:pid/art-direction" element={<ArtDirectionPage />} />
           <Route path="/projects/:pid/prompts" element={<PromptGenerationPage />} />
           <Route path="/projects/:pid/storyboard" element={<StoryboardCanvasPage />} />
+          <Route path="/projects/:pid/music" element={<MusicGenerationPage />} />
           <Route path="/skill-editor" element={<SkillEditorPage />} />
           <Route path="/directing-skills" element={<DirectingSkillLibraryPage />} />
         </Route>

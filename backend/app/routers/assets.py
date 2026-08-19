@@ -250,7 +250,13 @@ def _soften_image_safety_terms(prompt: str) -> str:
 def _is_mechanical_or_nonhuman_character(asset: dict) -> bool:
     """判断角色是否不适合使用“正面身体去头”的人类角色版式。"""
     text = f"{asset.get('id', '')} {asset.get('name', '')} {asset.get('notes', '')}"
-    return bool(re.search(r"机器人|机甲|机械|履带|无人机|载具|动物|怪物|球形|传感器|外壳", text))
+    return bool(re.search(r"机器人|机甲|机械|履带|无人机|载具|战车|赛车|摩托|车辆|车身|车体|轮胎|动物|怪物|球形|传感器|外壳", text))
+
+
+def _is_vehicle_character(asset: dict) -> bool:
+    """识别会说话但外形仍是纯载具的角色，避免生成为骑手或人形机甲。"""
+    text = f"{asset.get('id', '')} {asset.get('name', '')} {asset.get('notes', '')}"
+    return bool(re.search(r"载具|战车|赛车|摩托|车辆|车身|车体|轮胎|底盘|排气管", text))
 
 
 def _normalize_voice_preview_text(text: str) -> str:
@@ -405,6 +411,51 @@ def restore_asset_from_none(pid: str, aid: str, db: Session = Depends(get_db)):
     _sync_asset_to_library(pid, latest_data, asset, db)
     _sync_asset_to_storyboard(pid, asset, db)
     add_operation_log(db, project_id=pid, action="asset.restore", message=f"撤销无资产标记：{aid}", detail={"asset_id": aid})
+    db.commit()
+    return {"ok": True, "asset": asset}
+
+
+@router.post("/api/projects/{pid}/assets/{aid}/select-version")
+def select_asset_version(pid: str, aid: str, body: dict, db: Session = Depends(get_db)):
+    """将历史图片原子切换为资产当前版本，避免前端刷新后回到最新图。"""
+    selected_path = str(body.get("path") or "").strip()
+    if not selected_path:
+        raise HTTPException(400, "请选择有效的资产版本")
+
+    def _select(asset: dict) -> None:
+        current_path = str(asset.get("path") or "")
+        history = [item for item in list(asset.get("gen_history") or []) if item.get("path")]
+        selected = next((item for item in history if str(item.get("path")) == selected_path), None)
+        if selected_path == current_path:
+            return
+        if not selected:
+            raise HTTPException(404, "所选历史版本不存在，请刷新后重试")
+
+        _archive_current_asset_version(asset)
+        asset["gen_history"] = [
+            item for item in list(asset.get("gen_history") or [])
+            if str(item.get("path")) != selected_path
+        ][:20]
+        asset.update({
+            "path": selected_path,
+            "gen_prompt": str(selected.get("prompt") or asset.get("gen_prompt") or ""),
+            "status": "ready",
+            "generation_status": "ready",
+            "generation_error": "",
+            "renderJobId": "",
+        })
+
+    asset, _ = _atomic_asset_update(pid, aid, _select, db)
+    latest_data, _ = _get_episode_data(pid, db)
+    _sync_asset_to_library(pid, latest_data, asset, db)
+    _sync_asset_to_storyboard(pid, asset, db)
+    add_operation_log(
+        db,
+        project_id=pid,
+        action="asset.select_version",
+        message=f"切换资产版本：{aid}",
+        detail={"asset_id": aid, "path": selected_path},
+    )
     db.commit()
     return {"ok": True, "asset": asset}
 
@@ -655,7 +706,7 @@ def create_state_asset(pid: str, aid: str, body: dict, db: Session = Depends(get
         base = next((a for a in assets if a.get("id") == aid), None)
         if not base:
             raise HTTPException(404, f"主资产 {aid} 不存在")
-        if base.get("base_asset_id"):
+        if False and base.get("base_asset_id"):
             raise HTTPException(400, "不能从状态资产继续派生状态；请选择主资产")
         if base.get("type") == "sound":
             raise HTTPException(400, "声音资产不支持新增状态；请直接重新生成或上传新的音色样本")
@@ -778,7 +829,18 @@ async def _generate_asset_image_now(pid: str, aid: str, body: dict, db: Session,
     asset_notes = asset.get("notes", "")
     base_asset = _find_asset(data, str(asset.get("base_asset_id", ""))) if asset.get("base_asset_id") else None
     is_state_variant = bool(asset.get("state_variant") or asset.get("base_asset_id"))
+    is_cumulative_variant = bool(base_asset and base_asset.get("base_asset_id"))
+    parent_state_text = " ".join([
+        str((base_asset or {}).get("name", "")),
+        str((base_asset or {}).get("notes", "")),
+        str((base_asset or {}).get("state_name", "")),
+        str((base_asset or {}).get("state_changes", "")),
+    ]).lower()
+    preserve_parent_helmet = is_cumulative_variant and any(
+        token in parent_state_text for token in ("头盔", "面罩", "helmet", "visor")
+    )
     character_uses_robot_layout = asset_type == "character" and _is_mechanical_or_nonhuman_character(base_asset or asset)
+    character_is_vehicle = asset_type == "character" and _is_vehicle_character(base_asset or asset)
     state_name = str(asset.get("state_name", "")).strip()
     state_changes = str(asset.get("state_changes", "")).strip()
 
@@ -969,7 +1031,7 @@ async def _generate_asset_image_now(pid: str, aid: str, body: dict, db: Session,
                 f"{image_prompt.strip()}\n\n"
                 "角色状态背景硬约束：必须使用纯色中性棚拍背景，禁止出现剧情场景、建筑、雨夜环境、泵站、楼梯、护栏、井口或控制台。"
             )
-        if is_state_variant and "母图派生硬约束" not in image_prompt:
+        if is_state_variant and not is_cumulative_variant and "母图派生硬约束" not in image_prompt:
             image_prompt = (
                 f"{image_prompt.strip()}\n\n"
                 "母图派生硬约束：本状态图只能以主资产母图为参考分叉生成，锁定同一脸型、五官、发际线、体型比例、骨架和核心辨识特征；"
@@ -981,10 +1043,25 @@ async def _generate_asset_image_now(pid: str, aid: str, body: dict, db: Session,
                 "状态安全硬约束：如果状态来自受伤、划伤或战损，只表现为服装袖口破损、表面污渍、轻微红色擦痕和疲惫姿态；"
                 "禁止红色液体、明显创面、医疗创伤细节、暴力过程或疼痛特写。"
             )
+        if character_is_vehicle and "载具角色无人硬约束" not in image_prompt:
+            image_prompt = (
+                f"{image_prompt.strip()}\n\n"
+                "载具角色无人硬约束：该角色虽然具有意识、情绪和对白，但视觉本体始终是纯载具，不是人类、骑手、可穿戴盔甲或人形机甲。"
+                "画面所有视图只能出现同一辆载具及其自身机械零部件；禁止出现人物、人体、人脸、人眼、头发、人形身体、"
+                "人形装甲、无头人体、骑手、驾驶员、操作者、手或手臂。所谓前脸仅指车头造型，所谓性格和表情只能通过车灯、车身姿态与机械结构表现。"
+            )
     if asset_type == "location" and "场景单图硬约束" not in image_prompt:
         image_prompt = (
             f"{image_prompt.strip()}\n\n"
             "场景单图硬约束：只生成一张完整的 16:9 定场全景图，禁止多视图、禁止拼版、禁止右侧小图条、禁止 inset 缩略图、禁止分镜格、禁止示意图面板。"
+        )
+    if asset_type == "prop" and "道具无人硬约束" not in image_prompt:
+        image_prompt = (
+            f"{image_prompt.strip()}\n\n"
+            "道具无人硬约束：画面只能出现道具本体、道具自身的可拆卸部件，以及用于尺寸对比的无生命纯灰几何块。"
+            "禁止出现人物、角色、人体、人形剪影、人形模型、人体模特、手、手臂、脸、服装、驾驶员或操作者；"
+            "禁止使用人形比例参照。需要尺寸参照时，只能使用纯灰立方体、长方体或圆柱体。"
+            "即使剧本描述角色手持、穿戴或操作该道具，也绝对不得把角色或任何身体部位画入资产图。"
         )
     if "固定硬约束" not in image_prompt:
         image_prompt = f"{image_prompt.strip()}{fixed_negative_rules}"
@@ -999,6 +1076,25 @@ async def _generate_asset_image_now(pid: str, aid: str, body: dict, db: Session,
         if not ref_uri:
             raise HTTPException(400, f"无法读取主资产 {base_asset.get('id')} 的参考图")
         reference_images.append(ref_uri)
+        print(
+            f"[asset generation] {aid} direct_reference={base_asset.get('id')} "
+            f"cumulative={is_cumulative_variant} reference_count=1",
+            flush=True,
+        )
+        if is_cumulative_variant:
+            image_prompt = (
+                f"{image_prompt.strip()}\n\n"
+                "累积状态继承规则：唯一参考图是必须直接继承的上一状态，须完整保留其服装、装备、材质和造型。"
+                "身份母卡不得作为第二张图片输入，只能通过文字描述辅助校准身份。"
+                "本次只叠加当前 state_changes，不得退回母卡服装，也不得重新设计上一状态。"
+            )
+        if preserve_parent_helmet:
+            image_prompt = (
+                f"{image_prompt.strip()}\n\n"
+                "头盔继承硬约束：直接父级参考图包含完整头盔和面罩，因此本图所有视图都必须佩戴同一款完整头盔与面罩，"
+                "包括左侧大特写、正面、侧面和背面；禁止摘下头盔，禁止露出头发、头顶、额头或完整面部，禁止把头盔改成护目镜。"
+                "香蕉皮必须挂在头盔外壳顶部，污损与水渍叠加在竞赛服和头盔表面。"
+            )
 
     # 提交生图任务。状态资产走图生图，确保只从主资产演变，不重新设计。
     try:
@@ -1381,9 +1477,16 @@ async def _run_batch_generate(pid: str, job_id: str):
                 (succeeded if r["status"] == "succeeded" else failed).append(r)
 
         # 阶段 2：状态资产（此时主资产已 ready）
-        if state_assets:
-            for r in await asyncio.gather(*[gen_one(a) for a in state_assets]):
+        pending_states = list(state_assets)
+        while pending_states:
+            pending_ids = {str(a.get("id", "")) for a in pending_states}
+            level = [a for a in pending_states if str(a.get("base_asset_id", "")) not in pending_ids]
+            if not level:
+                level = list(pending_states)
+            for r in await asyncio.gather(*[gen_one(a) for a in level]):
                 (succeeded if r["status"] == "succeeded" else failed).append(r)
+            level_ids = {str(a.get("id", "")) for a in level}
+            pending_states = [a for a in pending_states if str(a.get("id", "")) not in level_ids]
 
         job = db.query(Job).filter_by(id=job_id).first()
         if job:

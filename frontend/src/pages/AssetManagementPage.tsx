@@ -28,6 +28,7 @@ import {
   uploadAssetImage,
   markAssetNone,
   restoreAssetFromNone,
+  selectAssetVersion,
   generateAssetVoiceDesignJob,
   generateAssetImageJob,
   getJob,
@@ -78,6 +79,49 @@ interface AssetItem {
   generation_error?: string;
   renderJobId?: string;
   generation_started_at?: string;
+}
+
+const ASSET_TYPE_ORDER: Record<string, number> = {
+  character: 0,
+  location: 1,
+  prop: 2,
+  vehicle: 2,
+  sound: 3,
+};
+
+function sortAssetsForDisplay(items: AssetItem[]): AssetItem[] {
+  const originalIndex = new Map(items.map((asset, index) => [asset.id, index]));
+  const typeGroups = [...items].sort((left, right) => {
+    const typeDelta = (ASSET_TYPE_ORDER[left.type] ?? 4) - (ASSET_TYPE_ORDER[right.type] ?? 4);
+    return typeDelta || (originalIndex.get(left.id)! - originalIndex.get(right.id)!);
+  });
+  const result: AssetItem[] = [];
+
+  for (const typeRank of [0, 1, 2, 3, 4]) {
+    const group = typeGroups.filter((asset) => (ASSET_TYPE_ORDER[asset.type] ?? 4) === typeRank);
+    if (!group.length) continue;
+    const groupIds = new Set(group.map((asset) => asset.id));
+    const children = new Map<string, AssetItem[]>();
+    for (const asset of group) {
+      if (!asset.base_asset_id || !groupIds.has(asset.base_asset_id)) continue;
+      const siblings = children.get(asset.base_asset_id) || [];
+      siblings.push(asset);
+      children.set(asset.base_asset_id, siblings);
+    }
+    const appended = new Set<string>();
+    const appendTree = (asset: AssetItem) => {
+      if (appended.has(asset.id)) return;
+      appended.add(asset.id);
+      result.push(asset);
+      for (const child of children.get(asset.id) || []) appendTree(child);
+    };
+    for (const asset of group) {
+      if (!asset.base_asset_id || !groupIds.has(asset.base_asset_id)) appendTree(asset);
+    }
+    // 防止异常循环引用导致资产从页面消失。
+    for (const asset of group) appendTree(asset);
+  }
+  return result;
 }
 
 const TYPE_CONFIG: Record<string, { label: string; color: string; bg: string }> = {
@@ -278,27 +322,19 @@ export default function AssetManagementPage() {
     setVersionAsset(asset);
   };
 
-  const useAssetVersion = (asset: AssetItem, version: { path?: string; prompt?: string }) => {
+  const useAssetVersion = async (asset: AssetItem, version: { path?: string; prompt?: string }) => {
     if (!version.path) return;
-    const currentEntry = asset.path || asset.gen_prompt
-      ? { path: asset.path || "", prompt: asset.gen_prompt || "" }
-      : null;
-    const nextHistory = [
-      ...(currentEntry ? [currentEntry] : []),
-      ...(asset.gen_history || []).filter((item) => item.path !== version.path),
-    ].slice(0, 20);
-    const updated = {
-      ...asset,
-      path: version.path,
-      status: "ready",
-      gen_prompt: version.prompt || asset.gen_prompt || "",
-      gen_history: nextHistory,
-    };
-    setAssets((prev) => prev.map((item) => (item.id === asset.id ? updated : item)));
-    setViewAsset((prev) => (prev?.id === asset.id ? updated : prev));
-    setVersionAsset(updated);
-    setEditPrompt(updated.gen_prompt || "");
-    message.success("已切换版本，记得点击保存修改");
+    try {
+      const res = await selectAssetVersion(pid!, asset.id, version.path);
+      const updated = { ...asset, ...res.asset } as AssetItem;
+      setAssets((prev) => prev.map((item) => (item.id === asset.id ? updated : item)));
+      setViewAsset((prev) => (prev?.id === asset.id ? updated : prev));
+      setVersionAsset(updated);
+      setEditPrompt(updated.gen_prompt || "");
+      message.success("已切换并保存为当前版本");
+    } catch (e: any) {
+      message.error(`切换版本失败: ${e?.response?.data?.detail || e.message}`);
+    }
   };
 
   const stopAssetJobPoll = useCallback((aid: string) => {
@@ -650,6 +686,7 @@ export default function AssetManagementPage() {
   const readyCount = assets.filter((a) => a.status === "ready").length;
   const noneCount = assets.filter((a) => a.status === "none").length;
   const reusedCount = assets.filter((a) => a.reuse_status === "reused" || a.reused_from_project_id).length;
+  const displayAssets = sortAssetsForDisplay(assets);
 
   // ── Asset grid tab ──
   const assetGrid = (
@@ -658,7 +695,7 @@ export default function AssetManagementPage() {
       gridTemplateColumns: "repeat(auto-fill, minmax(270px, 1fr))",
       gap: 16,
     }}>
-      {assets.map((asset) => {
+      {displayAssets.map((asset) => {
         const cfg = TYPE_CONFIG[asset.type] || { label: asset.type, color: "var(--text-muted)", bg: "transparent" };
         const isStateAsset = !!(asset.state_variant || asset.base_asset_id);
         const baseAsset = assets.find((a) => a.id === asset.base_asset_id);
@@ -674,10 +711,10 @@ export default function AssetManagementPage() {
             label: "去 MiniMax 设计",
             onClick: () => window.open("https://www.minimaxi.com/audio/voice-design", "_blank", "noopener,noreferrer"),
           }] : []),
-          ...(!isStateAsset && !isSoundAsset ? [{
+          ...(!isSoundAsset ? [{
             key: "state",
             icon: <AppstoreOutlined />,
-            label: "新增状态",
+            label: isStateAsset ? "新增累积状态" : "新增状态",
             onClick: () => openStateCreator(asset),
           }] : []),
           {

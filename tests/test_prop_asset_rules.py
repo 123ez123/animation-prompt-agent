@@ -1,0 +1,33 @@
+from pathlib import Path
+
+from backend.app.routers.assets import (
+    _is_mechanical_or_nonhuman_character,
+    _is_vehicle_character,
+)
+
+
+ROOT = Path(__file__).resolve().parents[1]
+
+
+def test_prop_generation_forbids_people_and_humanoid_scale_references() -> None:
+    source = (ROOT / "backend/app/routers/assets.py").read_text("utf-8")
+
+    assert '\u9053\u5177\u65e0\u4eba\u786c\u7ea6\u675f' in source
+    assert '\u7981\u6b62\u4f7f\u7528\u4eba\u5f62\u6bd4\u4f8b\u53c2\u7167' in source
+    assert '\u624b\u3001\u624b\u81c2\u3001\u8138' in source
+    assert '\u7eaf\u7070\u7acb\u65b9\u4f53\u3001\u957f\u65b9\u4f53\u6216\u5706\u67f1\u4f53' in source
+
+
+def test_talking_motorcycle_uses_vehicle_character_rules() -> None:
+    asset = {
+        "id": "C02",
+        "name": "\u51e4\u51f0\u8fc5\u9a91",
+        "notes": "\u5177\u6709\u81ea\u6211\u610f\u8bc6\u4e0e\u60c5\u7eea\u7684\u667a\u80fd\u6218\u8f66\uff0c\u8f66\u8eab\u5e26\u8d64\u7ea2\u7130\u7eb9\uff0c\u5c3e\u6392\u6c14\u7ba1\u55b7\u706b\u661f",
+    }
+
+    assert _is_mechanical_or_nonhuman_character(asset)
+    assert _is_vehicle_character(asset)
+
+    source = (ROOT / "backend/app/routers/assets.py").read_text("utf-8")
+    assert "\u8f7d\u5177\u89d2\u8272\u65e0\u4eba\u786c\u7ea6\u675f" in source
+    assert "\u6240\u8c13\u524d\u8138\u4ec5\u6307\u8f66\u5934\u9020\u578b" in source

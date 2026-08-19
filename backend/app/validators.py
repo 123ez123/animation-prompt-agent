@@ -151,8 +151,27 @@ def validate_assets(data: dict, errors: list[str], script_text: str = "") -> Non
             continue
         if base.get("type") != asset.get("type"):
             errors.append(f"{aid} 状态资产 type 必须与主资产 {base_id} 一致")
-        if base.get("base_asset_id"):
+        if False and base.get("base_asset_id"):
             errors.append(f"{aid} 的主资产 {base_id} 也是状态资产；状态资产必须直接派生自主资产")
+    # Cumulative variants are allowed, but cycles and overly deep image-to-image
+    # chains are rejected to prevent invalid dependencies and quality drift.
+    for aid, asset in known.items():
+        cursor = str(asset.get("base_asset_id", "")).strip()
+        visited = {aid}
+        depth = 0
+        while cursor:
+            if cursor in visited:
+                errors.append(f"{aid} 状态资产引用形成循环")
+                break
+            visited.add(cursor)
+            depth += 1
+            parent = known.get(cursor)
+            if not parent:
+                break
+            cursor = str(parent.get("base_asset_id", "")).strip()
+        if depth > 3:
+            errors.append(f"{aid} 状态资产链超过 3 层，容易产生画质漂移")
+
     for segment in data.get("segments", []):
         sid = str(segment.get("segment_id", ""))
         ids = set(map(str, segment.get("asset_ids", [])))

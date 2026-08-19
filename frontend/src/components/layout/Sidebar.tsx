@@ -22,6 +22,7 @@ import {
   ClockCircleOutlined,
   StopOutlined,
   ReloadOutlined,
+  CustomerServiceOutlined,
 } from "@ant-design/icons";
 import { useQuery } from "@tanstack/react-query";
 import { listOperationLogs, listProjects, listJobs, cancelJob, OperationLogItem, JobItem } from "../../api/client";
@@ -179,6 +180,12 @@ export default function Sidebar({ collapsed, setCollapsed }: SidebarProps) {
         icon: <NodeIndexOutlined style={{ color: currentPage === "storyboard" ? undefined : "var(--color-prop)" }} />,
         label: "无限画布",
         onClick: () => navigate(`/projects/${pid}/storyboard`),
+      },
+      {
+        key: "music",
+        icon: <CustomerServiceOutlined style={{ color: currentPage === "music" ? undefined : "#c084fc" }} />,
+        label: "AI 音乐",
+        onClick: () => navigate(`/projects/${pid}/music`),
       },
     );
   }

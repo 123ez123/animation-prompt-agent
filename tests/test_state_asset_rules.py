@@ -54,7 +54,7 @@ def test_state_rules_include_costume_and_mother_image_terms() -> None:
     assert "provider_voice_id" in voice_design_source
 
 
-def test_state_chain_is_normalized_to_root_base_asset() -> None:
+def test_cumulative_state_chain_preserves_direct_parent() -> None:
     assets = [
         {"id": "C01", "type": "character", "name": "林夏"},
         {"id": "C01_wet", "type": "character", "name": "林夏 湿身状态", "base_asset_id": "C01"},
@@ -63,8 +63,7 @@ def test_state_chain_is_normalized_to_root_base_asset() -> None:
 
     _normalize_state_asset_bases(assets)
 
-    assert assets[2]["base_asset_id"] == "C01"
-    assert "归一到主资产 C01" in assets[2]["notes"]
+    assert assets[2]["base_asset_id"] == "C01_wet"
 
 
 def test_context_state_asset_is_created_for_hospital_clothes() -> None:

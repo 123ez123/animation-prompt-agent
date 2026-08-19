@@ -253,6 +253,9 @@ def _project_video_prompt_skill_id(db: Session, pid: str) -> str:
 
 
 def _normalize_state_asset_bases(assets: list[dict]) -> None:
+    # Preserve intentional cumulative chains such as base -> race suit -> post-race dirt.
+    # Generation uses the direct parent image, so flattening here would lose inherited clothing.
+    return
     """把状态资产统一归到根主资产，避免 C01_wet_injured -> C01_wet 这种状态套状态。
 
     这样湿身、受伤、战损等都是从同一个主资产身份派生，状态变化写进

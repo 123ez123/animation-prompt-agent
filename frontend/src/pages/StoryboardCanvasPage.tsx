@@ -310,8 +310,8 @@ function dagreLayout(
       target: `video-${f.segmentId}`,
       type: "gradient",
       animated: false,
-      style: { stroke: "#70a7ff", strokeWidth: 2 },
-      markerEnd: { type: MarkerType.ArrowClosed, color: "#70a7ff", width: 10, height: 10 },
+      style: { stroke: "#c5f955", strokeWidth: 2 },
+      markerEnd: { type: MarkerType.ArrowClosed, color: "#c5f955", width: 10, height: 10 },
     });
 
     const assets = segAssets.get(f.segmentId) || [];
@@ -601,7 +601,7 @@ function InsertMenuPopover({
   const items = [
     {
       key: "storyboard",
-      icon: <PictureOutlined style={{ color: "#70a7ff", fontSize: 14 }} />,
+      icon: <PictureOutlined style={{ color: "#c5f955", fontSize: 14 }} />,
       label: "🎬 AI 生成构图",
       desc: "提示词 → AI 图片",
       color: "rgba(112,167,255,0.08)",
@@ -750,6 +750,8 @@ const defaultEdgeOptions = {
   style: { stroke: "#1a2232", strokeWidth: 1, strokeDasharray: "4 6" },
   markerEnd: { type: MarkerType.ArrowClosed, color: "#1a2232", width: 10, height: 10 } as const,
 };
+const CANVAS_SNAP_GRID: [number, number] = [20, 20];
+const CANVAS_FIT_VIEW_OPTIONS = { padding: 0.15 };
 
 function CanvasConnectionLine({
   fromX,
@@ -774,13 +776,13 @@ function CanvasConnectionLine({
       <path
         d={edgePath}
         fill="none"
-        stroke="#70a7ff"
+        stroke="#c5f955"
         strokeWidth={2.2}
         strokeOpacity={0.45}
         strokeDasharray="6 5"
         strokeLinecap="round"
       />
-      <circle cx={toX} cy={toY} r={4} fill="#70a7ff" opacity={0.65} />
+      <circle cx={toX} cy={toY} r={4} fill="#c5f955" opacity={0.65} />
     </g>
   );
 }
@@ -816,6 +818,7 @@ interface InnerCanvasProps {
   nodesVersion: number;
   savedViewport?: CanvasViewport;
   onViewportChange: (viewport: CanvasViewport) => void;
+  onInteractionChange: (active: boolean) => void;
 }
 
 function InnerCanvas({
@@ -846,12 +849,14 @@ function InnerCanvas({
   nodesVersion,
   savedViewport,
   onViewportChange,
+  onInteractionChange,
 }: InnerCanvasProps) {
   const [nodes, setNodes, onNodesChangeRaw] = useNodesState(initialNodes);
   const [edges, setEdges, onEdgesChangeRaw] = useEdgesState(initialEdges);
   const { fitView, setCenter, zoomIn, zoomOut, getZoom, screenToFlowPosition } = useReactFlow();
   const [zoomLevel, setZoomLevel] = useState(100);
   const [saveStatus, setSaveStatus] = useState<"saved" | "dirty" | "saving" | "failed">("saved");
+  const [isNodeDragging, setIsNodeDragging] = useState(false);
 
   // ── Clipboard for copy/paste ──
   const clipboardRef = useRef<Node[]>([]);
@@ -916,24 +921,32 @@ function InnerCanvas({
   const [viewerOpen, setViewerOpen] = useState(false);
   const [viewerIndex, setViewerIndex] = useState(0);
   const viewerImages = useMemo(
-    () =>
-      nodes
+    () => {
+      // 图片预览关闭时无需在每次拖动节点都遍历整张画布。
+      if (!viewerOpen) return [];
+      return nodes
         .filter((n: any) => n.type !== "assetNode")
         .map((n: any) => ({
           src: n.data?.imageUrl || "",
           label: n.data?.segmentId || n.id,
         }))
-        .filter((img) => img.src),
-    [nodes],
+        .filter((img) => img.src);
+    },
+    [nodes, viewerOpen],
   );
 
   const handleImageClick = useCallback(
     (imageUrl: string, label: string) => {
-      const idx = viewerImages.findIndex((img) => img.src === imageUrl);
+      // 用户实际点击预览时才计算图片列表，避免拖动节点时持续做 O(N) 扫描。
+      const images = nodes
+        .filter((n: any) => n.type !== "assetNode")
+        .map((n: any) => ({ src: n.data?.imageUrl || "", label: n.data?.segmentId || n.id }))
+        .filter((img) => img.src);
+      const idx = images.findIndex((img) => img.src === imageUrl);
       setViewerIndex(idx >= 0 ? idx : 0);
       setViewerOpen(true);
     },
-    [viewerImages],
+    [nodes],
   );
 
   // ── Context menu state ──
@@ -945,13 +958,19 @@ function InnerCanvas({
   } | null>(null);
   const closeCtxMenu = useCallback(() => setCtxMenu(null), []);
 
-  // ── Track zoom ──
-  useEffect(() => {
-    const timer = setInterval(() => {
-      setZoomLevel(Math.round(getZoom() * 100));
-    }, 200);
-    return () => clearInterval(timer);
-  }, [getZoom]);
+  // 缩放数字只在手势结束后更新；不能用 200ms 定时器驱动整个画布重渲染。
+  const handleMoveEnd = useCallback((_: unknown, viewport: CanvasViewport) => {
+    const nextViewport = { x: viewport.x, y: viewport.y, zoom: viewport.zoom };
+    const nextZoomLevel = Math.round(viewport.zoom * 100);
+    setZoomLevel((current) => current === nextZoomLevel ? current : nextZoomLevel);
+    onInteractionChange(false);
+    onViewportChange(nextViewport);
+    if (pid) debouncedSave(pid, nodes, edges, saveTimerRef, nextViewport);
+  }, [edges, nodes, onInteractionChange, onViewportChange, pid, saveTimerRef]);
+
+  const handleMoveStart = useCallback(() => {
+    onInteractionChange(true);
+  }, [onInteractionChange]);
 
   // ── Re-sync only on explicit version bump (render completion / page load) ──
   // Does NOT trigger on drag → avoids fighting with onNodesChange
@@ -960,60 +979,16 @@ function InnerCanvas({
     setEdges(initialEdges);
   }, [nodesVersion]); // eslint-disable-line react-hooks/exhaustive-deps
 
-  // ── Magnetic snap threshold (px) ──
-  const SNAP = 10;
-
-  // ── Node/edge changes with auto-save + magnetic snap ──
+  // ── Node/edge changes ──
+  // 拖动是 60fps 高频事件。磁吸逐帧遍历全部节点会让节点落后鼠标，
+  // 拖动阶段只交给 React Flow 做轻量位置更新，保留 20px 网格对齐。
   const onNodesChange = useCallback(
     (changes: NodeChange[]) => {
       const isActiveDrag = changes.some(
         (change) => change.type === "position" && change.dragging,
       );
       setNodes((nds) => {
-        // Apply magnetic snap to position changes
-        const snapped = changes.map((ch) => {
-          if (ch.type === "position" && ch.position && ch.dragging) {
-            let { x, y } = ch.position;
-            const myW = NODE_W;
-            const myH = NODE_H;
-            // Spatial pre-filter: only check nodes within reasonable snap distance
-            const searchRadius = Math.max(NODE_W, NODE_H, ASSET_W, ASSET_H) + SNAP * 2;
-            for (const other of nds) {
-              if (other.id === ch.id) continue;
-              // Quick spatial rejection — skip nodes too far away
-              const dx = Math.abs(x - other.position.x);
-              const dy = Math.abs(y - other.position.y);
-              if (dx > searchRadius && dy > searchRadius) continue;
-              const r = other.type === "assetNode" ? { w: ASSET_W, h: ASSET_H } : { w: NODE_W, h: NODE_H };
-              const edges_other = {
-                left: other.position.x,
-                right: other.position.x + r.w,
-                top: other.position.y,
-                bottom: other.position.y + r.h,
-              };
-              // Snap left edge
-              if (Math.abs(x - edges_other.left) < SNAP) x = edges_other.left;
-              if (Math.abs(x + myW - edges_other.left) < SNAP) x = edges_other.left - myW;
-              // Snap right edge
-              if (Math.abs(x - edges_other.right) < SNAP) x = edges_other.right;
-              if (Math.abs(x + myW - edges_other.right) < SNAP) x = edges_other.right - myW;
-              // Snap top edge
-              if (Math.abs(y - edges_other.top) < SNAP) y = edges_other.top;
-              if (Math.abs(y + myH - edges_other.top) < SNAP) y = edges_other.top - myH;
-              // Snap bottom edge
-              if (Math.abs(y - edges_other.bottom) < SNAP) y = edges_other.bottom;
-              if (Math.abs(y + myH - edges_other.bottom) < SNAP) y = edges_other.bottom - myH;
-              // Snap center lines
-              const cx = edges_other.left + r.w / 2;
-              const cy = edges_other.top + r.h / 2;
-              if (Math.abs(x + myW / 2 - cx) < SNAP) x = cx - myW / 2;
-              if (Math.abs(y + myH / 2 - cy) < SNAP) y = cy - myH / 2;
-            }
-            return { ...ch, position: { x, y } };
-          }
-          return ch;
-        });
-        const next = applyNodeChanges(snapped, nds);
+        const next = applyNodeChanges(changes, nds);
         if (!isActiveDrag) {
           onLayoutChange(next, edges, false);
           if (pid) debouncedSave(pid, next, edges, saveTimerRef);
@@ -1310,16 +1285,20 @@ function InnerCanvas({
   const altCloneRef = useRef<Node | null>(null);
   const handleNodeDragStart = useCallback(
     (_e: any, node: Node) => {
+      onInteractionChange(true);
+      setIsNodeDragging(true);
       const evt = _e as MouseEvent | TouchEvent;
       if (evt && "altKey" in evt && evt.altKey) {
         altCloneRef.current = node;
       }
     },
-    [],
+    [onInteractionChange],
   );
 
   const handleNodeDragStop = useCallback(
     (_e: any, node: Node) => {
+      onInteractionChange(false);
+      setIsNodeDragging(false);
       // ── History snapshot on drag end ──
       if (!altCloneRef.current) {
         onLayoutChange(nodes, edges, false);
@@ -1351,7 +1330,7 @@ function InnerCanvas({
         return updated;
       });
     },
-    [nodes, edges, pid, onLayoutChange, saveTimerRef, setNodes, snapshotHistory],
+    [nodes, edges, pid, onInteractionChange, onLayoutChange, saveTimerRef, setNodes, snapshotHistory],
   );
 
   // ── Inject stable callbacks + rendering flag into node data ──
@@ -1765,7 +1744,8 @@ function InnerCanvas({
   const selectedData = (selectedNode?.data || {}) as Record<string, any>;
   const selectedImages = useMemo(
     () => (selectedNode ? collectInputImages(selectedNode.id, nodes, edges) : []),
-    [selectedNode, nodes, edges],
+    // 坐标变化不会改变输入参考图，避免拖动时反复遍历节点/连线。
+    [selectedNode?.id, selectedNode?.data, edges],
   );
 
   // ── Inspector TextArea local state (debounced to avoid per-keystroke sync) ──
@@ -1781,6 +1761,7 @@ function InnerCanvas({
   return (
     <div style={{ width: "100%", height: "100%", position: "relative" }} onKeyDown={onKeyDown} tabIndex={0}>
       <ReactFlow
+        className={isNodeDragging && edges.length > 120 ? "canvas-node-dragging" : undefined}
         nodes={nodesWithCallbacks}
         edges={edgesWithLabels}
         onNodesChange={onNodesChange}
@@ -1793,10 +1774,10 @@ function InnerCanvas({
         edgeTypes={edgeTypes}
         defaultEdgeOptions={defaultEdgeOptions}
         snapToGrid
-        snapGrid={[20, 20]}
+        snapGrid={CANVAS_SNAP_GRID}
         defaultViewport={initialViewportRef.current || { x: 0, y: 0, zoom: 0.8 }}
         fitView={!initialViewportRef.current}
-        fitViewOptions={{ padding: 0.15 }}
+        fitViewOptions={CANVAS_FIT_VIEW_OPTIONS}
         deleteKeyCode={isLocked ? null : ["Backspace", "Delete"]}
         multiSelectionKeyCode="Shift"
         selectionOnDrag={!isLocked && !panMode}
@@ -1814,16 +1795,10 @@ function InnerCanvas({
         onEdgeContextMenu={handleEdgeContextMenu}
         onDrop={handleDrop}
         onDragOver={handleDragOver}
-        onMoveEnd={(_, viewport) => {
-          const nextViewport = {
-            x: viewport.x,
-            y: viewport.y,
-            zoom: viewport.zoom,
-          };
-          onViewportChange(nextViewport);
-          if (pid) debouncedSave(pid, nodes, edges, saveTimerRef, nextViewport);
-        }}
-        onlyRenderVisibleElements
+        onMoveStart={handleMoveStart}
+        onMoveEnd={handleMoveEnd}
+        // 大图节点在 Windows GPU 合成时，视区裁剪会在拖动边界反复卸载节点，表现为整块黑闪。
+        // 当前画布规模优先保证稳定；节点数量明显增大后再以阈值方式启用该优化。
         onDoubleClick={(event: React.MouseEvent) => {
           if (panMode) return;
           const flowPos = screenToFlowPosition({
@@ -1856,8 +1831,8 @@ function InnerCanvas({
         <Controls
           showInteractive={false}
           style={{
-            background: "#141921",
-            border: "1px solid #1e293b",
+            background: "#1b1b1b",
+            border: "1px solid #303030",
             borderRadius: 8,
           }}
         />
@@ -2199,7 +2174,7 @@ function InnerCanvas({
             onClick={() => addNodeAtViewportCenter("storyboard")}
             style={{
               width: 36, height: 36, borderRadius: 8, border: "none",
-              background: "rgba(112,167,255,0.08)", color: "#70a7ff",
+              background: "rgba(197,249,85,0.10)", color: "#c5f955",
               cursor: "pointer", display: "flex", alignItems: "center",
               justifyContent: "center", fontSize: 16, transition: "all 0.15s",
             }}
@@ -2838,6 +2813,11 @@ export default function StoryboardCanvasPage() {
 
   // ── Debounced save timer ref ──
   const saveTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  // 画布正在拖动或缩放时，后台同步只能等待，绝不打断用户手势。
+  const canvasInteractionRef = useRef(false);
+  const setCanvasInteraction = useCallback((active: boolean) => {
+    canvasInteractionRef.current = active;
+  }, []);
 
   // ── Undo/redo history ──
   const [history, setHistory] = useState<HistoryEntry[]>([]);
@@ -3361,8 +3341,12 @@ export default function StoryboardCanvasPage() {
   useEffect(() => {
     if (!pid) return;
     let disposed = false;
+    let syncing = false;
 
     const syncExternalMediaResults = async () => {
+      // 后台轮询只在页面可见、且没有鼠标手势进行时工作；避免拖动节点时出现闪动。
+      if (disposed || syncing || document.hidden || canvasInteractionRef.current) return;
+      syncing = true;
       try {
         const remote = await getStoryboard(pid);
         if (disposed || !remote.nodes?.length) return;
@@ -3447,6 +3431,8 @@ export default function StoryboardCanvasPage() {
         }
       } catch {
         // 同步失败不打断用户编辑；下一个周期会自动重试。
+      } finally {
+        syncing = false;
       }
     };
 
@@ -4279,12 +4265,9 @@ export default function StoryboardCanvasPage() {
             style={{
               position: "absolute",
               inset: 0,
-              background: "#0e1116",
+              background: "#0e0e0e",
             }}
           >
-            {/* Starfield background layer */}
-            <div className="canvas-starfield" />
-
             <ReactFlowProvider>
               <InnerCanvas
                 pid={pid!}
@@ -4314,6 +4297,7 @@ export default function StoryboardCanvasPage() {
                 nodesVersion={nodesVersion}
                 savedViewport={savedViewport}
                 onViewportChange={setSavedViewport}
+                onInteractionChange={setCanvasInteraction}
               />
             </ReactFlowProvider>
           </div>

@@ -113,13 +113,24 @@ def _split_script_for_analysis(text: str, limit: int = ANALYSIS_BATCH_CHAR_LIMIT
 
 
 def _clean_analysis_json(raw: str) -> dict:
+    """提取模型回复中的 JSON；允许前后夹带一句说明或 Markdown 代码块。"""
     text = raw.strip()
     if text.startswith("```"):
         lines = text.split("\n")
         text = "\n".join(lines[1:]) if len(lines) > 1 else text
     if text.endswith("```"):
         text = text.rsplit("```", 1)[0]
-    return json.loads(text)
+    start = text.find("{")
+    if start < 0:
+        raise ValueError("AI 未返回 JSON 对象")
+    try:
+        value, _ = json.JSONDecoder().raw_decode(text[start:])
+    except json.JSONDecodeError:
+        # 保留原始 JSONDecodeError（含行列位置）给重试逻辑和任务日志。
+        raise
+    if not isinstance(value, dict):
+        raise ValueError("AI 返回的 JSON 顶层不是对象")
+    return value
 
 
 def _restore_batch_original_text(parsed: dict, source_text: str) -> None:
@@ -135,7 +146,9 @@ def _restore_batch_original_text(parsed: dict, source_text: str) -> None:
     restored: list[str] = []
     exact_alignment = True
     for segment in segments[:-1]:
-        returned = str(segment.get("original_script_text", ""))
+        # 新协议只返回很短的 source_anchor，而非整段原文。这样对白中的引号、
+        # 换行不会再被模型塞进 JSON；旧数据仍可用 original_script_text 回填。
+        returned = str(segment.get("source_anchor") or segment.get("original_script_text", ""))
         position = source_text.find(returned, cursor) if returned else -1
         if position < cursor:
             exact_alignment = False
@@ -1715,7 +1728,7 @@ async def _run_analysis(pid: str, job_id: str, script_text: str):
 
         # 精简版导演规则（完整版见 legacy/references/directing-rules.md）
         compact_rules = f"""导演核心规则：
-- 原文闭环：segments 的 original_script_text 按 order 拼接后必须与用户剧本逐字完全一致，包括标点、空格、换行；不得概括、改写、删减、补写
+- 原文由系统本地保存与回填：禁止在 JSON 中输出 original_script_text、剧本长句、完整对白或完整原文。每个 segment 只输出 source_anchor：该段开头连续 8-20 个原文字符（不含引号、不要换行）；系统会据此还原完整原文
 - 拆分从简：同一场景内只要能在 {hard_max} 秒内一次完成，就合成一段，不强行拆成多段；只有确实超过 {hard_max} 秒或一个连续段里出现多个不可合并的戏剧变化才拆分
 - 拆分点只落在自然位置：对白说完、动作完成、反应读完、情绪转折或镜头切换落点；禁止在一句对白说到一半、一个连续动作尚未产生结果处拆分
 - 每段只承载一个可读变化：信息揭示、关系改变、行动受阻、决定形成、情绪转折、空间关系改变之一；beat_goal 必须写成一句状态变化，禁止"本段主要表现"套话
@@ -1735,11 +1748,11 @@ async def _run_analysis(pid: str, job_id: str, script_text: str):
 - 状态资产仍使用原资产 type，并填写 state_variant=true、base_asset_id=主资产ID、state_name=状态名、state_changes=只变化的服装/发型/妆容/部位/材质/污损/天气/损伤；notes 必须说明“同一身份/脸型/体型比例/基础结构/场地几何，只改变指定状态”
 - 所有状态资产都必须从主资产母图分叉派生，禁止状态套状态；例如 C01_mother -> C01_hospital、C01_mother -> C01_swimsuit、C01_mother -> C01_injured，禁止 C01_wet -> C01_wet_injured 这种连续变体链
 - 分段 asset_ids 只引用当前画面实际状态：普通状态引用主资产，湿身/受伤/战损画面引用对应状态资产，不要同时引用主资产和状态资产造成状态污染
-- original_script_text 必须逐字复制原文，不得修改"""
+- source_anchor 必须是当前段开头的原文短锚点；禁止复制完整剧本或完整对白"""
         system_prompt = f"""你是专业3D动画导演。分析剧本，输出JSON（不要代码块）。
 {compact_rules}
 {reuse_instruction}
-格式: {{"overview":"200-500字总阐述","assets":[{{"id":"C01","type":"character","name":"名","notes":"默认状态描述","state_variant":false,"base_asset_id":"","state_name":"","state_changes":""}},{{"id":"V01","type":"sound","name":"名 音色","notes":"角色音色资产，用于该角色所有对白和可听表演","status":"","path":"","sound_kind":"voice","character_asset_id":"C01","voice_profile":"清亮但克制的少女声线，中速，情绪爆发时略带气声","sample_text":"你把杯子推过来。"}},{{"id":"C01_wet","type":"character","name":"名 湿身状态","notes":"同一身份、脸型、体型比例和服装基础结构，只增加湿发、湿衣和水痕","state_variant":true,"base_asset_id":"C01","state_name":"湿身","state_changes":"头发湿贴、衣服吸水变深、皮肤有水珠"}}],"segments":[{{"segment_id":"S01","order":1,"duration":30,"scene":"场景 内/外 日/夜","original_script_text":"原文逐字","beat_goal":"状态变化","starting_state":"起始","ending_beat":"落点","timing_breakdown":{{"dialogue_sec":0,"pause_reaction_sec":0,"action_sec":0,"camera_transition_sec":0,"safety_buffer_sec":0}},"timing_method":"依据","timing_confidence":"medium","director_description":"","director_fields":{{}},"asset_ids":["C01","V01"],"forced_split":false,"split_reason":""}}]}}"""
+格式: {{"overview":"200-500字总阐述","assets":[{{"id":"C01","type":"character","name":"名","notes":"默认状态描述","state_variant":false,"base_asset_id":"","state_name":"","state_changes":""}},{{"id":"V01","type":"sound","name":"名 音色","notes":"角色音色资产，用于该角色所有对白和可听表演","status":"","path":"","sound_kind":"voice","character_asset_id":"C01","voice_profile":"清亮但克制的少女声线，中速，情绪爆发时略带气声","sample_text":"你把杯子推过来。"}},{{"id":"C01_wet","type":"character","name":"名 湿身状态","notes":"同一身份、脸型、体型比例和服装基础结构，只增加湿发、湿衣和水痕","state_variant":true,"base_asset_id":"C01","state_name":"湿身","state_changes":"头发湿贴、衣服吸水变深、皮肤有水珠"}}],"segments":[{{"segment_id":"S01","order":1,"duration":30,"scene":"场景 内/外 日/夜","source_anchor":"本段开头原文短锚点","beat_goal":"状态变化","starting_state":"起始","ending_beat":"落点","timing_breakdown":{{"dialogue_sec":0,"pause_reaction_sec":0,"action_sec":0,"camera_transition_sec":0,"safety_buffer_sec":0}},"timing_method":"依据","timing_confidence":"medium","director_description":"","director_fields":{{}},"asset_ids":["C01","V01"],"forced_split":false,"split_reason":""}}]}}"""
 
         script_batches = _split_script_for_analysis(script_text)
         batch_results: list[dict] = []
@@ -1765,21 +1778,14 @@ async def _run_analysis(pid: str, job_id: str, script_text: str):
                 try:
                     if attempt:
                         messages = [
-                            {"role": "system", "content": system_prompt + "\n这是纠错重试：必须返回完整合法 JSON，且所有 original_script_text 拼接后与输入逐字一致。"},
+                            {"role": "system", "content": system_prompt + "\n这是纠错重试：只返回完整合法 JSON，绝不复制完整原文或完整对白；每段只给 source_anchor 短锚点。"},
                             {"role": "user", "content": batch_text},
                         ]
                     result_text = await llm_client.chat(messages, max_tokens=16384, reasoning_effort="low")
                     batch_parsed = _clean_analysis_json(result_text)
-                    returned_text = "".join(
-                        str(segment.get("original_script_text", ""))
-                        for segment in batch_parsed.get("segments", [])
-                    )
-                    if returned_text != batch_text and attempt == 0:
-                        raise ValueError(
-                            f"第 {batch_index} 批原文闭环失败：输入 {len(batch_text)} 字，返回 {len(returned_text)} 字"
-                        )
-                    if returned_text != batch_text:
-                        _restore_batch_original_text(batch_parsed, batch_text)
+                    # 无论模型是否使用新协议，完整原文都由本地输入回填，永不信任
+                    # 模型“转抄”的长文本。这既避免 JSON 转义失败，也确保原文零丢失。
+                    _restore_batch_original_text(batch_parsed, batch_text)
                     batch_results.append(batch_parsed)
                     last_error = None
                     break
@@ -2229,24 +2235,19 @@ def _ensure_shot_plan_contract(prompt: str, segment_id: str, duration: int | flo
     duration_text = f"{duration}s" if duration else "使用片段时长"
     spec = f"片段：{segment_id}；镜头数：{count}；总时长：{duration_text}；画幅：16:9。"
 
-    if re.search(r"镜头数\s*[：:]\s*\d+", text):
-        # 即使模型已写镜头数，也统一“生成规格”位置，方便人和程序都稳定读取。
-        if text.startswith("生成规格"):
-            lines = text.splitlines()
-            if len(lines) > 1:
-                lines[1] = re.sub(r"镜头数\s*[：:]\s*\d+", f"镜头数：{count}", lines[1])
-                text = "\n".join(lines).strip()
-            else:
-                text = f"生成规格\n{spec}\n\n{text}"
-        else:
-            text = f"生成规格\n{spec}\n\n{text}"
-
-    if text.startswith("生成规格"):
-        lines = text.splitlines()
-        lines.insert(1, spec)
-        text = "\n".join(lines)
-    else:
-        text = f"生成规格\n{spec}\n\n{text}"
+    # 旧逻辑会在“已有生成规格”时先追加、随后再次插入，最终让同一规格
+    # 重复两到三遍。生成规格是机器可读头，只保留唯一的一份，正文不动。
+    lines = text.splitlines()
+    normalized_lines: list[str] = []
+    for line in lines:
+        compact = re.sub(r"\s+", "", line)
+        if compact == "生成规格":
+            continue
+        if all(token in compact for token in ("片段：", "镜头数：", "总时长：", "画幅：")):
+            continue
+        normalized_lines.append(line)
+    body = "\n".join(normalized_lines).strip()
+    text = f"生成规格\n{spec}\n\n{body}".strip()
 
     # 新生成会有详细镜头规划；这是对旧提示词/偶发漏项的最小兼容补齐，避免
     # 伪造新的剧情动作，同时让构图检查图仍能根据确定数量稳定排版。

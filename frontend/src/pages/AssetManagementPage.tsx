@@ -156,6 +156,8 @@ export default function AssetManagementPage() {
   const [episodeData, setEpisodeData] = useState<any>(null);
   const [docVersion, setDocVersion] = useState(0);
   const [assets, setAssets] = useState<AssetItem[]>([]);
+  const [assetTypeFilter, setAssetTypeFilter] = useState<string>("all");
+  const [assetStateFilter, setAssetStateFilter] = useState<string>("all");
   const [loading, setLoading] = useState(true);
   const [saving, setSaving] = useState(false);
   const [isDirty, setIsDirty] = useState(false);
@@ -686,7 +688,13 @@ export default function AssetManagementPage() {
   const readyCount = assets.filter((a) => a.status === "ready").length;
   const noneCount = assets.filter((a) => a.status === "none").length;
   const reusedCount = assets.filter((a) => a.reuse_status === "reused" || a.reused_from_project_id).length;
-  const displayAssets = sortAssetsForDisplay(assets);
+  const displayAssets = sortAssetsForDisplay(assets).filter((asset) => {
+    if (assetTypeFilter !== "all" && asset.type !== assetTypeFilter) return false;
+    if (assetStateFilter === "ready") return asset.status === "ready";
+    if (assetStateFilter === "pending") return asset.status !== "ready" && asset.status !== "none";
+    if (assetStateFilter === "variant") return Boolean(asset.state_variant || asset.base_asset_id);
+    return true;
+  });
 
   // ── Asset grid tab ──
   const assetGrid = (
@@ -1060,7 +1068,7 @@ export default function AssetManagementPage() {
           }}
         >
           <div style={{ textAlign: "center", width: "100%" }}>
-            <div style={{ color: "#70a7ff", fontSize: 40, lineHeight: 1 }}>＋</div>
+            <div style={{ color: "var(--color-primary)", fontSize: 40, lineHeight: 1 }}>＋</div>
             <div style={{ color: "#93a0b2", marginTop: 12, fontSize: 14 }}>新建资产</div>
           </div>
         </Card>
@@ -1086,9 +1094,22 @@ export default function AssetManagementPage() {
         }
       />
 
+      {assets.length > 0 && <Space wrap style={{ marginBottom: 16 }}>
+        <Typography.Text type="secondary">快速筛选</Typography.Text>
+        <Select value={assetTypeFilter} onChange={setAssetTypeFilter} style={{ width: 120 }} options={[
+          { value: "all", label: "全部类型" },
+          ...Object.entries(TYPE_CONFIG).map(([value, item]) => ({ value, label: item.label })),
+        ]} />
+        <Select value={assetStateFilter} onChange={setAssetStateFilter} style={{ width: 130 }} options={[
+          { value: "all", label: "全部状态" }, { value: "ready", label: "已就绪" },
+          { value: "pending", label: "待生成 / 生成中" }, { value: "variant", label: "仅看变体" },
+        ]} />
+        <Typography.Text type="secondary">显示 {displayAssets.length} 项</Typography.Text>
+      </Space>}
+
       {assets.length === 0
         ? <Empty description="暂无资产，请先完成剧本分析" style={{ marginTop: 40 }} />
-        : assetGrid}
+        : displayAssets.length ? assetGrid : <Empty description="没有符合筛选条件的资产" style={{ marginTop: 40 }} />}
 
       {/* ── 资产编辑器 Modal ── */}
       <Modal
@@ -1311,7 +1332,7 @@ export default function AssetManagementPage() {
                     gridTemplateColumns: "180px 1fr auto",
                     gap: 12,
                     alignItems: "center",
-                    border: item.current ? "1px solid #70a7ff" : "1px solid var(--border-default)",
+                    border: item.current ? "1px solid var(--color-primary)" : "1px solid var(--border-default)",
                     borderRadius: 8,
                     padding: 10,
                     background: item.current ? "rgba(112,167,255,0.08)" : "var(--bg-card)",

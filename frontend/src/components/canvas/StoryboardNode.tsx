@@ -158,7 +158,7 @@ function StoryboardNode({ data, selected, id }: NodeProps) {
         background: selected
           ? "linear-gradient(145deg, rgba(30,45,66,0.95) 0%, rgba(20,30,46,0.98) 100%)"
           : "linear-gradient(145deg, rgba(20,28,40,0.92) 0%, rgba(14,20,30,0.96) 100%)",
-        border: selected ? "1.5px solid #70a7ff" : "1.5px solid rgba(30,41,59,0.7)",
+        border: selected ? "1.5px solid #c5f955" : "1.5px solid rgba(255,255,255,0.12)",
         borderRadius: 12,
         fontSize: 13,
         boxShadow: selected
@@ -187,8 +187,8 @@ function StoryboardNode({ data, selected, id }: NodeProps) {
         type="target"
         position={Position.Left}
         style={{
-          background: "#70a7ff",
-          border: "2px solid #141921",
+          background: "#c5f955",
+          border: "2px solid #181818",
           width: 10,
           height: 10,
           zIndex: 1,
@@ -198,8 +198,8 @@ function StoryboardNode({ data, selected, id }: NodeProps) {
         type="source"
         position={Position.Right}
         style={{
-          background: "#70a7ff",
-          border: "2px solid #141921",
+          background: "#c5f955",
+          border: "2px solid #181818",
           width: 10,
           height: 10,
           zIndex: 1,
@@ -230,7 +230,7 @@ function StoryboardNode({ data, selected, id }: NodeProps) {
               background: isReady
                 ? "linear-gradient(135deg, #1a4a2e, #2d6b4a)"
                 : "linear-gradient(135deg, #1e2d42, #1a2840)",
-              color: isReady ? "#4ade80" : "#70a7ff",
+              color: isReady ? "#a8ea74" : "#c5f955",
               fontSize: 11,
               fontWeight: 700,
               boxShadow: isReady
@@ -240,7 +240,7 @@ function StoryboardNode({ data, selected, id }: NodeProps) {
           >
             {isReady ? "✓" : segmentId.replace(/^.*?(S\d+)$/, "$1")}
           </span>
-          <strong style={{ color: "#70a7ff", fontSize: 12, letterSpacing: "0.02em" }}>
+          <strong style={{ color: "#c5f955", fontSize: 12, letterSpacing: "0.02em" }}>
             {segmentId}
           </strong>
         </div>

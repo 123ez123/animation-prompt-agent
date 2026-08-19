@@ -9,7 +9,7 @@ from fastapi.responses import JSONResponse
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.staticfiles import StaticFiles
 
-from .config import settings
+from .config import settings as app_settings
 from .database import engine, ensure_schema_migrations, SessionLocal
 from .models import Base, Job, Project, ProjectFolder, User, UserSession
 from .services.auth import can_access_project, migrate_legacy_users
@@ -36,7 +36,7 @@ app = FastAPI(title="动画制作准备 Agent", version="0.1.0")
 async def enforce_tenant_boundary(request: Request, call_next):
     """所有 API 都需要登录；项目与文件链接由后端统一做归属校验。"""
     path = request.url.path
-    if path in {"/api/health", "/api/auth/login"} or not (path.startswith("/api/") or path.startswith("/files/")):
+    if app_settings.auth_dev_bypass or path in {"/api/health", "/api/auth/login"} or not (path.startswith("/api/") or path.startswith("/files/")):
         return await call_next(request)
     header = request.headers.get("Authorization", "")
     token = header[7:].strip() if header.startswith("Bearer ") else request.cookies.get("animation_session", "")

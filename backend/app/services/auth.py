@@ -47,6 +47,11 @@ def public_user(user: User) -> dict:
 
 
 def current_user(request: Request, db: Session = Depends(get_db)) -> User:
+    if settings.auth_dev_bypass:
+        user = db.query(User).filter(User.role == "admin", User.active == 1).order_by(User.created_at.asc()).first()
+        if user:
+            return user
+        raise HTTPException(503, "开发者模式未找到管理员账号")
     header = request.headers.get("Authorization", "")
     token = header[7:].strip() if header.startswith("Bearer ") else request.cookies.get("animation_session", "")
     if not token:

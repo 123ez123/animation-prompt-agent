@@ -815,6 +815,26 @@ def _voice_reference_name(name: str) -> str:
     return cleaned or str(name or '未命名角色')
 
 
+def _dedupe_generation_spec(prompt: str) -> str:
+    """兼容旧画布数据：提交前保证“生成规格”只有一份。"""
+    lines = str(prompt or "").splitlines()
+    first_spec = ""
+    body: list[str] = []
+    for line in lines:
+        compact = re.sub(r"\s+", "", line)
+        if compact == "生成规格":
+            continue
+        if all(token in compact for token in ("片段：", "镜头数：", "总时长：", "画幅：")):
+            if not first_spec:
+                first_spec = line.strip()
+            continue
+        body.append(line)
+    if not first_spec:
+        return "\n".join(body).strip()
+    body_text = "\n".join(body).strip()
+    return f"生成规格\n{first_spec}\n\n{body_text}".strip()
+
+
 def _build_video_content(pid: str, prompt: str, reference_media: list[dict]) -> tuple[list[dict], dict]:
     """构建火山方舟 content[]，并自动给提示词注入 @imageN / @voiceN。"""
     image_count = 0
@@ -857,7 +877,7 @@ def _build_video_content(pid: str, prompt: str, reference_media: list[dict]) -> 
             stats["image_source_bytes"] += source_bytes
             stats["image_compressed_bytes"] += compressed_bytes
 
-    cleaned = _strip_auto_reference_text(prompt)
+    cleaned = _dedupe_generation_spec(_strip_auto_reference_text(prompt))
     reference_parts: list[str] = []
     if voice_refs:
         # 音频参考是整条视频的全局输入，而不是逐帧附件。放在最前面并固定编号、角色、

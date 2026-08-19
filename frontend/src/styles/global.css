@@ -4,63 +4,64 @@
 
 :root {
   /* ── 主色调 ── */
-  --color-primary: #7aa7ff;
-  --color-primary-soft: rgba(122, 167, 255, 0.13);
-  --color-primary-glow: rgba(122, 167, 255, 0.22);
+  --color-primary: #c5f955;
+  --color-primary-soft: rgba(197, 249, 85, 0.13);
+  --color-primary-glow: rgba(197, 249, 85, 0.22);
+  --color-primary-gradient: linear-gradient(100deg, #c5f955 0%, #d7f57b 45%, #efa8c5 100%);
 
   /* ── 语义色 ── */
-  --color-success: #75d9a9;
-  --color-success-soft: rgba(117, 217, 169, 0.12);
-  --color-success-border: #27513d;
-  --color-warning: #e9bf68;
-  --color-warning-soft: rgba(233, 191, 104, 0.13);
-  --color-warning-border: #5a4522;
-  --color-danger: #ef7f78;
-  --color-danger-soft: rgba(239, 127, 120, 0.12);
-  --color-info: #70ced4;
-  --color-info-soft: rgba(112, 206, 212, 0.12);
+  --color-success: #a8ea74;
+  --color-success-soft: rgba(168, 234, 116, 0.12);
+  --color-success-border: #3c582f;
+  --color-warning: #ffcc63;
+  --color-warning-soft: rgba(255, 204, 99, 0.13);
+  --color-warning-border: #665025;
+  --color-danger: #ff8d9d;
+  --color-danger-soft: rgba(255, 141, 157, 0.12);
+  --color-info: #9de8d0;
+  --color-info-soft: rgba(157, 232, 208, 0.12);
 
   /* ── 资产类型色 ── */
-  --color-character: #f6b35d;
-  --color-character-soft: rgba(246, 179, 93, 0.13);
-  --color-location: #5bd2cf;
-  --color-location-soft: rgba(91, 210, 207, 0.12);
-  --color-prop: #b99af7;
-  --color-prop-soft: rgba(185, 154, 247, 0.12);
-  --color-vehicle: #ee93bd;
-  --color-vehicle-soft: rgba(238, 147, 189, 0.12);
-  --color-sound: #7bdca8;
-  --color-sound-soft: rgba(123, 220, 168, 0.12);
+  --color-character: #ffc66b;
+  --color-character-soft: rgba(255, 198, 107, 0.13);
+  --color-location: #78dbc5;
+  --color-location-soft: rgba(120, 219, 197, 0.12);
+  --color-prop: #c7a6ff;
+  --color-prop-soft: rgba(199, 166, 255, 0.12);
+  --color-vehicle: #f19cbd;
+  --color-vehicle-soft: rgba(241, 156, 189, 0.12);
+  --color-sound: #b5ea72;
+  --color-sound-soft: rgba(181, 234, 114, 0.12);
 
   /* ── 背景层次 (深→浅) ── */
-  --bg-app: #0b1113;
-  --bg-sidebar: #0d1216;
-  --bg-surface: #151c22;
-  --bg-card: #1a2229;
-  --bg-card-hover: #202b33;
-  --bg-input: #10171c;
-  --bg-toolbar: rgba(13, 18, 22, 0.94);
+  --bg-app: #0e0e0e;
+  --bg-sidebar: #101010;
+  --bg-surface: #151515;
+  --bg-card: #1b1b1b;
+  --bg-card-hover: #242424;
+  --bg-input: #202020;
+  --bg-toolbar: rgba(18, 18, 18, 0.94);
 
   /* ── 文字 ── */
-  --text-primary: #edf2f4;
-  --text-secondary: #a4b0bd;
-  --text-muted: #657587;
+  --text-primary: #eeeeee;
+  --text-secondary: #a4a4a4;
+  --text-muted: #727272;
 
   /* ── 边框 ── */
-  --border-default: #25313a;
-  --border-strong: #34424e;
-  --border-accent: rgba(122, 167, 255, 0.24);
+  --border-default: #303030;
+  --border-strong: #414141;
+  --border-accent: rgba(197, 249, 85, 0.34);
 
   /* ── 圆角 ── */
-  --radius-sm: 6px;
-  --radius-md: 10px;
-  --radius-lg: 14px;
+  --radius-sm: 8px;
+  --radius-md: 12px;
+  --radius-lg: 16px;
 
   /* ── 阴影 ── */
-  --shadow-card: 0 1px 3px rgba(0, 0, 0, 0.3), 0 0 0 1px rgba(255, 255, 255, 0.03);
-  --shadow-card-hover: 0 4px 16px rgba(0, 0, 0, 0.4), 0 0 0 1px rgba(122, 167, 255, 0.08);
-  --shadow-button: 0 2px 8px rgba(122, 167, 255, 0.2);
-  --shadow-fab: 0 4px 20px rgba(122, 167, 255, 0.3);
+  --shadow-card: 0 12px 30px rgba(0, 0, 0, 0.18), 0 0 0 1px rgba(255, 255, 255, 0.025);
+  --shadow-card-hover: 0 16px 38px rgba(0, 0, 0, 0.32), 0 0 0 1px rgba(197, 249, 85, 0.14);
+  --shadow-button: 0 6px 16px rgba(197, 249, 85, 0.16);
+  --shadow-fab: 0 12px 26px rgba(197, 249, 85, 0.22);
 
   /* ── 过渡 ── */
   --transition-fast: 0.15s ease;
@@ -83,6 +84,125 @@ html, body, #root {
   font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", "Microsoft YaHei", sans-serif;
   background: var(--bg-app);
   color: var(--text-primary);
+}
+
+/* ═══════════════════════════════════════════════════════
+   Meshy-inspired production workspace
+   深色工作台层级、单一荧光行动色、紧凑而安静的面板。
+   ═══════════════════════════════════════════════════════ */
+.ant-layout,
+.ant-layout-content {
+  background: var(--bg-app) !important;
+}
+
+.app-sidebar {
+  border-right: 1px solid #292929;
+  box-shadow: 8px 0 24px rgba(0, 0, 0, 0.14);
+}
+
+.app-sidebar .ant-menu-item,
+.app-sidebar .ant-menu-submenu-title {
+  margin-inline: 8px !important;
+  width: calc(100% - 16px) !important;
+  border-radius: 10px !important;
+}
+
+.app-sidebar .ant-menu-item-selected {
+  background: rgba(197, 249, 85, 0.14) !important;
+  color: #e9ffc0 !important;
+  box-shadow: inset 2px 0 0 var(--color-primary);
+}
+
+.ant-card {
+  background: var(--bg-card) !important;
+  border-color: var(--border-default) !important;
+  border-radius: var(--radius-lg) !important;
+  box-shadow: var(--shadow-card);
+}
+
+.ant-card .ant-card-head {
+  border-bottom-color: rgba(255, 255, 255, 0.065) !important;
+}
+
+.ant-input,
+.ant-input-affix-wrapper,
+.ant-input-number,
+.ant-select-selector,
+.ant-picker,
+.ant-upload-wrapper .ant-upload-drag {
+  background: var(--bg-input) !important;
+  border-color: #383838 !important;
+  border-radius: 10px !important;
+  box-shadow: none !important;
+}
+
+.ant-input:hover,
+.ant-input:focus,
+.ant-input-affix-wrapper-focused,
+.ant-select-focused .ant-select-selector,
+.ant-input-number-focused {
+  border-color: rgba(197, 249, 85, 0.72) !important;
+}
+
+.ant-btn {
+  border-radius: 10px;
+  font-weight: 600;
+  box-shadow: none;
+}
+
+.ant-btn-primary {
+  background: var(--color-primary-gradient) !important;
+  border: 0 !important;
+  color: #171717 !important;
+  box-shadow: var(--shadow-button) !important;
+}
+
+.ant-btn-primary:hover,
+.ant-btn-primary:focus {
+  background: linear-gradient(100deg, #d4ff70 0%, #e5fb97 45%, #f5b5d0 100%) !important;
+  color: #111 !important;
+  filter: brightness(1.03);
+}
+
+.ant-btn-default {
+  background: #252525 !important;
+  border-color: #3c3c3c !important;
+  color: #e8e8e8 !important;
+}
+
+.ant-btn-default:hover {
+  border-color: rgba(197, 249, 85, 0.62) !important;
+  color: #eaffbd !important;
+  background: #2b2b2b !important;
+}
+
+/* 保持按钮轻快，而不是以缩放造成页面跳动。 */
+.ant-btn:not(.ant-btn-link):not(.ant-btn-text):hover {
+  transform: none;
+}
+
+.ant-tabs .ant-tabs-ink-bar {
+  background: var(--color-primary-gradient) !important;
+  height: 3px !important;
+  border-radius: 3px;
+}
+
+.ant-tabs .ant-tabs-tab.ant-tabs-tab-active .ant-tabs-tab-btn,
+.ant-radio-wrapper-checked,
+.ant-checkbox-wrapper-checked {
+  color: #e5ffc0 !important;
+}
+
+.ant-switch.ant-switch-checked {
+  background: var(--color-primary) !important;
+}
+
+.ant-tag {
+  border-radius: 999px;
+}
+
+.workspace-page {
+  max-width: 1880px;
 }
 
 /* ═══════════════════════════════════════════════════════
@@ -716,6 +836,8 @@ html, body, #root {
 
 .react-flow {
   background: var(--bg-app) !important;
+  position: relative;
+  z-index: 1;
 }
 
 .react-flow__background {
@@ -737,6 +859,24 @@ html, body, #root {
 
 .react-flow__edge-path {
   stroke: var(--color-primary) !important;
+}
+
+/* 复杂画布拖动时降级为普通细线：保留关系可见，同时避免渐变/滤镜带来的重绘压力。 */
+.canvas-node-dragging .react-flow__edges {
+  opacity: 0.62;
+}
+
+.canvas-node-dragging .react-flow__edge-path {
+  stroke: #52627b !important;
+  stroke-width: 1px !important;
+  stroke-dasharray: none !important;
+  opacity: 0.7 !important;
+  filter: none !important;
+  transition: none !important;
+}
+
+.canvas-node-dragging .react-flow__edge-textwrapper {
+  display: none;
 }
 
 .react-flow__minimap {

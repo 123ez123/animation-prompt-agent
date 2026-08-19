@@ -21,11 +21,17 @@ ReactDOM.createRoot(document.getElementById("root")!).render(
         theme={{
           algorithm: theme.darkAlgorithm,
           token: {
-            colorPrimary: "#6c9fff",
-            borderRadius: 8,
-            colorBgContainer: "#151a23",
-            colorBgElevated: "#1a202b",
-            colorBgLayout: "#0b0e14",
+            colorPrimary: "#c5f955",
+            colorInfo: "#c5f955",
+            colorSuccess: "#a8ea74",
+            colorWarning: "#ffcc63",
+            borderRadius: 10,
+            colorText: "#eeeeee",
+            colorTextSecondary: "#989898",
+            colorBorder: "#303030",
+            colorBgContainer: "#1b1b1b",
+            colorBgElevated: "#232323",
+            colorBgLayout: "#0e0e0e",
           },
         }}
       >

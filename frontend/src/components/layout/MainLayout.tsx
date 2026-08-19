@@ -21,7 +21,7 @@ export default function MainLayout() {
           }}
           style={{
             margin: 0,
-            padding: 24,
+            padding: 16,
             background: "var(--bg-app)",
             minHeight: "100vh",
             overflow: "auto",

@@ -32,13 +32,20 @@ function loadStoredJob(): JobState {
     const raw = window.localStorage.getItem(JOB_STORAGE_KEY);
     if (!raw) return { jobId: null, kind: null, status: null, result: null, error: null };
     const parsed = JSON.parse(raw);
-    return {
+    const restored = {
       jobId: parsed.jobId || null,
       kind: parsed.kind || null,
       status: parsed.status || null,
       result: parsed.result || null,
       error: parsed.error || null,
     };
+    // 只恢复真正仍在执行的任务。历史成功/失败任务应留在任务中心，不能在
+    // 用户重新进入项目时再次弹窗打断工作。
+    if (["success", "failed", "canceled"].includes(restored.status || "")) {
+      window.localStorage.removeItem(JOB_STORAGE_KEY);
+      return { jobId: null, kind: null, status: null, result: null, error: null };
+    }
+    return restored;
   } catch {
     return { jobId: null, kind: null, status: null, result: null, error: null };
   }
@@ -46,7 +53,7 @@ function loadStoredJob(): JobState {
 
 function saveStoredJob(state: JobState) {
   try {
-    if (!state.jobId) {
+    if (!state.jobId || ["success", "failed", "canceled"].includes(state.status || "")) {
       window.localStorage.removeItem(JOB_STORAGE_KEY);
       return;
     }

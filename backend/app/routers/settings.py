@@ -26,7 +26,9 @@ def _resolve_secret_value(new_value: str, saved_value: str, env_value: str) -> s
         return str(saved_value or env_value or "")
     return new_value
 
-_BUILTIN_SKILL = Path(__file__).resolve().parents[3] / "prompts" / "prompt_skill.md"
+# settings.py 位于 backend/app/routers/；主动画 Skill 位于 backend/prompts/。
+# 这里不能指向仓库根目录的 prompts/，否则 data/ 里还没有用户覆盖文件时会静默得到空 Skill。
+_BUILTIN_SKILL = Path(__file__).resolve().parents[2] / "prompts" / "prompt_skill.md"
 
 # 旧的主 Seedance Skill 继续作为“动画制作”默认值，确保已有项目不受影响。
 LIVE_ACTION_VIDEO_PROMPT_SKILL = """# 实拍电影视频提示词 Skill

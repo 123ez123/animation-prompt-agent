@@ -27,7 +27,9 @@ def _cleanup_orphaned_jobs():
     """启动时清理因服务器重启而中断的后台任务。"""
     db = SessionLocal()
     try:
-        orphaned = db.query(Job).filter(Job.status == "running").all()
+        # queued/pending 同样依赖本进程的 asyncio task；重启后不会自行恢复，不能
+        # 永久显示“排队中”。统一标为可见失败，用户可明确重试。
+        orphaned = db.query(Job).filter(Job.status.in_(["pending", "running"])).all()
         for job in orphaned:
             job.status = "failed"
             job.error = "服务器重启导致任务中断"

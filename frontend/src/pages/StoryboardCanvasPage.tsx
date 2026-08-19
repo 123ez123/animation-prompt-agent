@@ -165,6 +165,45 @@ interface CanvasViewport {
 
 const viewportCache = new Map<string, CanvasViewport>();
 
+/**
+ * The server is the durable source of truth, but a user can leave the canvas
+ * before the debounced save reaches it. Keep the most recent viewport in this
+ * browser session as an immediate recovery layer, so returning to the canvas
+ * never jumps back to the global overview.
+ */
+function viewportStorageKey(pid: string) {
+  return `animation-prompt-agent:storyboard-viewport:${pid}`;
+}
+
+function readCachedViewport(pid: string): CanvasViewport | undefined {
+  const memoryViewport = viewportCache.get(pid);
+  if (memoryViewport) return memoryViewport;
+  try {
+    const raw = window.sessionStorage.getItem(viewportStorageKey(pid));
+    if (!raw) return undefined;
+    const value = JSON.parse(raw);
+    const x = Number(value?.x);
+    const y = Number(value?.y);
+    const zoom = Number(value?.zoom);
+    if (Number.isFinite(x) && Number.isFinite(y) && Number.isFinite(zoom) && zoom > 0) {
+      return { x, y, zoom };
+    }
+  } catch {
+    // Storage is an optional recovery layer; a blocked/corrupt value must not
+    // prevent the canvas itself from loading.
+  }
+  return undefined;
+}
+
+function cacheViewport(pid: string, viewport: CanvasViewport) {
+  viewportCache.set(pid, viewport);
+  try {
+    window.sessionStorage.setItem(viewportStorageKey(pid), JSON.stringify(viewport));
+  } catch {
+    // The backend save below still persists the viewport when storage is full.
+  }
+}
+
 // ── Column layout ──────────────────────────────────────
 
 const NODE_H = 460;
@@ -405,7 +444,7 @@ async function saveCanvasNow(
     clearTimeout(timerRef.current);
     timerRef.current = null;
   }
-  if (viewport) viewportCache.set(pid, viewport);
+  if (viewport) cacheViewport(pid, viewport);
   window.dispatchEvent(new CustomEvent("canvas-save-status", { detail: "saving" }));
   await saveStoryboard(pid, serializeCanvasPayload(nodes, edges, viewport || viewportCache.get(pid)), { silent });
   window.dispatchEvent(new CustomEvent("canvas-save-status", { detail: "saved" }));
@@ -418,7 +457,7 @@ function debouncedSave(
   timerRef: React.MutableRefObject<ReturnType<typeof setTimeout> | null>,
   viewport?: CanvasViewport | null,
 ) {
-  if (viewport) viewportCache.set(pid, viewport);
+  if (viewport) cacheViewport(pid, viewport);
   window.dispatchEvent(new CustomEvent("canvas-save-status", { detail: "dirty" }));
   if (timerRef.current) clearTimeout(timerRef.current);
   timerRef.current = setTimeout(async () => {
@@ -825,7 +864,9 @@ function InnerCanvas({
   const didInitialFitRef = useRef(false);
 
   useEffect(() => {
-    if (didInitialFitRef.current || nodes.length === 0) return;
+    // A restored viewport is intentional user context. Do not overwrite it
+    // with fitView when navigating back to this page.
+    if (didInitialFitRef.current || initialViewportRef.current || nodes.length === 0) return;
     didInitialFitRef.current = true;
     // 首次进入画布时做一次全局适配：已有保存视角仍可继续保存，但不会让用户一进来就迷失在空白区域。
     window.setTimeout(() => fitView({ padding: 0.18, duration: 450 }), 80);
@@ -1220,6 +1261,22 @@ function InnerCanvas({
     window.addEventListener("storyboard-prompt-change", handler);
     return () => window.removeEventListener("storyboard-prompt-change", handler);
   }, [updateNodeDataStable]);
+
+  // 外部页面（提示词页/后台任务）同步到画布时，只更新变更的节点；不能通过
+  // nodesVersion 重置整个 React Flow，否则拖动和图片加载时会出现整块闪烁。
+  useEffect(() => {
+    const handler = (event: Event) => {
+      const detail = (event as CustomEvent).detail || {};
+      if (!detail.nodeId || !detail.patch || typeof detail.patch !== "object") return;
+      setNodes((nds) => nds.map((node) =>
+        node.id === detail.nodeId
+          ? { ...node, data: { ...(node.data as Record<string, unknown>), ...detail.patch } }
+          : node,
+      ));
+    };
+    window.addEventListener("storyboard-external-node-patch", handler);
+    return () => window.removeEventListener("storyboard-external-node-patch", handler);
+  }, [setNodes]);
 
   useEffect(() => {
     const handler = (event: Event) => {
@@ -2845,15 +2902,20 @@ export default function StoryboardCanvasPage() {
         getStoryboard(pid),
       ]);
       setProject(proj);
-      const loadedViewport = sbData.viewport && typeof sbData.viewport.zoom === "number"
+      const serverViewport = sbData.viewport && typeof sbData.viewport.zoom === "number"
         ? {
             x: Number(sbData.viewport.x || 0),
             y: Number(sbData.viewport.y || 0),
             zoom: Number(sbData.viewport.zoom || 1),
           }
         : undefined;
+      // Prefer the current browser-session value: it is written immediately on
+      // pan/zoom, while the server value is intentionally debounced. This makes
+      // a quick page switch (or a refresh just after moving) return to exactly
+      // the place the user was viewing.
+      const loadedViewport = readCachedViewport(pid) || serverViewport;
       setSavedViewport(loadedViewport);
-      if (loadedViewport) viewportCache.set(pid, loadedViewport);
+      if (loadedViewport) cacheViewport(pid, loadedViewport);
 
       const segments = epDoc.data?.segments || [];
       const prompts = promptDoc.data?.prompts || [];
@@ -3270,8 +3332,8 @@ export default function StoryboardCanvasPage() {
                 }
               }
             } catch {
-              clearInterval(pollTimer);
-              setRenderingJobs((prev) => { const next = new Set(prev); next.delete(nodeId); return next; });
+              // 连接短暂失败时不能丢掉恢复中的任务；保留 renderJobId，后续轮询或
+              // 画布的 4 秒服务端同步都会把后台已完成的媒体补回来。
             }
           }, 3000);
         }
@@ -3307,16 +3369,33 @@ export default function StoryboardCanvasPage() {
         const remoteById = new Map<string, any>(remote.nodes.map((node: any) => [node.id, node]));
         const currentNodes = canvasNodesRef.current;
         let changed = false;
+        const nodePatches: Array<{ nodeId: string; patch: Record<string, unknown> }> = [];
         const nextNodes = currentNodes.map((node: any) => {
           const remoteNode = remoteById.get(node.id);
           if (!remoteNode?.data) return node;
           const remoteData = remoteNode.data;
           let patch: Record<string, unknown> | null = null;
 
+          // 只接受后端明确标记为“提示词页刚重生成”的新版本；这样不会覆盖画布
+          // 中用户正在编辑但尚未保存的文字。
+          if (
+            node.type === "storyboardNode"
+            && remoteData.promptUpdatedAt
+            && Number(remoteData.promptUpdatedAt) > Number(node.data?.promptUpdatedAt || 0)
+          ) {
+            patch = {
+              ...(patch || {}),
+              prompt: remoteData.prompt || remoteData.preview || "",
+              preview: remoteData.preview || remoteData.prompt || "",
+              promptUpdatedAt: remoteData.promptUpdatedAt,
+            };
+          }
+
           if (node.type === "assetNode" && remoteData.imageUrl && remoteData.imageUrl !== node.data?.imageUrl) {
-            patch = { imageUrl: remoteData.imageUrl };
+            patch = { ...(patch || {}), imageUrl: remoteData.imageUrl };
           } else if (node.type === "storyboardNode" && remoteData.imageUrl && remoteData.imageUrl !== node.data?.imageUrl) {
             patch = {
+              ...(patch || {}),
               imageUrl: remoteData.imageUrl,
               status: remoteData.status || "ready",
               renderJobId: remoteData.renderJobId || null,
@@ -3326,6 +3405,7 @@ export default function StoryboardCanvasPage() {
             };
           } else if (node.type === "videoNode" && remoteData.videoUrl && remoteData.videoUrl !== node.data?.videoUrl) {
             patch = {
+              ...(patch || {}),
               videoUrl: remoteData.videoUrl,
               status: remoteData.status || "ready",
               renderJobId: remoteData.renderJobId || null,
@@ -3339,12 +3419,16 @@ export default function StoryboardCanvasPage() {
 
           if (!patch) return node;
           changed = true;
+          nodePatches.push({ nodeId: node.id, patch });
           return { ...node, data: { ...node.data, ...patch } };
         });
 
         if (changed && !disposed) {
           setCanvasNodes(nextNodes);
-          setNodesVersion((value) => value + 1);
+          // 内部画布按单节点打补丁，避免 setNodes(initialNodes) 造成画布一闪一闪。
+          for (const item of nodePatches) {
+            window.dispatchEvent(new CustomEvent("storyboard-external-node-patch", { detail: item }));
+          }
         }
 
         // 服务端会拒绝写入指向自由生图节点的遗留误连线。
@@ -3816,16 +3900,9 @@ export default function StoryboardCanvasPage() {
                     resolve();
                   }
                 } catch {
-                  clearInterval(pollTimer);
-                  completed++;
-                  setBatchDone(completed);
-                  setRenderingJobs((prev) => {
-                    const next = new Set(prev);
-                    next.delete(j.segmentId);
-                    return next;
-                  });
-                  failedItems.push({ segmentId: j.segmentId, error: "查询任务状态失败" });
-                  resolve();
+                  // 网络短断不能把后台任务误判为失败。保留 jobId 与轮询，下一轮会
+                  // 自动补到后端已经完成的图片；用户不需要刷新页面。
+                  // 真正的失败只以服务端 job.status === failed 为准。
                 }
               }, 3000);
             }),
@@ -4139,7 +4216,7 @@ export default function StoryboardCanvasPage() {
           n.data?.preview || "", n.data?.imagePool || [],
         );
         return { id: n.id, type: nodeType, position: n.position,
-          data: { segmentId: n.data?.segmentId, scene: n.data?.scene, duration: n.data?.duration, preview: serializedPreview, prompt: serializedPreview, imageUrl: n.data?.imageUrl, status: n.data?.status, assetChips: n.data?.assetChips, renderJobId: n.data?.renderJobId, imagePool: updatedPool, generationMode: n.data?.generationMode, versions: n.data?.versions, currentVersionId: n.data?.currentVersionId, approvedVersionId: n.data?.approvedVersionId } };
+          data: { segmentId: n.data?.segmentId, scene: n.data?.scene, duration: n.data?.duration, preview: serializedPreview, prompt: serializedPreview, promptUpdatedAt: n.data?.promptUpdatedAt, imageUrl: n.data?.imageUrl, status: n.data?.status, assetChips: n.data?.assetChips, renderJobId: n.data?.renderJobId, imagePool: updatedPool, generationMode: n.data?.generationMode, versions: n.data?.versions, currentVersionId: n.data?.currentVersionId, approvedVersionId: n.data?.approvedVersionId } };
       };
       const payload = {
         nodes: canvasNodes.map(saveMapper),

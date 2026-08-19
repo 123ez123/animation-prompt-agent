@@ -8,9 +8,11 @@ import re
 import secrets
 import threading
 import time
+from io import BytesIO
 from pathlib import Path
 
 from fastapi import APIRouter, Depends, HTTPException, Query
+from PIL import Image, ImageOps
 from sqlalchemy.orm import Session
 
 from ..config import settings
@@ -26,6 +28,14 @@ router = APIRouter(prefix="/api/projects/{pid}/storyboard", tags=["storyboard"])
 _storyboard_locks: dict[str, threading.Lock] = {}
 _storyboard_locks_guard = threading.Lock()
 MAX_NODE_VERSIONS = 20
+VIDEO_REFERENCE_MAX_EDGE = 2048
+VIDEO_REFERENCE_JPEG_QUALITY = 92
+# Keep a margin below the provider's undocumented HTTP body ceiling. We reject
+# visibly rather than silently dropping a character or scene reference.
+VIDEO_REQUEST_SAFE_BYTES = 18 * 1024 * 1024
+# 批量构图图不能把几十个任务同时推给上游。这个限制覆盖所有批次，避免多个
+# 浏览器页面同时点击“批量生成”时又形成一次突发流量。
+_batch_render_semaphore = asyncio.Semaphore(3)
 
 
 def _get_storyboard_lock(pid: str) -> threading.Lock:
@@ -34,6 +44,132 @@ def _get_storyboard_lock(pid: str) -> threading.Lock:
         if pid not in _storyboard_locks:
             _storyboard_locks[pid] = threading.Lock()
     return _storyboard_locks[pid]
+
+
+def _persist_storyboard_node_job(
+    db: Session, pid: str, node_id: str, job_id: str | None, status: str,
+    *, error: str = "", expected_job_id: str | None = None,
+) -> None:
+    """把任务归属原子写入画布节点，页面离开也不会丢失追踪关系。"""
+    with _get_storyboard_lock(pid):
+        doc = db.query(Document).filter_by(project_id=pid, kind="storyboard").first()
+        if not doc:
+            return
+        try:
+            storyboard = json.loads(doc.data)
+        except (TypeError, json.JSONDecodeError):
+            return
+        changed = False
+        for node in storyboard.get("nodes", []):
+            data = node.get("data") if isinstance(node.get("data"), dict) else None
+            if data is None:
+                continue
+            if str(node.get("id")) != node_id and str(data.get("segmentId") or "") != node_id:
+                continue
+            # 老任务完成/失败时不能清掉后来重新提交的新任务。
+            if expected_job_id and data.get("renderJobId") != expected_job_id:
+                continue
+            if not expected_job_id and job_id is not None and data.get("renderJobId") not in (None, "", job_id):
+                continue
+            data["renderJobId"] = job_id
+            data["status"] = status
+            if error:
+                data["generationError"] = error
+            elif "generationError" in data:
+                data.pop("generationError", None)
+            changed = True
+            break
+        if changed:
+            doc.data = json.dumps(storyboard, ensure_ascii=False)
+            doc.version = int(doc.version or 0) + 1
+
+
+def _job_result_dict(job: Job | None) -> dict:
+    """安全读取任务进度，并保留批次追踪字段。"""
+    if not job or not job.result:
+        return {}
+    try:
+        value = json.loads(job.result)
+        return value if isinstance(value, dict) else {}
+    except (TypeError, json.JSONDecodeError):
+        return {}
+
+
+def _batch_tracking_fields(job: Job | None) -> dict:
+    data = _job_result_dict(job)
+    return {
+        key: data[key]
+        for key in ("batch_id", "queue_index", "queue_total")
+        if data.get(key) is not None
+    }
+
+
+def _extract_shot_count(visual_prompt: str) -> int:
+    """从结构化提示词读取镜头数，并兼容历史自然语言提示词。
+
+    新提示词以“镜头数：N”为唯一正式契约；历史内容没有该字段时，才退回到
+    “N 个镜头”、编号镜头或清晰的转场符号。明确说明单一连续镜头时绝不因
+    景别变化而拆格。
+    """
+    text = visual_prompt or ""
+    for pattern in (
+        r"镜头数\s*[：:]\s*(\d+)",
+        r"(\d+)\s*个镜头",
+        r"镜头数量\s*[：:]\s*(\d+)",
+    ):
+        match = re.search(pattern, text)
+        if match:
+            return max(1, min(int(match.group(1)), 6))
+
+    if re.search(r"单一无内部剪辑|单一连续镜头|单镜头|只有\s*1\s*个镜头", text):
+        return 1
+
+    numbered = {int(value) for value in re.findall(r"(?:^|\n)\s*镜头\s*(\d+)\s*[：:]", text)}
+    if len(numbered) > 1:
+        return min(len(numbered), 6)
+
+    # 旧提示词常把镜头切换写成“全景→中景”而没有镜头数。这里仅作为兼容，
+    # 不把“可含内部切换”等模糊描述计入，避免误拆真正的一镜到底。
+    transitions = re.findall(r"(?:硬切|切至|切换至|转至|→)", text)
+    if transitions:
+        return min(len(transitions) + 1, 6)
+    return 1
+
+
+async def _run_queued_storyboard_render(
+    pid: str,
+    job_id: str,
+    segment_id: str,
+    prompt: str,
+    asset_path_map: dict[str, str],
+    model_name: str,
+    reference_images: list[dict],
+    mode: str,
+) -> None:
+    """批量任务的受控入口：排队时不占用上游并发，运行时最多三张。"""
+    from ..database import SessionLocal
+
+    async with _batch_render_semaphore:
+        db = SessionLocal()
+        try:
+            job = db.query(Job).filter_by(id=job_id).first()
+            if not job or job.status in {"success", "failed", "canceled"}:
+                return
+            job.status = "running"
+            job.result = json.dumps({
+                **_batch_tracking_fields(job),
+                "stage": "submitting",
+                "segment_id": segment_id,
+                "prompt_source": "video_prompt" if prompt else "none",
+            }, ensure_ascii=False)
+            db.commit()
+        finally:
+            db.close()
+
+        await _render_image(
+            pid, job_id, segment_id, prompt, asset_path_map,
+            model_name, reference_images, mode,
+        )
 
 
 def _normalize_video_duration(model: str | None, duration: int) -> int:
@@ -272,6 +408,8 @@ async def render_storyboard(pid: str, body: dict, db: Session = Depends(get_db))
         "mode": mode,
     }, ensure_ascii=False)
     db.add(job)
+    if mode != "result":
+        _persist_storyboard_node_job(db, pid, segment_id, job_id, "generating")
     add_operation_log(
         db,
         project_id=pid,
@@ -319,6 +457,8 @@ async def batch_render_storyboard(pid: str, body: dict, db: Session = Depends(ge
             prompt_map[p["segment_id"]] = p.get("prompt", "")
 
     jobs = []
+    queued_work: list[tuple[str, str, str, dict[str, str], str, list[dict], str]] = []
+    batch_id = f"batch_{secrets.token_hex(6)}"
 
     for seg in segments:
         segment_id = seg.get("segment_id", "")
@@ -347,9 +487,13 @@ async def batch_render_storyboard(pid: str, body: dict, db: Session = Depends(ge
                 seg_asset_paths[aid] = asset_path_map_global[aid]
 
         job_id = f"job_{secrets.token_hex(6)}"
-        job = Job(id=job_id, project_id=pid, kind="render_storyboard", status="running")
+        # 先完整地把整个批次落库，再启动后台队列。这样接口不会出现只创建了一半
+        # 任务却返回错误的情况，页面也始终可以用 jobId 恢复进度。
+        job = Job(id=job_id, project_id=pid, kind="render_storyboard", status="pending")
         job.result = json.dumps({
-            "stage": "submitting", "segment_id": segment_id,
+            "batch_id": batch_id,
+            "queue_index": len(jobs) + 1,
+            "stage": "queued", "segment_id": segment_id,
             "prompt_source": "video_prompt" if prompt_text else "none",
             "reference_assets": list(seg_asset_paths.keys()),
             "canvas_sources": len(reference_images),
@@ -361,18 +505,51 @@ async def batch_render_storyboard(pid: str, body: dict, db: Session = Depends(ge
             project_id=pid,
             action="storyboard.render.submit",
             status="running",
-            message=f"提交构图生成：{segment_id}",
-            detail={"segment_id": segment_id, "job_id": job_id, "reference_count": len(seg_asset_paths) + len(reference_images), "mode": mode},
+            message=f"构图任务已入队：{segment_id}",
+            detail={"segment_id": segment_id, "job_id": job_id, "batch_id": batch_id, "reference_count": len(seg_asset_paths) + len(reference_images), "mode": mode},
         )
-        db.commit()
+        jobs.append({"segment_id": segment_id, "job_id": job_id})
+        queued_work.append((job_id, segment_id, prompt_text, seg_asset_paths, model_name, reference_images, mode))
 
-        asyncio.create_task(_render_image(
+    if not jobs:
+        raise HTTPException(400, "没有可提交的分段，请检查每段是否有提示词")
+
+    for job in db.query(Job).filter(Job.id.in_([item[0] for item in queued_work])).all():
+        payload = _job_result_dict(job)
+        payload["queue_total"] = len(jobs)
+        job.result = json.dumps(payload, ensure_ascii=False)
+    for item in queued_work:
+        _persist_storyboard_node_job(db, pid, item[1], item[0], "queued")
+    db.commit()
+
+    # 所有 job 已提交成功后才创建任务；信号量将上游并发控制为最多三张。
+    for job_id, segment_id, prompt_text, seg_asset_paths, model_name, reference_images, mode in queued_work:
+        asyncio.create_task(_run_queued_storyboard_render(
             pid, job_id, segment_id, prompt_text, seg_asset_paths,
             model_name, reference_images, mode,
         ))
-        jobs.append({"segment_id": segment_id, "job_id": job_id})
 
-    return {"jobs": jobs, "total": len(jobs)}
+    return {"batch_id": batch_id, "jobs": jobs, "total": len(jobs), "concurrency": 3}
+
+
+@router.get("/batches/{batch_id}")
+def get_storyboard_render_batch(pid: str, batch_id: str, db: Session = Depends(get_db)):
+    """批次摘要，供页面重连或恢复时重建进度。"""
+    matched = [
+        job for job in db.query(Job).filter_by(project_id=pid, kind="render_storyboard").all()
+        if _job_result_dict(job).get("batch_id") == batch_id
+    ]
+    if not matched:
+        raise HTTPException(404, "批次不存在")
+    counts = {"pending": 0, "running": 0, "success": 0, "failed": 0}
+    for job in matched:
+        counts[job.status] = counts.get(job.status, 0) + 1
+    return {
+        "batch_id": batch_id,
+        "total": len(matched),
+        "counts": counts,
+        "jobs": [{"segment_id": _job_result_dict(job).get("segment_id", ""), "job_id": job.id, "status": job.status} for job in matched],
+    }
 
 
 @router.post("/video-render")
@@ -380,7 +557,12 @@ async def render_video_node(pid: str, body: dict, db: Session = Depends(get_db))
     """为无限画布视频节点生成视频 — 火山方舟 Seedance，默认 480p mini。"""
     node_id = str(body.get("node_id") or "").strip()
     prompt = str(body.get("prompt") or "").strip()
-    reference_media = body.get("reference_media") or []
+    # 构图图只供人在画布上审核镜头，绝不作为视频输入。即使旧前端仍上传，
+    # 后端也要在入口处丢弃，避免宫格构图干扰生成或放大请求体。
+    reference_media = [
+        item for item in (body.get("reference_media") or [])
+        if "构图" not in str(item.get("role") or "")
+    ]
     if not node_id:
         raise HTTPException(400, "需要 node_id")
     if not prompt:
@@ -415,11 +597,22 @@ async def render_video_node(pid: str, body: dict, db: Session = Depends(get_db))
         pass
 
     content, ref_stats = _build_video_content(pid, prompt, reference_media)
-    # 构图图通常已经包含人物站位与画面关系；发生真人误判时可作为视觉兜底，声音参考继续保留。
+    # content_bytes includes the base64 expansion and is therefore the value
+    # that matters for the provider's HTTP limit, not the original file size.
+    if ref_stats["content_bytes"] > VIDEO_REQUEST_SAFE_BYTES:
+        raise HTTPException(
+            413,
+            detail=(
+                f"视频参考在 2048px 高质量压缩后仍有 "
+                f"{ref_stats['content_bytes'] / 1024 / 1024:.1f}MB，"
+                f"超过安全提交上限 {VIDEO_REQUEST_SAFE_BYTES / 1024 / 1024:.0f}MB。"
+                "系统未省略任何参考图，请检查是否有异常大的素材。"
+            ),
+        )
+    # 发生真人误判时仅保留音频参考重试；构图图不属于视频输入。
     fallback_media = [
         item for item in reference_media
         if str(item.get("media_type") or item.get("mediaType") or "image") == "audio"
-        or "构图" in str(item.get("role") or "")
     ]
     fallback_content: list[dict] | None = None
     fallback_stats: dict | None = None
@@ -441,6 +634,7 @@ async def render_video_node(pid: str, body: dict, db: Session = Depends(get_db))
         "reference_media": ref_stats,
     }, ensure_ascii=False)
     db.add(job)
+    _persist_storyboard_node_job(db, pid, node_id, job_id, "generating")
     add_operation_log(
         db,
         project_id=pid,
@@ -547,6 +741,60 @@ def _local_file_to_data_uri(pid: str, url: str, allowed_prefix: str = "") -> str
     return f"data:{mime};base64,{base64.b64encode(raw).decode()}"
 
 
+def _video_reference_image_to_data_uri(pid: str, url: str) -> tuple[str | None, int, int]:
+    """Create an in-memory 2048px high-quality JPEG for a video reference.
+
+    This never changes the original asset. Returning both source/output bytes
+    lets the job explain its real payload size when a provider limit is hit.
+    """
+    if url.startswith("http://") or url.startswith("https://"):
+        # Remote URLs are already compact request fields; the provider fetches
+        # them itself, so there is no local binary payload to optimize here.
+        return url, 0, 0
+    try:
+        if url.startswith("data:"):
+            header, encoded = url.split(",", 1)
+            if ";base64" not in header.lower():
+                return None, 0, 0
+            raw = base64.b64decode(encoded)
+        elif url.startswith("/files/"):
+            rest = url[len("/files/"):]
+            parts = rest.split("/", 1)
+            if len(parts) != 2:
+                return None, 0, 0
+            source_pid, relative = parts
+            root = project_data_dir(source_pid or pid).resolve()
+            full = (root / relative).resolve()
+            full.relative_to(root)
+            if not full.is_file():
+                return None, 0, 0
+            raw = full.read_bytes()
+        else:
+            return None, 0, 0
+
+        with Image.open(BytesIO(raw)) as source:
+            image = ImageOps.exif_transpose(source).convert("RGBA")
+            image.thumbnail((VIDEO_REFERENCE_MAX_EDGE, VIDEO_REFERENCE_MAX_EDGE), Image.Resampling.LANCZOS)
+            # JPEG has no alpha. White is a neutral backdrop for transparent
+            # character turnarounds and retains their edge detail.
+            flattened = Image.new("RGB", image.size, "white")
+            flattened.paste(image, mask=image.getchannel("A"))
+            output = BytesIO()
+            flattened.save(
+                output,
+                format="JPEG",
+                quality=VIDEO_REFERENCE_JPEG_QUALITY,
+                optimize=True,
+                progressive=True,
+                subsampling=0,
+            )
+        encoded_output = output.getvalue()
+        uri = f"data:image/jpeg;base64,{base64.b64encode(encoded_output).decode()}"
+        return uri, len(raw), len(encoded_output)
+    except Exception:
+        return None, 0, 0
+
+
 def _strip_auto_reference_text(prompt: str) -> str:
     """清理旧的自动素材引用，避免残留编号和当前画布连线重新编号冲突。"""
     cleaned = re.sub(r'^@(?:audio|voice|image|图)\d+[^\n]*(?:\n|$)', '', prompt or '', flags=re.MULTILINE | re.IGNORECASE)
@@ -561,13 +809,25 @@ def _strip_auto_reference_text(prompt: str) -> str:
     return re.sub(r'\n{3,}', '\n\n', cleaned).strip()
 
 
+def _voice_reference_name(name: str) -> str:
+    """将资产卡名称还原成视频提示词中可直接指认的角色名。"""
+    cleaned = re.sub(r'\s*(?:角色)?音色(?:参考)?\s*$', '', str(name or '')).strip()
+    return cleaned or str(name or '未命名角色')
+
+
 def _build_video_content(pid: str, prompt: str, reference_media: list[dict]) -> tuple[list[dict], dict]:
     """构建火山方舟 content[]，并自动给提示词注入 @imageN / @voiceN。"""
     image_count = 0
     voice_count = 0
     content: list[dict] = []
-    ref_lines: list[str] = []
-    stats = {"images": 0, "audio": 0, "skipped": 0}
+    image_ref_lines: list[str] = []
+    voice_refs: list[tuple[int, str]] = []
+    stats = {
+        "images": 0, "audio": 0, "skipped": 0,
+        "image_source_bytes": 0, "image_compressed_bytes": 0,
+        "reference_max_edge": VIDEO_REFERENCE_MAX_EDGE,
+        "reference_jpeg_quality": VIDEO_REFERENCE_JPEG_QUALITY,
+    }
 
     for ref in reference_media[:12]:
         url = str(ref.get("url") or "").strip()
@@ -582,28 +842,51 @@ def _build_video_content(pid: str, prompt: str, reference_media: list[dict]) -> 
                 stats["skipped"] += 1
                 continue
             voice_count += 1
-            # 明确告诉 Seedance：这是谁的角色音色，用这个音色给该角色配音（对白/旁白都用它）
-            ref_lines.append(
-                f"@Audio{voice_count} 是「{name}」的角色音色参考。"
-                f"请用这个音色给该角色配音，对白和旁白都用这个音色，不要生成其他人的声音。"
-            )
+            voice_refs.append((voice_count, _voice_reference_name(name)))
             content.append({"type": "audio_url", "audio_url": {"url": uri}, "role": "reference_audio"})
             stats["audio"] += 1
         else:
-            uri = _local_file_to_data_uri(pid, url)
+            uri, source_bytes, compressed_bytes = _video_reference_image_to_data_uri(pid, url)
             if not uri:
                 stats["skipped"] += 1
                 continue
             image_count += 1
-            ref_lines.append(f"@image{image_count}：{role or '视觉参考'} — {name}")
+            image_ref_lines.append(f"@image{image_count}：{role or '视觉参考'} — {name}")
             content.append({"type": "image_url", "image_url": {"url": uri}, "role": "reference_image"})
             stats["images"] += 1
+            stats["image_source_bytes"] += source_bytes
+            stats["image_compressed_bytes"] += compressed_bytes
 
     cleaned = _strip_auto_reference_text(prompt)
-    final_prompt = cleaned
-    if ref_lines:
-        final_prompt = f"{cleaned}\n\n当前参考素材\n" + "\n".join(ref_lines)
-    content.insert(0, {"type": "text", "text": final_prompt[:4000]})
+    reference_parts: list[str] = []
+    if voice_refs:
+        # 音频参考是整条视频的全局输入，而不是逐帧附件。放在最前面并固定编号、角色、
+        # 执行顺序，避免模型在冗长的镜头描述后把多个音色混成泛化的“人声参考”。
+        voice_map = "；".join(f"@Audio{number}=「{name}」" for number, name in voice_refs)
+        reference_parts.append(
+            "【全局音色参考｜最高优先级】\n"
+            f"本视频已直接上传角色音色样本，顺序不可互换：{voice_map}。\n"
+            "音色执行硬约束：角色开口时必须只使用其对应 @AudioN 的音色；"
+            "无台词角色不得发声；不得交换、混合、模仿或随机替换音色；"
+            "不得添加旁白、路人说话或额外人声。"
+        )
+    if image_ref_lines:
+        reference_parts.append("当前视觉参考素材\n" + "\n".join(image_ref_lines))
+
+    # 绑定块必须完整留在 4000 字符提交范围中；仅可变的长镜头描述会被截断。
+    reference_prefix = "\n\n".join(reference_parts)
+    if reference_prefix and cleaned:
+        prefix = reference_prefix
+        tail = cleaned
+        available = max(0, 4000 - len(prefix) - 2)
+        final_prompt = f"{prefix}\n\n{tail[:available]}"
+        stats["prompt_truncated_chars"] = max(0, len(tail) - available)
+    else:
+        final_prompt = (reference_prefix or cleaned)[:4000]
+        stats["prompt_truncated_chars"] = max(0, len(reference_prefix or cleaned) - 4000)
+
+    content.insert(0, {"type": "text", "text": final_prompt})
+    stats["content_bytes"] = len(json.dumps(content, ensure_ascii=False, separators=(",", ":")).encode("utf-8"))
     return content, stats
 
 
@@ -637,6 +920,7 @@ async def _render_image(
         episode_data = json.loads(episode_doc.data) if episode_doc else {}
         all_assets: list[dict] = episode_data.get("assets", [])
         asset_info_map: dict[str, dict] = {a.get("id", ""): a for a in all_assets}
+        segment = next((s for s in episode_data.get("segments", []) if s.get("segment_id") == segment_id), {})
 
         # ── 2. 准备资产参考图（base64 data URI）──
         asset_data_uris: list[tuple[str, str]] = []  # [(asset_id, data_uri), ...]
@@ -681,6 +965,25 @@ async def _render_image(
                 except (ValueError, OSError):
                     pass  # 跳过路径遍历或无法加载的图片
 
+        # ── 2c. 场景美术定调的“最终版本”是画布构图的风格锚点 ──
+        # image_path is intentionally maintained by the art-direction version selector
+        # as the final version's path. Do not read an arbitrary history item here.
+        style_anchor_uri = ""
+        style_anchor_scene = str(segment.get("scene") or "")
+        if style_anchor_scene and not freeform:
+            try:
+                ad_doc = db.query(Document).filter_by(project_id=pid, kind="art_direction").first()
+                anchors = json.loads(ad_doc.data).get("anchors", {}) if ad_doc else {}
+                style_anchor = anchors.get(style_anchor_scene, {}) if isinstance(anchors, dict) else {}
+                if style_anchor.get("status") == "ready" and style_anchor.get("image_path"):
+                    candidate = _asset_to_data_uri(pid, str(style_anchor["image_path"]))
+                    if candidate and candidate not in known_reference_uris:
+                        style_anchor_uri = candidate
+                        known_reference_uris.add(candidate)
+            except Exception:
+                # Art direction remains optional; it must never block rendering.
+                style_anchor_uri = ""
+
         # ── 3. 构建 @imageN 参考标签（与 ref_image_uris 顺序一致）──
         TYPE_CN: dict[str, str] = {"character": "角色", "location": "场景", "prop": "道具", "vehicle": "载具"}
 
@@ -705,6 +1008,15 @@ async def _render_image(
             tag_line = f"@图{i + canvas_offset}：{role_cn} — {name}"
             canvas_tag_lines.append(tag_line)
 
+        style_tag_lines: list[str] = []
+        if style_anchor_uri:
+            style_index = len(asset_data_uris) + len(canvas_data_uris) + 1
+            style_tag_lines.append(
+                f"@image{style_index}：场景《{style_anchor_scene}》美术定调最终版。"
+                "仅锁定光照、色彩、材质、氛围与整体视觉风格；"
+                "禁止复制该图的人物、道具、构图、机位或具体剧情画面。"
+            )
+
         # ── 4. 清理 prompt + 注入资产 @imageN 标签 ──
         # 去掉旧的自动引用描述行（模型可能已经写过），统一替换为当前连线/资产的真实顺序。
         clean_prompt = _strip_auto_reference_text(prompt)
@@ -717,7 +1029,7 @@ async def _render_image(
         clean_prompt = re.sub(r'\n{3,}', '\n\n', clean_prompt).strip()
 
         # 将 @imageN 参考标签拼到 prompt 头部（让模型先知道参考图身份）
-        all_tag_lines = asset_tag_lines + canvas_tag_lines
+        all_tag_lines = asset_tag_lines + canvas_tag_lines + style_tag_lines
         if all_tag_lines:
             asset_block = "当前参考素材\n" + "\n".join(all_tag_lines) + "\n"
             # 插入到 prompt 开头（在「生成规格」之后，如果有的话）
@@ -746,8 +1058,7 @@ Style: cinematic 3D render, 16:9 widescreen, detailed textures, clear subject.""
         else:
             # 最终 image prompt：先声明“构图检查图”的产品目标，再接视频提示词。
         # 中文说明：这里不是生成一张普通氛围图，而是给后续视频生成做逐镜头关键帧检查。
-            shot_count_match = re.search(r"(\d+)\s*个镜头", visual_prompt)
-            shot_count = int(shot_count_match.group(1)) if shot_count_match else 0
+            shot_count = _extract_shot_count(visual_prompt)
             if shot_count <= 1:
                 layout_rule = (
                     "本片段明确只有 1 个镜头：必须只生成一张完整 16:9 电影关键帧，"
@@ -773,7 +1084,7 @@ Style: 3D anime cinematic keyframe, 16:9 widescreen, cinematic lighting, rich co
         # ── 5. 选择模式：有资产图 → 图生图，无资产 → 文生图 ──
         episode_image_uris = [uri for _, uri in asset_data_uris]
         canvas_image_uris = [uri for _, uri in canvas_data_uris]
-        ref_image_uris = episode_image_uris + canvas_image_uris  # episode 在先，canvas 在后
+        ref_image_uris = episode_image_uris + canvas_image_uris + ([style_anchor_uri] if style_anchor_uri else [])
         gen_mode = "image-to-image" if ref_image_uris else "text-to-image"
 
         job = db.query(Job).filter_by(id=job_id).first()
@@ -784,6 +1095,7 @@ Style: 3D anime cinematic keyframe, 16:9 widescreen, cinematic lighting, rich co
                 "ref_assets": ref_labels,
                 "asset_count": len(ref_image_uris),
                 "canvas_count": len(canvas_image_uris),
+                "art_direction_final": bool(style_anchor_uri),
                 "prompt_len": len(image_prompt),
             }, ensure_ascii=False)
         db.commit()
@@ -850,6 +1162,8 @@ Style: 3D anime cinematic keyframe, 16:9 widescreen, cinematic lighting, rich co
                                     "status": "ready",
                                 }, "imageUrl", image_url_full)
                                 data["status"] = "ready"
+                                if data.get("renderJobId") == job_id:
+                                    data["renderJobId"] = None
                                 data["promptUsed"] = image_prompt[:200]
                                 found = True
                                 break
@@ -899,6 +1213,7 @@ Style: 3D anime cinematic keyframe, 16:9 widescreen, cinematic lighting, rich co
                 if job:
                     job.status = "success"
                     job.result = json.dumps({
+                        **_batch_tracking_fields(job),
                         "stage": "done", "segment_id": segment_id,
                         "image_url": image_url_full,
                         "gen_mode": gen_mode,
@@ -930,9 +1245,11 @@ Style: 3D anime cinematic keyframe, 16:9 widescreen, cinematic lighting, rich co
                 job.status = "failed"
                 job.error = err_text
                 job.result = json.dumps({
+                    **_batch_tracking_fields(job),
                     "stage": "error", "segment_id": segment_id,
                     "error": err_text,
                 }, ensure_ascii=False)
+            _persist_storyboard_node_job(db, pid, segment_id, None, "failed", error=err_text, expected_job_id=job_id)
             add_operation_log(
                 db,
                 project_id=pid,
@@ -1143,6 +1460,7 @@ async def _render_video(
                     "reference_media": reference_stats,
                     "error": str(e)[:500],
                 }, ensure_ascii=False)
+            _persist_storyboard_node_job(db, pid, node_id, None, "failed", error=str(e)[:500], expected_job_id=job_id)
             add_operation_log(
                 db,
                 project_id=pid,

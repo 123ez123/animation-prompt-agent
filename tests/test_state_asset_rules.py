@@ -286,7 +286,7 @@ def test_video_content_injects_image_and_voice_references() -> None:
         "p",
         "女孩走进房间。\n@image1：旧角色\n@voice1：旧音色\n@图2：旧构图\n@资产：旧资产\n\n当前参考素材\n@image1：旧角色",
         [
-            {"url": "data:image/png;base64,AAA", "media_type": "image", "role": "角色参考", "name": "林夏"},
+            {"url": "https://example.com/character.png", "media_type": "image", "role": "角色参考", "name": "林夏"},
             {"url": "data:audio/mpeg;base64,AAA", "media_type": "audio", "role": "角色音色参考", "name": "林夏音色"},
         ],
     )
@@ -295,6 +295,9 @@ def test_video_content_injects_image_and_voice_references() -> None:
     assert "@image1" in content[0]["text"]
     # 火山方舟实际使用 @AudioN 标记音频，界面里的 @voiceN 只是用户可读的连接提示。
     assert "@Audio1" in content[0]["text"]
+    assert "全局音色参考" in content[0]["text"]
+    assert "@Audio1=「林夏」" in content[0]["text"]
+    assert "不得交换、混合" in content[0]["text"]
     assert "旧角色" not in content[0]["text"]
     assert "旧音色" not in content[0]["text"]
     assert "旧构图" not in content[0]["text"]
@@ -305,6 +308,23 @@ def test_video_content_injects_image_and_voice_references() -> None:
     assert content[2]["role"] == "reference_audio"
     assert stats["images"] == 1
     assert stats["audio"] == 1
+
+
+def test_video_content_keeps_voice_contract_when_prompt_is_long() -> None:
+    content, stats = _build_video_content(
+        "p",
+        "镜头描述。" * 1000,
+        [
+            {"url": "data:audio/mpeg;base64,AAA", "media_type": "audio", "role": "角色音色参考", "name": "泰伦 音色"},
+            {"url": "data:audio/mpeg;base64,AAA", "media_type": "audio", "role": "角色音色参考", "name": "卡博士 音色"},
+        ],
+    )
+
+    prompt = content[0]["text"]
+    assert prompt.startswith("【全局音色参考｜最高优先级】")
+    assert "@Audio1=「泰伦」；@Audio2=「卡博士」" in prompt
+    assert len(prompt) == 4000
+    assert stats["prompt_truncated_chars"] > 0
 
 
 def test_ark_video_client_extracts_nested_video_url_and_status() -> None:

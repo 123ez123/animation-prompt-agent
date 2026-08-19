@@ -203,7 +203,10 @@ export default function PromptGenerationPage() {
       setPrompts((prev) =>
         prev.map((p) => (p.segment_id === segId ? { ...p, prompt: res.prompt } : p))
       );
-      setIsDirty(true);
+      // 重新生成接口已由后端原子保存并递增 prompts 文档版本；不能再把它标成
+      // 未保存，否则防抖保存会带旧 docVersion 反复触发 409 和“请刷新后重试”。
+      if (typeof res.version === "number") setDocVersion(res.version);
+      setIsDirty(false);
       message.success(`${segId} 已重新生成`);
     } catch (e: any) {
       if (!showApiErrorModal(e, "llm", "重新生成失败")) {

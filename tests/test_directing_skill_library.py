@@ -28,3 +28,15 @@ def test_video_prompt_skill_library_reads_custom_skill(monkeypatch, tmp_path) ->
     assert skills[0]["id"] == "animation"
     assert any(item["id"] == "custom-live" for item in skills)
     assert settings_router.load_video_prompt_skill("custom-live") == "# 自定义实拍规则"
+
+
+def test_animation_skill_falls_back_to_backend_prompt_file_when_no_override(monkeypatch, tmp_path) -> None:
+    """data/prompt_skill.md 未创建时，动画主 Skill 仍必须可读，不能静默为空。"""
+    monkeypatch.setattr(settings_router, "SKILL_FILE", tmp_path / "prompt_skill.md")
+    settings_router._clear_skill_cache()
+    try:
+        skill = settings_router.load_video_prompt_skill("animation")
+        assert len(skill) > 1000
+        assert "Seedance 2.0" in skill
+    finally:
+        settings_router._clear_skill_cache()

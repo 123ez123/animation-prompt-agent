@@ -1,11 +1,11 @@
-import { useCallback, useEffect, useMemo, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { useParams } from "react-router-dom";
 import { Alert, App, Badge, Button, Card, Checkbox, Col, Collapse, Empty, Input, InputNumber, Modal, Row, Space, Spin, Steps, Tag, Typography } from "antd";
 import { CustomerServiceOutlined, DownloadOutlined, PlayCircleOutlined, RobotOutlined, SaveOutlined, StarOutlined } from "@ant-design/icons";
 import PageHeader from "../components/layout/PageHeader";
 import ExpandableTextArea from "../components/common/ExpandableTextArea";
 import { resolveUrl } from "../api/utils";
-import { analyzeMusicProject, composeAllMusicPrompts, generateAllMusicProject, generateMusicProject, getJob, getMusicProject, getProject, saveMusicProject } from "../api/client";
+import { analyzeMusicProject, composeAllMusicPrompts, generateAllMusicProject, generateMusicProject, getJob, getMusicProject, getProject, listJobs, saveMusicProject } from "../api/client";
 
 type Draft = { title: string; styles: string; lyrics: string; vocal_mode: "instrumental" | "vocal" | "vocalise" };
 type Cue = Draft & { id: string; segment_ids: string[]; summary?: string; dramatic_function?: string };
@@ -30,6 +30,7 @@ export default function MusicGenerationPage() {
   const [saving, setSaving] = useState(false);
   const [groups, setGroups] = useState(1);
   const [stage, setStage] = useState("");
+  const musicPollTimers = useRef<Record<string, number>>({});
 
   const load = useCallback(async () => {
     if (!pid) return;
@@ -45,14 +46,50 @@ export default function MusicGenerationPage() {
   useEffect(() => { void load(); }, [load]);
 
   const poll = useCallback((jobId: string, done: () => void) => {
-    const timer = window.setInterval(async () => {
+    if (musicPollTimers.current[jobId]) return;
+    let settled = false;
+    const pollOnce = async () => {
       try {
         const job = await getJob(jobId);
-        if (job.status === "success") { window.clearInterval(timer); done(); await load(); }
-        if (job.status === "failed" || job.status === "canceled") { window.clearInterval(timer); done(); message.error(job.error || "任务失败"); }
+        if (job.status === "success" || job.status === "failed" || job.status === "canceled") {
+          if (settled) return;
+          settled = true;
+          window.clearInterval(musicPollTimers.current[jobId]);
+          delete musicPollTimers.current[jobId];
+          done();
+          await load();
+          if (job.status !== "success") message.error(job.error || "任务失败");
+        }
       } catch { /* continue polling */ }
-    }, 2500);
+    };
+    musicPollTimers.current[jobId] = window.setInterval(() => void pollOnce(), 2500);
+    void pollOnce();
   }, [load, message]);
+
+  // 页面重新进入时，从后端而非组件内存恢复音乐任务。成功后 load() 会读取已落盘的音频组。
+  useEffect(() => {
+    if (!pid) return;
+    let disposed = false;
+    void (async () => {
+      try {
+        const jobs = await listJobs({ project_id: pid, limit: 100 });
+        if (disposed) return;
+        for (const job of jobs.filter((item) => item.kind.startsWith("music_") && (item.status === "pending" || item.status === "running"))) {
+          if (job.kind === "music_analyze") setAnalyzing(true);
+          else if (job.kind === "music_compose_all") setComposing(true);
+          else { setGenerating(true); setGenerationScope(job.kind === "music_generate_all" ? "all" : "current"); }
+          setStage("后台任务仍在运行，已恢复进度查询…");
+          poll(job.id, () => { setAnalyzing(false); setComposing(false); setGenerating(false); setGenerationScope(null); setStage(""); });
+        }
+      } catch { /* 下次进入或现有轮询继续恢复 */ }
+    })();
+    return () => { disposed = true; };
+  }, [pid, poll]);
+
+  useEffect(() => () => {
+    Object.values(musicPollTimers.current).forEach((timer) => window.clearInterval(timer));
+    musicPollTimers.current = {};
+  }, []);
 
   const analyze = async () => {
     if (!pid) return;

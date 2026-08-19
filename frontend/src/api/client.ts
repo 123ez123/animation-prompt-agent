@@ -191,6 +191,15 @@ export const generateDirectorStatements = (pid: string) =>
 // ── 美术定调 ──
 export const generateArtDirectionAnchor = (pid: string, scene: string, prompt?: string) =>
   api.post(`/projects/${pid}/art-direction/generate`, { scene, prompt: prompt || undefined }).then((r) => r.data as { job_id: string });
+export const uploadArtDirectionAnchor = (pid: string, scene: string, file: File) => {
+  const fd = new FormData();
+  fd.append("scene", scene);
+  fd.append("file", file);
+  return api.post(`/projects/${pid}/art-direction/upload`, fd).then((r) => r.data as { ok: boolean; anchor: any; version: number });
+};
+export const selectArtDirectionAnchorVersion = (pid: string, scene: string, versionId: string) =>
+  api.post(`/projects/${pid}/art-direction/select-version`, { scene, version_id: versionId })
+    .then((r) => r.data as { ok: boolean; anchor: any; version: number });
 export interface JobItem {
   id: string;
   project_id: string;

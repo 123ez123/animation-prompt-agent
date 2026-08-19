@@ -8,6 +8,7 @@ import logging
 import math
 import re
 import secrets
+import time
 from datetime import datetime
 from pathlib import Path
 from typing import Any
@@ -250,6 +251,20 @@ def _project_video_prompt_skill_id(db: Session, pid: str) -> str:
     except (json.JSONDecodeError, AttributeError):
         return "animation"
     return skill_id if skill_id in {"animation", "live-action"} else "animation"
+
+
+def _require_video_prompt_skill(db: Session, pid: str) -> tuple[str, str]:
+    """读取当前项目的视频 Skill；空内容绝不能退化成无规则生成。"""
+    from ..routers.settings import load_video_prompt_skill
+
+    skill_id = _project_video_prompt_skill_id(db, pid)
+    skill_text = load_video_prompt_skill(skill_id).strip()
+    if not skill_text:
+        raise HTTPException(
+            503,
+            "当前视频生成 Skill 为空，已拒绝生成。请在设置 → 视频 Skill 中恢复或填写规则后再试。",
+        )
+    return skill_id, skill_text
 
 
 def _normalize_state_asset_bases(assets: list[dict]) -> None:
@@ -770,10 +785,15 @@ def _build_batch_multimodal_prompt(
 - {PROMPT_SOURCE_PRIORITY}
 - 每段必须包含“当前参考素材”区块，逐条写清本段使用的 @imageN 与 @资产名，例如“@image1 @资产林夏：红发、金黄色上衣，锁定脸型和体型比例”
 - 如果本段有角色对白，必须在“当前参考素材”区块写入该角色的 @voiceN 音色资产，例如“@voice1 @资产林夏音色：清亮但克制的少女声线，锁定音色、语速和情绪尺度”
+- 只要存在 @voiceN，本段还必须写“对白 / 音色绑定”区块：按实际发生顺序逐轮列出`角色名（@voiceN）：“原文台词”`，每一句原文台词只能绑定一个角色音色；没有对白的角色必须明确“无台词，不发声”。禁止只写“使用对应音色”这类笼统描述。
+- “声音”区块必须重申：对白期间只保留当前说话角色的音色，不得串音、换音、添加旁白或路人台词；环境声和音乐只能做低位衬底，不得覆盖对白。
 - 结合参考图的视觉特征，用 @imageN + @资产名 标注各资产的关键视觉描述；不要把多个角色共用同一个 @imageN
 - 三人以上、多人同房间、正反打、桌边对坐、门窗/桌椅/杯子等位置关系必须包含“GEO 空间图”区块，写清画面左/右、门/窗/桌/椅地标、角色坐站位置、朝向、距离和道具移动路径
 - 同一物理房间的连续分段必须重复或明确更新 GEO 空间图，禁止只写“延续上一段”
 - 输出设置不得臆造界面没有提供的帧率、分辨率或编码参数；未提供时只写“使用平台当前设置/最高可用原生分辨率”，不要写 24fps、25fps、30fps 等具体帧率
+- 每段开头必须有且只能有一行机器可读的生成规格：`片段：segment_id；镜头数：N；总时长：Ns；画幅：16:9。`。N 必须是实际剪辑镜头数；一镜到底写 1，不得因同一镜头内推拉、摇移或变焦增加镜头数。
+- 每段必须紧接“镜头规划”区块，逐条使用 `镜头 1：…`、`镜头 2：…` 描述关键帧；镜头数为 N 时必须恰好有 N 条。该结构将直接决定构图检查图的格数，不能省略、不能改成自然语言概述。
+- 判镜头数时严禁把“单段视频”当作“一镜到底”：两轮以上对白、人物进入/离开、关系反应或道具状态变化至少 2 镜头；三位角色轮流对白、动作→反应→结果或空间转换至少 3 镜头。
 {_detail_mode_instruction()}{_ART_ANCHOR_INSTRUCTION if embedded_anchor else ""}- 不要输出思考过程、分析或解释
 - 严格使用 ========== segment_id ========== 作为分隔标记"""
     user_content.append({"type": "text", "text": instruction})
@@ -925,10 +945,15 @@ def _build_single_multimodal_prompt(
 - 时长硬约束：当前分段的既定时长是 {seg.get('duration', '')} 秒。提示词中的“总时长”和所有时间轴的最终落点必须与这个时长一致，绝不自行缩短、延长或改写时长。
 - 必须包含“当前参考素材”区块，逐条写清本段使用的 @imageN 与 @资产名，例如“@image1 @资产林夏：红发、金黄色上衣，锁定脸型和体型比例”
 - 如果本段有角色对白，必须在“当前参考素材”区块写入该角色的 @voiceN 音色资产，例如“@voice1 @资产林夏音色：清亮但克制的少女声线，锁定音色、语速和情绪尺度”
+- 只要存在 @voiceN，本段还必须写“对白 / 音色绑定”区块：按实际发生顺序逐轮列出`角色名（@voiceN）：“原文台词”`，每一句原文台词只能绑定一个角色音色；没有对白的角色必须明确“无台词，不发声”。禁止只写“使用对应音色”这类笼统描述。
+- “声音”区块必须重申：对白期间只保留当前说话角色的音色，不得串音、换音、添加旁白或路人台词；环境声和音乐只能做低位衬底，不得覆盖对白。
 - 结合参考图的视觉特征，在提示词中用 @imageN + @资产名 标注各资产的关键视觉描述；不要把多个角色共用同一个 @imageN
 - 三人以上、多人同房间、正反打、桌边对坐、门窗/桌椅/杯子等位置关系必须包含“GEO 空间图”区块，写清画面左/右、门/窗/桌/椅地标、角色坐站位置、朝向、距离和道具移动路径
 - 同一物理房间的连续分段必须重复或明确更新 GEO 空间图，禁止只写“延续上一段”
 - 输出设置不得臆造界面没有提供的帧率、分辨率或编码参数；未提供时只写“使用平台当前设置/最高可用原生分辨率”，不要写 24fps、25fps、30fps 等具体帧率
+- 开头必须有且只能有一行机器可读的生成规格：`片段：{seg_id}；镜头数：N；总时长：{seg.get('duration', '')}s；画幅：16:9。`。N 是实际剪辑镜头数；一镜到底写 1，不得因同一镜头内推拉、摇移或变焦增加镜头数。
+- 必须输出“镜头规划”区块，逐条写 `镜头 1：…`、`镜头 2：…`。镜头数为 N 时必须恰好有 N 条；每条都要说明景别/机位、主体动作和该镜头的关键帧状态。不能只输出 GEO 空间图、站位图或 ASCII 示意图。
+- 镜头数下限：两轮以上对白、人物进入/离开、关系反应或道具状态变化至少 2 镜头；三位角色轮流对白、动作→反应→结果或空间转换至少 3 镜头。`单段视频`只表示一次交付，绝不等于一镜到底。
 {_detail_mode_instruction()}{_ART_ANCHOR_INSTRUCTION if embedded_anchor else ""}- 不要输出思考过程、分析或解释——只输出最终提示词文本。"""
     user_content.append({"type": "text", "text": instruction})
 
@@ -1355,7 +1380,7 @@ async def generate_prompts(pid: str, db: Session = Depends(get_db)):
     if not doc:
         raise HTTPException(400, "请先完成剧本分析")
 
-    selected_skill_id = _project_video_prompt_skill_id(db, pid)
+    selected_skill_id, _ = _require_video_prompt_skill(db, pid)
     job = Job(id=_pid(), project_id=pid, kind="generate_prompts", status="running")
     db.add(job)
     add_operation_log(
@@ -1376,8 +1401,6 @@ async def generate_prompts(pid: str, db: Session = Depends(get_db)):
 @router.post("/projects/{pid}/ai/regenerate-prompt")
 async def regenerate_single_prompt(pid: str, body: dict, db: Session = Depends(get_db)):
     """重新生成单条视频提示词。"""
-    from ..routers.settings import load_video_prompt_skill
-
     segment_id = (body.get("segment_id") or "").strip()
     if not segment_id:
         raise HTTPException(400, "请提供 segment_id")
@@ -1401,7 +1424,7 @@ async def regenerate_single_prompt(pid: str, body: dict, db: Session = Depends(g
 
     seg = segments[idx]
     # 导演 Skill 已在前一步转化为导演阐述；这里按项目选择动画或实拍写法。
-    skill_text = load_video_prompt_skill(_project_video_prompt_skill_id(db, pid))
+    _, skill_text = _require_video_prompt_skill(db, pid)
 
     # ── 读取完整剧本原文 ──
     project = db.query(Project).filter_by(id=pid).first()
@@ -1467,13 +1490,33 @@ async def regenerate_single_prompt(pid: str, body: dict, db: Session = Depends(g
         ]
         cleaned = _clean_prompt_output(await llm_client.chat(duration_fix_messages, max_tokens=16384, reasoning_effort="low"))
 
+    # 单条重新生成走独立入口；不能让模型只交 GEO 示意图，再由后端用空泛模板
+    # 伪装成镜头规划。缺少可执行镜头条目时，带原上下文严格重试一次。
+    if not _has_usable_shot_plan(cleaned):
+        retry_content = messages[1]["content"] if len(messages) > 1 else ""
+        if isinstance(retry_content, list):
+            retry_content = [
+                *retry_content,
+                {"type": "text", "text": "上一版无效：它只有空间/GEO 示意，缺少可拍摄的镜头规划。请完整重写。必须含生成规格（镜头数）和镜头规划；每个镜头写景别/机位、主体动作、关键帧状态。不要只输出站位图或 ASCII 图。"},
+            ]
+        else:
+            retry_content = f"{retry_content}\n\n上一版无效：不得只输出空间/GEO 示意。请完整重写，并严格给出镜头数与逐镜头规划。"
+        cleaned = _clean_prompt_output(await llm_client.chat([
+            {"role": "system", "content": "你是视频提示词生成器。只输出可直接生成的视频提示词，不输出分析、解释、ASCII 图或仅空间示意。"},
+            {"role": "user", "content": retry_content},
+        ], max_tokens=16384, reasoning_effort="low"))
+
+    if cleaned and not _has_usable_shot_plan(cleaned):
+        raise HTTPException(502, "模型未返回可执行的镜头规划，请重新生成")
+
     if not cleaned:
         raise HTTPException(500, "LLM 返回空结果，请重试或切换模型")
 
-    new_prompt = cleaned
+    new_prompt = _ensure_shot_plan_contract(cleaned, segment_id, expected_duration)
 
     # ── 更新 prompts 文档 ──
     prompt_doc = db.query(Document).filter_by(project_id=pid, kind="prompts").first()
+    prompt_updated_at = int(time.time() * 1000)
     if prompt_doc:
         prompts_data = json.loads(prompt_doc.data)
         prompts_list = prompts_data.get("prompts", [])
@@ -1486,6 +1529,26 @@ async def regenerate_single_prompt(pid: str, body: dict, db: Session = Depends(g
         prompt_doc.data = json.dumps(prompts_data, ensure_ascii=False)
         prompt_doc.version = prompt_doc.version + 1
         prompt_doc.updated_at = datetime.now().isoformat(timespec="seconds")
+
+        # 画布节点此前保存的是提示词快照。单条重生成若只更新 prompts 文档，
+        # 画布永远不知道内容已变，所以这里同时写入同一 segment 的画布节点，
+        # 由前端的轻量同步把新文本推到已打开的画布。
+        storyboard_doc = db.query(Document).filter_by(project_id=pid, kind="storyboard").first()
+        if storyboard_doc:
+            storyboard_data = json.loads(storyboard_doc.data)
+            storyboard_changed = False
+            for node in storyboard_data.get("nodes", []):
+                data = node.get("data") if isinstance(node.get("data"), dict) else None
+                node_segment_id = str((data or {}).get("segmentId") or node.get("id") or "")
+                if data is not None and node_segment_id == segment_id:
+                    data["prompt"] = new_prompt
+                    data["preview"] = new_prompt
+                    data["promptUpdatedAt"] = prompt_updated_at
+                    storyboard_changed = True
+            if storyboard_changed:
+                storyboard_doc.data = json.dumps(storyboard_data, ensure_ascii=False)
+                storyboard_doc.version = storyboard_doc.version + 1
+                storyboard_doc.updated_at = datetime.now().isoformat(timespec="seconds")
         add_operation_log(
             db,
             project_id=pid,
@@ -1499,6 +1562,9 @@ async def regenerate_single_prompt(pid: str, body: dict, db: Session = Depends(g
         "ok": True,
         "segment_id": segment_id,
         "prompt": new_prompt,
+        # 单条重生成已在上方直接写入 prompts 文档；把新版本交给前端，避免它
+        # 带着旧 version 再自动保存而无限收到 409。
+        "version": prompt_doc.version if prompt_doc else 0,
         "fallback_text_only": fallback_text_only,
     }
 
@@ -1931,8 +1997,6 @@ async def _run_prompt_generation(pid: str, job_id: str, episode_data: dict):
     的开销，又保留单次超时/失败的天然重试边界。
     """
     from ..database import SessionLocal
-    from ..routers.settings import load_video_prompt_skill
-
     db = SessionLocal()
     try:
         segments = episode_data.get("segments", [])
@@ -1944,7 +2008,7 @@ async def _run_prompt_generation(pid: str, job_id: str, episode_data: dict):
         asset_map: dict[str, dict] = {a.get("id", ""): a for a in assets}
 
         # 导演方法只参与“导演讨论 → 导演阐述”阶段；这里选择视频生成写法。
-        skill_text = load_video_prompt_skill(_project_video_prompt_skill_id(db, pid))
+        _, skill_text = _require_video_prompt_skill(db, pid)
 
         project = db.query(Project).filter_by(id=pid).first()
         full_script = project.script_text if project else ""
@@ -2029,6 +2093,12 @@ async def _run_prompt_generation(pid: str, job_id: str, episode_data: dict):
                     return
 
             chunk_parsed = _parse_batch_output(cleaned, chunk)
+            for segment in chunk:
+                sid = segment.get("segment_id", "")
+                if sid and chunk_parsed.get(sid):
+                    chunk_parsed[sid] = _ensure_shot_plan_contract(
+                        chunk_parsed[sid], sid, segment.get("duration"),
+                    )
             parsed.update(chunk_parsed)
             logger.info("分批生成进度：已解析 %d/%d 段", len(parsed), total)
 
@@ -2106,6 +2176,77 @@ async def _run_prompt_generation(pid: str, job_id: str, episode_data: dict):
             pass
     finally:
         db.close()
+
+
+def _infer_prompt_shot_count(prompt: str) -> int:
+    """补齐历史/模型漏写的镜头数，规则与构图端保持一致。"""
+    for pattern in (r"镜头数\s*[：:]\s*(\d+)", r"镜头数量\s*[：:]\s*(\d+)", r"(\d+)\s*个镜头"):
+        match = re.search(pattern, prompt)
+        if match:
+            return max(1, min(int(match.group(1)), 6))
+    if re.search(r"单一无内部剪辑|单一连续镜头|单镜头|只有\s*1\s*个镜头", prompt):
+        return 1
+    numbered = {int(value) for value in re.findall(r"(?:^|\n)\s*镜头\s*(\d+)\s*[：:]", prompt)}
+    if len(numbered) > 1:
+        return min(len(numbered), 6)
+    transitions = re.findall(r"(?:硬切|切至|切换至|转至|→)", prompt)
+    return min(len(transitions) + 1, 6) if transitions else 1
+
+
+def _has_usable_shot_plan(prompt: str) -> bool:
+    """拒绝只有 GEO/站位图、没有可拍摄镜头的单条重生成结果。"""
+    text = prompt or ""
+    explicit_plan = bool(
+        # 模型常用 Markdown 标题与列表：`## 镜头规划`、`- **镜头 1**：…`。
+        # 两者都是有效交付，不能因格式而触发无意义的第二次 API 请求。
+        re.search(r"(?:^|\n)\s*(?:#{1,6}\s*)?(?:\*\*)?镜头规划(?:\*\*)?\s*(?:\n|$)", text)
+        and re.search(r"(?:^|\n)\s*(?:[-*+]\s*)?(?:\*\*)?镜头\s*1(?:\*\*)?\s*[：:]\s*.+", text)
+    )
+    # 兼容模型的“首帧 + 时间轴”写法：它是可执行视频提示词，不能为了标题格式
+    # 再次调用模型并最终把无关 Kimi 鉴权错误显示给用户。
+    timeline_plan = bool(
+        re.search(r"镜头数\s*[：:]\s*\d+", text)
+        and re.search(r"(?:首帧|关键帧)", text)
+        and re.search(r"(?:时间轴|\d+(?:\.\d+)?s\s*[—–-]\s*\d+(?:\.\d+)?s)", text)
+    )
+    return explicit_plan or timeline_plan
+
+
+def _ensure_shot_plan_contract(prompt: str, segment_id: str, duration: int | float | None) -> str:
+    """保存前兜底结构化镜头规格，避免构图端再从整段文案猜测。"""
+    text = (prompt or "").strip()
+    if not text:
+        return text
+    count = _infer_prompt_shot_count(text)
+    duration_text = f"{duration}s" if duration else "使用片段时长"
+    spec = f"片段：{segment_id}；镜头数：{count}；总时长：{duration_text}；画幅：16:9。"
+
+    if re.search(r"镜头数\s*[：:]\s*\d+", text):
+        # 即使模型已写镜头数，也统一“生成规格”位置，方便人和程序都稳定读取。
+        if text.startswith("生成规格"):
+            lines = text.splitlines()
+            if len(lines) > 1:
+                lines[1] = re.sub(r"镜头数\s*[：:]\s*\d+", f"镜头数：{count}", lines[1])
+                text = "\n".join(lines).strip()
+            else:
+                text = f"生成规格\n{spec}\n\n{text}"
+        else:
+            text = f"生成规格\n{spec}\n\n{text}"
+
+    if text.startswith("生成规格"):
+        lines = text.splitlines()
+        lines.insert(1, spec)
+        text = "\n".join(lines)
+    else:
+        text = f"生成规格\n{spec}\n\n{text}"
+
+    # 新生成会有详细镜头规划；这是对旧提示词/偶发漏项的最小兼容补齐，避免
+    # 伪造新的剧情动作，同时让构图检查图仍能根据确定数量稳定排版。
+    if not re.search(r"(?:^|\n)\s*镜头规划\s*$", text, re.MULTILINE):
+        text += f"\n\n镜头规划\n镜头 1：按上述场面调度的起始关键帧构图。"
+        for index in range(2, count + 1):
+            text += f"\n镜头 {index}：按上述镜头变化后的关键帧构图。"
+    return text.strip()
 
 
 def _parse_batch_output(raw: str, segments: list[dict]) -> dict[str, str]:

@@ -90,7 +90,7 @@ def test_directing_discussion_is_normalized_for_structured_display() -> None:
 
 def test_video_prompt_skills_offer_animation_and_live_action() -> None:
     skills = list_video_prompt_skills()
-    assert {skill["id"] for skill in skills} == {"animation", "live-action"}
+    assert {"animation", "live-action"}.issubset({skill["id"] for skill in skills})
     assert "实拍电影" in load_video_prompt_skill("live-action")
     # 未选择或旧项目的未知值一律回到已有的动画主 Skill。
     assert load_video_prompt_skill("unknown") == load_video_prompt_skill("animation")

@@ -105,6 +105,9 @@ export function collectInputMedia(
   for (const n of getIncomers(target, nodes, edges)) {
     const d = n.data as Record<string, any>;
     const name = String(d?.name || d?.segmentId || d?.assetId || n.id);
+    // 构图图只用于用户在画布中确认镜头，不是视频生成参考。视频必须从
+    // 角色/场景/道具/载具等真实资产读取视觉信息，避免把检查用的宫格图传给模型。
+    if (n.type === "storyboardNode") continue;
     if (n.type === "assetNode" && d?.kind === "sound" && d?.imageUrl) {
       results.push({
         nodeId: n.id,

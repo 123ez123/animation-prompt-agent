@@ -13,8 +13,11 @@ import re
 import secrets
 import threading
 from datetime import datetime
+from io import BytesIO
+from pathlib import Path
 
-from fastapi import APIRouter, Depends, HTTPException
+from fastapi import APIRouter, Depends, File, Form, HTTPException, UploadFile
+from PIL import Image
 from sqlalchemy.orm import Session
 
 from ..database import SessionLocal, get_db
@@ -43,6 +46,9 @@ _ART_ANCHOR_SUFFIX = """\
 
 _DEFAULT_ART_PROMPT = "电影级剧照定场：统一的光影氛围、明确的冷暖对比与主色调，人物自然融入环境，画面层次分明、空气感与质感清晰。"
 
+_MAX_UPLOAD_BYTES = 30 * 1024 * 1024
+_ALLOWED_IMAGE_EXTENSIONS = {".jpg", ".jpeg", ".png", ".webp", ".gif"}
+
 
 def _get_art_direction_lock(pid: str) -> threading.Lock:
     with _art_direction_locks_guard:
@@ -57,6 +63,33 @@ def _scene_slug(scene: str) -> str:
     if not s:
         s = hashlib.md5((scene or "").encode("utf-8")).hexdigest()[:8]
     return s[:40]
+
+
+def _anchor_versions(anchor: dict) -> list[dict]:
+    """Normalize legacy anchors and keep only versions with an actual image."""
+    versions = [v for v in (anchor.get("versions") or []) if isinstance(v, dict) and v.get("image_path")]
+    if not versions and anchor.get("image_path"):
+        versions = [{
+            "id": anchor.get("final_version_id") or "legacy",
+            "image_path": anchor["image_path"],
+            "source": "ai",
+            "created_at": anchor.get("updated_at", ""),
+            "prompt": anchor.get("prompt", ""),
+        }]
+    return versions
+
+
+def _apply_final_version(anchor: dict, versions: list[dict], final_version_id: str | None = None) -> dict:
+    """Mirror the selected final version to image_path for all existing consumers."""
+    selected = next((v for v in versions if v.get("id") == final_version_id), None)
+    if not selected and versions:
+        selected = versions[-1]
+    result = {**anchor, "versions": versions}
+    if selected:
+        result["final_version_id"] = selected["id"]
+        result["image_path"] = selected["image_path"]
+        result["status"] = "ready"
+    return result
 
 
 def _scene_assets(scene: str, segments: list[dict], assets: list[dict]) -> list[dict]:
@@ -90,6 +123,107 @@ def _project_art_direction_skill_id(db: Session, pid: str) -> str:
     except (json.JSONDecodeError, AttributeError):
         return "default"
     return skill_id or "default"
+
+
+@router.post("/upload")
+async def upload_anchor_version(
+    pid: str,
+    scene: str = Form(...),
+    file: UploadFile = File(...),
+    db: Session = Depends(get_db),
+):
+    """Upload a manual art-direction image as a new version and select it as final."""
+    if not db.query(Project).filter_by(id=pid).first():
+        raise HTTPException(404, "项目不存在")
+    scene = str(scene or "").strip()
+    if not scene:
+        raise HTTPException(400, "请提供场景名称 scene")
+
+    content = await file.read()
+    if not content:
+        raise HTTPException(400, "上传文件为空")
+    if len(content) > _MAX_UPLOAD_BYTES:
+        raise HTTPException(413, "图片不能超过 30MB")
+    suffix = Path(file.filename or "anchor.png").suffix.lower() or ".png"
+    if suffix not in _ALLOWED_IMAGE_EXTENSIONS:
+        raise HTTPException(400, "仅支持 JPG、PNG、WEBP 或 GIF 图片")
+    try:
+        Image.open(BytesIO(content)).verify()
+    except Exception:
+        raise HTTPException(400, "上传内容不是有效图片")
+
+    version_id = f"upload-{datetime.now().strftime('%Y%m%d-%H%M%S')}-{secrets.token_hex(3)}"
+    relative_url = f"art_direction/{_scene_slug(scene)}-{version_id}{suffix}"
+    from ..services.storage_backend import get_storage
+    image_path = await get_storage().save(pid, relative_url, content)
+
+    lock = _get_art_direction_lock(pid)
+    with lock:
+        ad_doc = db.query(Document).filter_by(project_id=pid, kind="art_direction").first()
+        data = json.loads(ad_doc.data) if ad_doc else {}
+        anchors = data.get("anchors") if isinstance(data.get("anchors"), dict) else {}
+        previous = anchors.get(scene, {}) if isinstance(anchors.get(scene), dict) else {}
+        versions = _anchor_versions(previous)
+        versions.append({
+            "id": version_id,
+            "image_path": image_path,
+            "source": "upload",
+            "created_at": datetime.now().isoformat(timespec="seconds"),
+            "filename": file.filename or "定调图",
+        })
+        anchors[scene] = _apply_final_version({
+            **previous,
+            "scene": scene,
+            "render_job_id": "",
+            "error": "",
+            "updated_at": datetime.now().isoformat(timespec="seconds"),
+        }, versions, version_id)
+        data["anchors"] = anchors
+        if ad_doc:
+            ad_doc.data = json.dumps(data, ensure_ascii=False)
+            ad_doc.version += 1
+        else:
+            ad_doc = Document(project_id=pid, kind="art_direction", data=json.dumps(data, ensure_ascii=False), version=1)
+            db.add(ad_doc)
+        db.commit()
+
+    add_operation_log(db, project_id=pid, action="art_direction.upload", message=f"上传美术定调版本：{scene}", detail={"scene": scene, "version_id": version_id})
+    db.commit()
+    return {"ok": True, "anchor": anchors[scene], "version": ad_doc.version}
+
+
+@router.post("/select-version")
+def select_anchor_version(pid: str, body: dict, db: Session = Depends(get_db)):
+    """Make one saved art-direction version the sole final image used downstream."""
+    scene = str(body.get("scene") or "").strip()
+    version_id = str(body.get("version_id") or "").strip()
+    if not scene or not version_id:
+        raise HTTPException(400, "需要 scene 和 version_id")
+    lock = _get_art_direction_lock(pid)
+    with lock:
+        ad_doc = db.query(Document).filter_by(project_id=pid, kind="art_direction").first()
+        if not ad_doc:
+            raise HTTPException(404, "尚无美术定调数据")
+        data = json.loads(ad_doc.data)
+        anchors = data.get("anchors") if isinstance(data.get("anchors"), dict) else {}
+        anchor = anchors.get(scene)
+        if not isinstance(anchor, dict):
+            raise HTTPException(404, "场景定调图不存在")
+        versions = _anchor_versions(anchor)
+        if not any(v.get("id") == version_id for v in versions):
+            raise HTTPException(404, "指定版本不存在")
+        anchors[scene] = _apply_final_version({
+            **anchor,
+            "scene": scene,
+            "render_job_id": "",
+            "error": "",
+            "updated_at": datetime.now().isoformat(timespec="seconds"),
+        }, versions, version_id)
+        data["anchors"] = anchors
+        ad_doc.data = json.dumps(data, ensure_ascii=False)
+        ad_doc.version += 1
+        db.commit()
+    return {"ok": True, "anchor": anchors[scene], "version": ad_doc.version}
 
 
 async def _draft_art_prompt(scene: str, segments: list[dict], assets: list[dict], skill_id: str = "default") -> str:
@@ -165,9 +299,9 @@ async def generate_anchor(pid: str, body: dict, db: Session = Depends(get_db)):
         anchors = data.get("anchors") if isinstance(data.get("anchors"), dict) else {}
         prev = anchors.get(scene, {}) if isinstance(anchors.get(scene), dict) else {}
         anchors[scene] = {
+            **_apply_final_version(prev, _anchor_versions(prev), prev.get("final_version_id")),
             "scene": scene,
             "prompt": prompt or prev.get("prompt", ""),
-            "image_path": prev.get("image_path", ""),
             "status": "generating",
             "render_job_id": job.id,
             "error": "",
@@ -246,15 +380,23 @@ async def _run_art_direction_generate(pid: str, job_id: str, scene: str, prompt:
             ad_doc = db.query(Document).filter_by(project_id=pid, kind="art_direction").first()
             data = json.loads(ad_doc.data) if ad_doc else {}
             anchors = data.get("anchors") if isinstance(data.get("anchors"), dict) else {}
-            anchors[scene] = {
+            previous = anchors.get(scene, {}) if isinstance(anchors.get(scene), dict) else {}
+            versions = _anchor_versions(previous)
+            generated_version = {
+                "id": f"ai-{job_id}",
+                "image_path": image_path,
+                "source": "ai",
+                "created_at": datetime.now().isoformat(timespec="seconds"),
+                "prompt": draft.strip(),
+            }
+            versions = [v for v in versions if v.get("id") != generated_version["id"]] + [generated_version]
+            anchors[scene] = _apply_final_version({
                 "scene": scene,
                 "prompt": draft.strip(),
-                "image_path": image_path,
-                "status": "ready",
                 "render_job_id": "",
                 "error": "",
                 "updated_at": datetime.now().isoformat(timespec="seconds"),
-            }
+            }, versions, generated_version["id"])
             data["anchors"] = anchors
             if ad_doc:
                 ad_doc.data = json.dumps(data, ensure_ascii=False)
@@ -285,10 +427,11 @@ async def _run_art_direction_generate(pid: str, job_id: str, scene: str, prompt:
                 ad_doc = db.query(Document).filter_by(project_id=pid, kind="art_direction").first()
                 data = json.loads(ad_doc.data) if ad_doc else {}
                 anchors = data.get("anchors") if isinstance(data.get("anchors"), dict) else {}
+                previous = anchors.get(scene, {}) if isinstance(anchors.get(scene), dict) else {}
                 anchors[scene] = {
+                    **_apply_final_version(previous, _anchor_versions(previous), previous.get("final_version_id")),
                     "scene": scene,
                     "prompt": prompt or anchors.get(scene, {}).get("prompt", ""),
-                    "image_path": anchors.get(scene, {}).get("image_path", ""),
                     "status": "failed",
                     "render_job_id": "",
                     "error": str(e)[:300],

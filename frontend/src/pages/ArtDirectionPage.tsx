@@ -8,8 +8,11 @@ import {
   ZoomInOutlined,
   ArrowLeftOutlined,
   ArrowRightOutlined,
+  UploadOutlined,
+  CheckCircleFilled,
+  InboxOutlined,
 } from "@ant-design/icons";
-import { generateArtDirectionAnchor, getDocument, getJob, getProject, listArtDirectionSkills, saveDocument, type ArtDirectionSkill } from "../api/client";
+import { generateArtDirectionAnchor, getDocument, getJob, getProject, listArtDirectionSkills, saveDocument, selectArtDirectionAnchorVersion, uploadArtDirectionAnchor, type ArtDirectionSkill } from "../api/client";
 import { resolveUrl } from "../api/utils";
 import PageHeader from "../components/layout/PageHeader";
 import ExpandableTextArea from "../components/common/ExpandableTextArea";
@@ -26,6 +29,19 @@ interface ViewerItem {
   key: string;
   src: string;
   title: string;
+}
+
+function anchorVersions(anchor: any): any[] {
+  const versions = Array.isArray(anchor?.versions)
+    ? anchor.versions.filter((version: any) => version?.id && version?.image_path)
+    : [];
+  if (versions.length || !anchor?.image_path) return versions;
+  return [{
+    id: anchor.final_version_id || "legacy",
+    image_path: anchor.image_path,
+    source: "ai",
+    created_at: anchor.updated_at,
+  }];
 }
 
 export default function ArtDirectionPage() {
@@ -46,6 +62,8 @@ export default function ArtDirectionPage() {
   const [artDirectionSkillId, setArtDirectionSkillId] = useState("");
   const [skillVersion, setSkillVersion] = useState(0);
   const [savingSkill, setSavingSkill] = useState(false);
+  const [uploadModeScene, setUploadModeScene] = useState("");
+  const [uploadingScene, setUploadingScene] = useState("");
 
   const pollTimers = useRef<Record<string, ReturnType<typeof setInterval>>>({});
 
@@ -208,6 +226,36 @@ export default function ArtDirectionPage() {
     }
   };
 
+  const handleUploadAnchor = async (scene: string, file: File) => {
+    if (!pid) return;
+    setUploadingScene(scene);
+    try {
+      const result = await uploadArtDirectionAnchor(pid, scene, file);
+      setAnchors((prev) => ({ ...prev, [scene]: result.anchor }));
+      setDocVersion(result.version);
+      setIsDirty(false);
+      setUploadModeScene("");
+      message.success("已上传为新版本，并设为最终定调图");
+    } catch (error: any) {
+      message.error(error?.response?.data?.detail || "上传定调图失败");
+    } finally {
+      setUploadingScene("");
+    }
+  };
+
+  const handleSelectFinalVersion = async (scene: string, versionId: string) => {
+    if (!pid) return;
+    try {
+      const result = await selectArtDirectionAnchorVersion(pid, scene, versionId);
+      setAnchors((prev) => ({ ...prev, [scene]: result.anchor }));
+      setDocVersion(result.version);
+      setIsDirty(false);
+      message.success("已设为最终定调图；无线画布将只读取这一版");
+    } catch (error: any) {
+      message.error(error?.response?.data?.detail || "切换最终版本失败");
+    }
+  };
+
   const handleArtDirectionSkillChange = async (skillId: string) => {
     if (!pid || savingSkill) return;
     const previousId = artDirectionSkillId;
@@ -309,6 +357,8 @@ export default function ArtDirectionPage() {
           const status = anchor?.status || "";
           const isReady = status === "ready" && !!anchor?.image_path;
           const isGen = generating[group.scene] || status === "generating";
+          const versions = anchorVersions(anchor);
+          const finalVersionId = anchor?.final_version_id || versions[versions.length - 1]?.id;
           return (
             <Card
               key={group.scene}
@@ -380,8 +430,58 @@ export default function ArtDirectionPage() {
                   />
                 </div>
 
-                <div style={{ minWidth: 0 }}>
-                  {isGen ? (
+                <div
+                  style={{ minWidth: 0 }}
+                  onDragOver={(event) => {
+                    if (uploadModeScene === group.scene) event.preventDefault();
+                  }}
+                  onDrop={(event) => {
+                    event.preventDefault();
+                    const file = event.dataTransfer.files?.[0];
+                    if (file && !isGen && uploadModeScene === group.scene) void handleUploadAnchor(group.scene, file);
+                  }}
+                >
+                  <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 8, marginBottom: 8 }}>
+                    <Typography.Text strong>定调图片</Typography.Text>
+                    <Space size={6}>
+                      <Button
+                        size="small"
+                        icon={<UploadOutlined />}
+                        disabled={isGen}
+                        onClick={() => setUploadModeScene((current) => current === group.scene ? "" : group.scene)}
+                      >
+                        {uploadModeScene === group.scene ? "取消上传" : "上传新版本"}
+                      </Button>
+                      <Button
+                        size="small"
+                        type="primary"
+                        icon={isReady ? <ReloadOutlined /> : <PictureOutlined />}
+                        loading={isGen}
+                        disabled={isGen}
+                        onClick={() => handleGenerate(group.scene)}
+                      >
+                        {isReady ? "重新生成" : "AI 生成"}
+                      </Button>
+                    </Space>
+                  </div>
+                  {uploadModeScene === group.scene ? (
+                    <div
+                      className="art-direction-preview"
+                      style={{
+                        display: "flex", flexDirection: "column", alignItems: "center", justifyContent: "center", gap: 12,
+                        border: "2px dashed #6f96ef", borderRadius: 10, background: "rgba(111, 150, 239, 0.07)",
+                        color: "var(--text-secondary)",
+                      }}
+                    >
+                      {uploadingScene === group.scene ? <Spin size="large" /> : <InboxOutlined style={{ fontSize: 44, color: "#7ea1f4" }} />}
+                      <Typography.Text strong style={{ color: "var(--text-primary)" }}>
+                        {uploadingScene === group.scene ? "正在上传新版本…" : "将图片拖到这里"}
+                      </Typography.Text>
+                      <Typography.Text type="secondary" style={{ fontSize: 12 }}>
+                        支持 JPG、PNG、WEBP、GIF，最大 30MB
+                      </Typography.Text>
+                    </div>
+                  ) : isGen ? (
                     <div
                       className="art-direction-preview"
                       style={{
@@ -463,17 +563,41 @@ export default function ArtDirectionPage() {
                     </div>
                   )}
 
-                  <Button
-                    block
-                    type={isReady ? "default" : "primary"}
-                    icon={isReady ? <ReloadOutlined /> : <PictureOutlined />}
-                    loading={isGen}
-                    disabled={isGen}
-                    onClick={() => handleGenerate(group.scene)}
-                    style={{ marginTop: 12 }}
-                  >
-                    {isReady ? "重新生成" : "生成定调图"}
-                  </Button>
+                  <div style={{ marginTop: 10 }}>
+                    <Typography.Text strong style={{ fontSize: 12 }}>定调版本</Typography.Text>
+                    <Typography.Text type="secondary" style={{ marginLeft: 7, fontSize: 12 }}>
+                      只会将标记为“最终”的版本传给无线画布
+                    </Typography.Text>
+                    {versions.length > 0 && (
+                      <div style={{ display: "flex", gap: 8, marginTop: 7, overflowX: "auto", paddingBottom: 2 }}>
+                        {versions.map((version: any, index: number) => {
+                          const isFinal = version.id === finalVersionId;
+                          return (
+                            <button
+                              key={version.id}
+                              type="button"
+                              onClick={() => !isFinal && void handleSelectFinalVersion(group.scene, version.id)}
+                              title={isFinal ? "当前最终版本" : "点击设为最终版本"}
+                              style={{
+                                position: "relative", flex: "0 0 auto", width: 74, height: 54, padding: 0,
+                                overflow: "hidden", cursor: isFinal ? "default" : "pointer", borderRadius: 7,
+                                border: isFinal ? "2px solid #6f96ef" : "1px solid var(--border-strong)",
+                                background: "var(--bg-input)",
+                              }}
+                            >
+                              <img src={resolveUrl(version.image_path, pid!)} alt={`版本 ${index + 1}`} style={{ width: "100%", height: "100%", display: "block", objectFit: "cover" }} />
+                              {isFinal && (
+                                <span style={{ position: "absolute", right: 3, top: 3, color: "#91caff", fontSize: 16, lineHeight: 1, filter: "drop-shadow(0 1px 2px #000)" }}>
+                                  <CheckCircleFilled />
+                                </span>
+                              )}
+                            </button>
+                          );
+                        })}
+                      </div>
+                    )}
+                  </div>
+
                 </div>
               </div>
             </Card>

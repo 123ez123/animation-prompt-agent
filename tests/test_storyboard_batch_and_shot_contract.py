@@ -1,0 +1,37 @@
+from backend.app.routers.ai import _ensure_shot_plan_contract, _has_usable_shot_plan
+from backend.app.routers.storyboard import _extract_shot_count
+
+
+def test_shot_contract_reads_explicit_machine_field() -> None:
+    prompt = "生成规格\n片段：S01；镜头数：3；总时长：8s；画幅：16:9。\n\n镜头规划\n镜头 1：全景\n镜头 2：中景\n镜头 3：近景"
+    assert _extract_shot_count(prompt) == 3
+
+
+def test_legacy_continuous_shot_stays_a_single_frame() -> None:
+    prompt = "单段连续视频，单一无内部剪辑；全景缓慢推至中景。"
+    assert _extract_shot_count(prompt) == 1
+
+
+def test_legacy_camera_transitions_become_multiple_keyframes() -> None:
+    prompt = "全景工作人员后退→中景泰伦冲出→中近景角色关心。"
+    assert _extract_shot_count(prompt) == 3
+
+
+def test_prompt_contract_is_added_for_model_output_that_omits_spec() -> None:
+    result = _ensure_shot_plan_contract("全景工作人员后退→中景泰伦冲出。", "S22", 8)
+    assert "镜头数：2" in result
+    assert "镜头规划" in result
+    assert "镜头 2：" in result
+
+
+def test_existing_spec_still_gets_a_required_shot_plan() -> None:
+    result = _ensure_shot_plan_contract("生成规格\n片段：S01；镜头数：2；总时长：8s；画幅：16:9。\n\n场景与动作\n角色转身。", "S01", 8)
+    assert "镜头规划" in result
+    assert "镜头 2：" in result
+
+
+def test_geo_diagram_by_itself_is_not_a_usable_shot_plan() -> None:
+    assert not _has_usable_shot_plan("GEO 空间图\n[角色] —— [工作台]")
+    assert _has_usable_shot_plan("镜头规划\n镜头 1：中景，角色走向工作台，停在右侧。")
+    assert _has_usable_shot_plan("## 镜头规划\n- **镜头 1**：中景，角色走向工作台，停在右侧。")
+    assert _has_usable_shot_plan("片段：S02；镜头数：1；总时长：8s。\n首帧：角色站在工作台前。\n时间轴\n0s–8s：角色转身离开。")

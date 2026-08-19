@@ -23,9 +23,11 @@ import {
   StopOutlined,
   ReloadOutlined,
   CustomerServiceOutlined,
+  TeamOutlined,
+  LogoutOutlined,
 } from "@ant-design/icons";
 import { useQuery } from "@tanstack/react-query";
-import { listOperationLogs, listProjects, listJobs, cancelJob, OperationLogItem, JobItem } from "../../api/client";
+import { listOperationLogs, listProjects, listJobs, cancelJob, getMe, logout, OperationLogItem, JobItem } from "../../api/client";
 import SettingsModal from "./SettingsModal";
 import { useProjectStore } from "../../store/projectStore";
 
@@ -74,6 +76,8 @@ export default function Sidebar({ collapsed, setCollapsed }: SidebarProps) {
   const [centerOpen, setCenterOpen] = useState(false);
   const setAgentOpen = useProjectStore((s) => s.setAgentOpen);
   const { message } = App.useApp();
+  const { data: currentUser } = useQuery({ queryKey: ["me"], queryFn: getMe, retry: false });
+  const isAdmin = currentUser?.role === "admin";
 
   useEffect(() => {
     const handler = (event: Event) => {
@@ -460,7 +464,12 @@ export default function Sidebar({ collapsed, setCollapsed }: SidebarProps) {
               {collapsed ? null : "任务"}
             </Button>
           </Tooltip>
-          <Tooltip title="设置" placement="right">
+          {isAdmin && <Tooltip title="用户管理" placement="right">
+            <Button type="text" block icon={<TeamOutlined />} onClick={() => navigate("/users")} style={{ color: "var(--color-primary)", justifyContent: collapsed ? "center" : "flex-start" }}>
+              {collapsed ? null : "用户"}
+            </Button>
+          </Tooltip>}
+          {isAdmin && <Tooltip title="设置" placement="right">
             <Button
               type="text"
               block
@@ -476,6 +485,11 @@ export default function Sidebar({ collapsed, setCollapsed }: SidebarProps) {
               }}
             >
               {collapsed ? null : "设置"}
+            </Button>
+          </Tooltip>}
+          <Tooltip title="退出登录" placement="right">
+            <Button type="text" block icon={<LogoutOutlined />} onClick={async () => { await logout(); window.location.assign("/"); }} style={{ color: "var(--text-secondary)", justifyContent: collapsed ? "center" : "flex-start" }}>
+              {collapsed ? null : "退出"}
             </Button>
           </Tooltip>
         </Space>

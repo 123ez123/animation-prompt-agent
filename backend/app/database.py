@@ -40,6 +40,9 @@ def ensure_schema_migrations() -> None:
         if "folder_id" not in project_columns:
             conn.exec_driver_sql("ALTER TABLE projects ADD COLUMN folder_id VARCHAR DEFAULT ''")
             conn.exec_driver_sql("CREATE INDEX IF NOT EXISTS ix_projects_folder_id ON projects(folder_id)")
+        if "owner_id" not in project_columns:
+            conn.exec_driver_sql("ALTER TABLE projects ADD COLUMN owner_id VARCHAR DEFAULT ''")
+            conn.exec_driver_sql("CREATE INDEX IF NOT EXISTS ix_projects_owner_id ON projects(owner_id)")
 
         # 文件夹是首页项目管理用的轻量结构；独立成表，才能保留空文件夹。
         conn.exec_driver_sql(
@@ -51,6 +54,10 @@ def ensure_schema_migrations() -> None:
             )
             """
         )
+        folder_columns = {row[1] for row in conn.exec_driver_sql("PRAGMA table_info(project_folders)").fetchall()}
+        if "owner_id" not in folder_columns:
+            conn.exec_driver_sql("ALTER TABLE project_folders ADD COLUMN owner_id VARCHAR DEFAULT ''")
+            conn.exec_driver_sql("CREATE INDEX IF NOT EXISTS ix_project_folders_owner_id ON project_folders(owner_id)")
 
 
 def get_db() -> Session:

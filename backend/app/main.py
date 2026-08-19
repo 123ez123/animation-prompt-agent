@@ -4,14 +4,16 @@ from __future__ import annotations
 import json
 from pathlib import Path
 
-from fastapi import FastAPI
+from fastapi import FastAPI, Request
+from fastapi.responses import JSONResponse
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.staticfiles import StaticFiles
 
 from .config import settings
 from .database import engine, ensure_schema_migrations, SessionLocal
-from .models import Base, Job
-from .routers import ai, art_direction, assets, chat, documents, logs, music, projects, settings, storyboard
+from .models import Base, Job, Project, ProjectFolder, User, UserSession
+from .services.auth import can_access_project, migrate_legacy_users
+from .routers import ai, art_direction, assets, auth, chat, documents, logs, music, projects, settings, storyboard
 from .services.document_backups import register_document_backup_events
 
 # 创建数据库表
@@ -19,7 +21,41 @@ Base.metadata.create_all(bind=engine)
 ensure_schema_migrations()
 register_document_backup_events()
 
+with SessionLocal() as _bootstrap_db:
+    migrate_legacy_users(_bootstrap_db)
+    _admin = _bootstrap_db.query(User).filter(User.role == "admin").order_by(User.created_at.asc()).first()
+    if _admin:
+        _bootstrap_db.query(Project).filter((Project.owner_id == "") | (Project.owner_id.is_(None))).update({"owner_id": _admin.id})
+        _bootstrap_db.query(ProjectFolder).filter((ProjectFolder.owner_id == "") | (ProjectFolder.owner_id.is_(None))).update({"owner_id": _admin.id})
+        _bootstrap_db.commit()
+
 app = FastAPI(title="动画制作准备 Agent", version="0.1.0")
+
+
+@app.middleware("http")
+async def enforce_tenant_boundary(request: Request, call_next):
+    """所有 API 都需要登录；项目与文件链接由后端统一做归属校验。"""
+    path = request.url.path
+    if path in {"/api/health", "/api/auth/login"} or not (path.startswith("/api/") or path.startswith("/files/")):
+        return await call_next(request)
+    header = request.headers.get("Authorization", "")
+    token = header[7:].strip() if header.startswith("Bearer ") else request.cookies.get("animation_session", "")
+    with SessionLocal() as db:
+        session = db.query(UserSession).filter(UserSession.token == token).first() if token else None
+        user = db.query(User).filter(User.id == session.user_id, User.active == 1).first() if session and session.expires_at > __import__("datetime").datetime.now().isoformat() else None
+        if not user:
+            return JSONResponse(status_code=401, content={"detail": "请先登录"})
+        if user.role == "viewer" and request.method not in {"GET", "HEAD", "OPTIONS"} and path != "/api/auth/logout":
+            return JSONResponse(status_code=403, content={"detail": "只读角色不能修改项目内容"})
+        parts = path.strip("/").split("/")
+        project_id = ""
+        if len(parts) >= 3 and parts[:2] == ["api", "projects"] and parts[2].startswith("p_"):
+            project_id = parts[2]
+        elif len(parts) >= 2 and parts[0] == "files" and parts[1].startswith("p_"):
+            project_id = parts[1]
+        if project_id and not can_access_project(db, project_id, user):
+            return JSONResponse(status_code=404, content={"detail": "项目不存在或无权访问"})
+    return await call_next(request)
 
 
 @app.on_event("startup")
@@ -55,6 +91,7 @@ app.add_middleware(
 )
 
 # 注册路由
+app.include_router(auth.router)
 app.include_router(projects.router)
 app.include_router(settings.router)
 app.include_router(documents.router)

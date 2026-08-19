@@ -7,8 +7,9 @@ from fastapi import APIRouter, Depends, Query
 from sqlalchemy.orm import Session
 
 from ..database import get_db
-from ..models import OperationLog
+from ..models import OperationLog, Project, User
 from ..schemas import OperationLogResponse
+from ..services.auth import current_user
 
 router = APIRouter(prefix="/api/logs", tags=["logs"])
 
@@ -18,8 +19,12 @@ def list_operation_logs(
     project_id: str | None = Query(default=None),
     limit: int = Query(default=120, ge=1, le=500),
     db: Session = Depends(get_db),
+    user: User = Depends(current_user),
 ) -> list[OperationLogResponse]:
     query = db.query(OperationLog)
+    if user.role != "admin":
+        owned = db.query(Project.id).filter(Project.owner_id == user.id)
+        query = query.filter(OperationLog.project_id.in_(owned))
     if project_id:
         query = query.filter(OperationLog.project_id == project_id)
     rows = query.order_by(OperationLog.id.desc()).limit(limit).all()

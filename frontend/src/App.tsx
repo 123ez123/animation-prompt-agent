@@ -12,10 +12,12 @@ import StoryboardCanvasPage from "./pages/StoryboardCanvasPage";
 import MusicGenerationPage from "./pages/MusicGenerationPage";
 import SkillEditorPage from "./pages/SkillEditorPage";
 import DirectingSkillLibraryPage from "./pages/DirectingSkillLibraryPage";
+import AuthGate from "./components/auth/AuthGate";
+import UserManagementPage from "./pages/UserManagementPage";
 
 export default function App() {
   return (
-    <ErrorBoundary>
+    <ErrorBoundary><AuthGate>
       <Routes>
         <Route element={<MainLayout />}>
           <Route path="/" element={<ProjectListPage />} />
@@ -29,8 +31,9 @@ export default function App() {
           <Route path="/projects/:pid/music" element={<MusicGenerationPage />} />
           <Route path="/skill-editor" element={<SkillEditorPage />} />
           <Route path="/directing-skills" element={<DirectingSkillLibraryPage />} />
+          <Route path="/users" element={<UserManagementPage />} />
         </Route>
       </Routes>
-    </ErrorBoundary>
+    </AuthGate></ErrorBoundary>
   );
 }

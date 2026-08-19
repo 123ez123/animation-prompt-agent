@@ -18,7 +18,7 @@ from sqlalchemy.orm import Session
 
 from ..config import settings
 from ..database import get_db
-from ..models import Document, Job, Project
+from ..models import Document, Job, Project, User
 from ..schemas import JobListItem, JobResponse
 from ..services.ai_clients import llm_client
 from ..validators import compose_director_description
@@ -31,6 +31,7 @@ from ..services.asset_library import (
     save_assets_to_series_library,
 )
 from ..services.operation_logs import add_operation_log
+from ..services.auth import current_user, can_access_project
 
 logger = logging.getLogger(__name__)
 
@@ -1587,8 +1588,11 @@ def list_jobs(
     project_id: str | None = Query(default=None),
     limit: int = Query(default=50, ge=1, le=200),
     db: Session = Depends(get_db),
+    user: User = Depends(current_user),
 ) -> list[JobListItem]:
     query = db.query(Job)
+    if user.role != "admin":
+        query = query.filter(Job.project_id.in_(db.query(Project.id).filter(Project.owner_id == user.id)))
     if project_id:
         query = query.filter(Job.project_id == project_id)
     rows = query.order_by(Job.created_at.desc(), Job.id.desc()).limit(limit).all()
@@ -1611,9 +1615,11 @@ def list_jobs(
 
 
 @router.get("/jobs/{job_id}")
-def get_job(job_id: str, db: Session = Depends(get_db)) -> JobResponse:
+def get_job(job_id: str, db: Session = Depends(get_db), user: User = Depends(current_user)) -> JobResponse:
     job = db.query(Job).filter_by(id=job_id).first()
     if not job:
+        raise HTTPException(404, "任务不存在")
+    if not can_access_project(db, job.project_id, user):
         raise HTTPException(404, "任务不存在")
     return JobResponse(
         id=job.id,
@@ -1626,7 +1632,7 @@ def get_job(job_id: str, db: Session = Depends(get_db)) -> JobResponse:
 
 
 @router.post("/jobs/{job_id}/cancel")
-def cancel_job(job_id: str, db: Session = Depends(get_db)):
+def cancel_job(job_id: str, db: Session = Depends(get_db), user: User = Depends(current_user)):
     """取消长任务。
 
     中文说明：外部大模型请求一旦发出，通常不能被本地立即强杀；
@@ -1634,6 +1640,8 @@ def cancel_job(job_id: str, db: Session = Depends(get_db)):
     """
     job = db.query(Job).filter_by(id=job_id).first()
     if not job:
+        raise HTTPException(404, "任务不存在")
+    if not can_access_project(db, job.project_id, user):
         raise HTTPException(404, "任务不存在")
     if job.status in {"success", "failed", "canceled"}:
         return {"ok": True, "job_id": job.id, "status": job.status}

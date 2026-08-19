@@ -15,6 +15,8 @@ class Project(Base):
     __tablename__ = "projects"
 
     id = Column(String, primary_key=True)
+    # 项目属于一个账号。管理员可以跨账号管理，普通用户只能访问自己的项目。
+    owner_id = Column(String, ForeignKey("users.id", ondelete="RESTRICT"), nullable=False, default="", index=True)
     # 项目所在文件夹。空字符串表示未分类，避免旧项目迁移后出现空值判断混乱。
     folder_id = Column(String, default="", index=True)
     name = Column(String, nullable=False)
@@ -30,7 +32,31 @@ class ProjectFolder(Base):
     __tablename__ = "project_folders"
 
     id = Column(String, primary_key=True)
+    owner_id = Column(String, ForeignKey("users.id", ondelete="CASCADE"), nullable=False, default="", index=True)
     name = Column(String, nullable=False)
+    created_at = Column(String, default=lambda: datetime.now().isoformat(timespec="seconds"))
+
+
+class User(Base):
+    __tablename__ = "users"
+
+    id = Column(String, primary_key=True)
+    username = Column(String, nullable=False, unique=True, index=True)
+    name = Column(String, nullable=False)
+    password_hash = Column(String, nullable=False)
+    # admin | director | producer | artist | asset_artist | viewer
+    role = Column(String, nullable=False, default="producer")
+    active = Column(Integer, nullable=False, default=1)
+    created_at = Column(String, default=lambda: datetime.now().isoformat(timespec="seconds"))
+    updated_at = Column(String, default=lambda: datetime.now().isoformat(timespec="seconds"))
+
+
+class UserSession(Base):
+    __tablename__ = "user_sessions"
+
+    token = Column(String, primary_key=True)
+    user_id = Column(String, ForeignKey("users.id", ondelete="CASCADE"), nullable=False, index=True)
+    expires_at = Column(String, nullable=False)
     created_at = Column(String, default=lambda: datetime.now().isoformat(timespec="seconds"))
 
 

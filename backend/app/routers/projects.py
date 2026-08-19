@@ -10,7 +10,8 @@ from sqlalchemy import or_
 from sqlalchemy.orm import Session
 
 from ..database import get_db
-from ..models import Document, Project, ProjectFolder
+from ..models import Document, Project, ProjectFolder, User
+from ..services.auth import current_user
 from ..schemas import ProjectCreate, ProjectFolderCreate, ProjectFolderResponse, ProjectResponse, ProjectUpdate
 from ..services.asset_library import normalize_series_id
 from ..services.operation_logs import add_operation_log
@@ -54,13 +55,15 @@ def _project_response(project: Project, db: Session) -> ProjectResponse:
     )
 
 
-def _active_projects(db: Session):
+def _active_projects(db: Session, user: User | None = None):
     """只查询未删除项目。旧数据库里 deleted_at 可能为 NULL，所以同时兼容空值。"""
-    return db.query(Project).filter(or_(Project.deleted_at == "", Project.deleted_at.is_(None)))
+    query = db.query(Project).filter(or_(Project.deleted_at == "", Project.deleted_at.is_(None)))
+    return query if not user or user.role == "admin" else query.filter(Project.owner_id == user.id)
 
 
-def _deleted_projects(db: Session):
-    return db.query(Project).filter(Project.deleted_at != "", Project.deleted_at.is_not(None))
+def _deleted_projects(db: Session, user: User | None = None):
+    query = db.query(Project).filter(Project.deleted_at != "", Project.deleted_at.is_not(None))
+    return query if not user or user.role == "admin" else query.filter(Project.owner_id == user.id)
 
 
 def _folder_response(folder: ProjectFolder) -> ProjectFolderResponse:
@@ -72,27 +75,27 @@ def _folder_response(folder: ProjectFolder) -> ProjectFolderResponse:
 
 
 @router.get("")
-def list_projects(db: Session = Depends(get_db)) -> list[ProjectResponse]:
-    projects = _active_projects(db).order_by(Project.created_at.desc()).all()
+def list_projects(db: Session = Depends(get_db), user: User = Depends(current_user)) -> list[ProjectResponse]:
+    projects = _active_projects(db, user).order_by(Project.created_at.desc()).all()
     return [_project_response(p, db) for p in projects]
 
 
 @router.get("/folders")
-def list_project_folders(db: Session = Depends(get_db)) -> list[ProjectFolderResponse]:
-    folders = db.query(ProjectFolder).order_by(ProjectFolder.created_at.asc()).all()
+def list_project_folders(db: Session = Depends(get_db), user: User = Depends(current_user)) -> list[ProjectFolderResponse]:
+    folders = db.query(ProjectFolder).filter(ProjectFolder.owner_id == user.id).order_by(ProjectFolder.created_at.asc()).all()
     return [_folder_response(folder) for folder in folders]
 
 
 @router.post("/folders", status_code=201)
-def create_project_folder(body: ProjectFolderCreate, db: Session = Depends(get_db)) -> ProjectFolderResponse:
+def create_project_folder(body: ProjectFolderCreate, db: Session = Depends(get_db), user: User = Depends(current_user)) -> ProjectFolderResponse:
     name = body.name.strip()
     if not name:
         raise HTTPException(400, "文件夹名称不能为空")
-    exists = db.query(ProjectFolder).filter(ProjectFolder.name == name).first()
+    exists = db.query(ProjectFolder).filter(ProjectFolder.name == name, ProjectFolder.owner_id == user.id).first()
     if exists:
         raise HTTPException(400, "文件夹名称已存在")
 
-    folder = ProjectFolder(id=f"f_{secrets.token_hex(4)}", name=name)
+    folder = ProjectFolder(id=f"f_{secrets.token_hex(4)}", name=name, owner_id=user.id)
     db.add(folder)
     add_operation_log(
         db,
@@ -105,12 +108,12 @@ def create_project_folder(body: ProjectFolderCreate, db: Session = Depends(get_d
 
 
 @router.delete("/folders/{folder_id}")
-def delete_project_folder(folder_id: str, db: Session = Depends(get_db)):
-    folder = db.query(ProjectFolder).filter_by(id=folder_id).first()
+def delete_project_folder(folder_id: str, db: Session = Depends(get_db), user: User = Depends(current_user)):
+    folder = db.query(ProjectFolder).filter_by(id=folder_id, owner_id=user.id).first()
     if not folder:
         raise HTTPException(404, "文件夹不存在")
 
-    moved_count = db.query(Project).filter(Project.folder_id == folder_id).update({"folder_id": ""})
+    moved_count = db.query(Project).filter(Project.folder_id == folder_id, Project.owner_id == user.id).update({"folder_id": ""})
     folder_name = folder.name
     db.delete(folder)
     add_operation_log(
@@ -124,10 +127,10 @@ def delete_project_folder(folder_id: str, db: Session = Depends(get_db)):
 
 
 @router.post("", status_code=201)
-def create_project(body: ProjectCreate, db: Session = Depends(get_db)) -> ProjectResponse:
+def create_project(body: ProjectCreate, db: Session = Depends(get_db), user: User = Depends(current_user)) -> ProjectResponse:
     pid = _pid()
     project = Project(
-        id=pid,
+        id=pid, owner_id=user.id,
         name=body.name,
         visual_style=body.visual_style,
         target_model=body.target_model,
@@ -176,23 +179,23 @@ def create_project(body: ProjectCreate, db: Session = Depends(get_db)) -> Projec
 
 
 @router.get("/trash")
-def list_deleted_projects(db: Session = Depends(get_db)) -> list[ProjectResponse]:
+def list_deleted_projects(db: Session = Depends(get_db), user: User = Depends(current_user)) -> list[ProjectResponse]:
     """回收站列表。当前前端未展示，主要用于误删后的人工恢复。"""
-    projects = _deleted_projects(db).order_by(Project.deleted_at.desc()).all()
+    projects = _deleted_projects(db, user).order_by(Project.deleted_at.desc()).all()
     return [_project_response(p, db) for p in projects]
 
 
 @router.get("/{pid}")
-def get_project(pid: str, db: Session = Depends(get_db)) -> ProjectResponse:
-    p = _active_projects(db).filter(Project.id == pid).first()
+def get_project(pid: str, db: Session = Depends(get_db), user: User = Depends(current_user)) -> ProjectResponse:
+    p = _active_projects(db, user).filter(Project.id == pid).first()
     if not p:
         raise HTTPException(404, "项目不存在")
     return _project_response(p, db)
 
 
 @router.patch("/{pid}")
-def update_project(pid: str, body: ProjectUpdate, db: Session = Depends(get_db)) -> ProjectResponse:
-    p = _active_projects(db).filter(Project.id == pid).first()
+def update_project(pid: str, body: ProjectUpdate, db: Session = Depends(get_db), user: User = Depends(current_user)) -> ProjectResponse:
+    p = _active_projects(db, user).filter(Project.id == pid).first()
     if not p:
         raise HTTPException(404, "项目不存在")
 
@@ -223,7 +226,7 @@ def update_project(pid: str, body: ProjectUpdate, db: Session = Depends(get_db))
     if body.folder_id is not None:
         folder_id = body.folder_id.strip()
         if folder_id:
-            folder = db.query(ProjectFolder).filter_by(id=folder_id).first()
+            folder = db.query(ProjectFolder).filter_by(id=folder_id, owner_id=user.id).first()
             if not folder:
                 raise HTTPException(404, "文件夹不存在")
         p.folder_id = folder_id
@@ -241,8 +244,8 @@ def update_project(pid: str, body: ProjectUpdate, db: Session = Depends(get_db))
 
 
 @router.post("/{pid}/restore")
-def restore_project(pid: str, db: Session = Depends(get_db)) -> ProjectResponse:
-    p = _deleted_projects(db).filter(Project.id == pid).first()
+def restore_project(pid: str, db: Session = Depends(get_db), user: User = Depends(current_user)) -> ProjectResponse:
+    p = _deleted_projects(db, user).filter(Project.id == pid).first()
     if not p:
         raise HTTPException(404, "回收站中未找到项目")
     p.deleted_at = ""
@@ -253,8 +256,8 @@ def restore_project(pid: str, db: Session = Depends(get_db)) -> ProjectResponse:
 
 
 @router.delete("/{pid}")
-def delete_project(pid: str, db: Session = Depends(get_db)):
-    p = _active_projects(db).filter(Project.id == pid).first()
+def delete_project(pid: str, db: Session = Depends(get_db), user: User = Depends(current_user)):
+    p = _active_projects(db, user).filter(Project.id == pid).first()
     if not p:
         raise HTTPException(404, "项目不存在")
     # 软删除：不物理删除项目、文档和素材文件，只从正常列表隐藏。

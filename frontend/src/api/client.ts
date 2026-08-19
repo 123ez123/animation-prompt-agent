@@ -2,6 +2,14 @@ import axios from "axios";
 
 const api = axios.create({ baseURL: "/api" });
 
+export interface AuthUser { id: string; username: string; name: string; role: string; active: boolean; created_at: string; updated_at: string; }
+export const login = (body: { username: string; password: string }) => api.post("/auth/login", body).then((r) => r.data as { token: string; user: AuthUser });
+export const getMe = () => api.get("/auth/me").then((r) => r.data.user as AuthUser);
+export const logout = () => api.post("/auth/logout").then((r) => r.data);
+export const listUsers = () => api.get("/auth/users").then((r) => r.data.users as AuthUser[]);
+export const createUser = (body: { username: string; name: string; password: string; role: string }) => api.post("/auth/users", body).then((r) => r.data.user as AuthUser);
+export const updateUser = (id: string, body: Partial<{ name: string; password: string; role: string; active: boolean }>) => api.patch(`/auth/users/${id}`, body).then((r) => r.data.user as AuthUser);
+
 // ── 项目 ──
 export interface ProjectItem {
   id: string;

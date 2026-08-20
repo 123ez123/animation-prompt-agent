@@ -26,7 +26,7 @@ export default function NewProjectPage() {
       const project = await createProject(values);
       queryClient.invalidateQueries({ queryKey: ["projects"] });
       const analyzeJob = await analyzeScript(project.id);
-      startTracking(analyzeJob.job_id, "analyze");
+      startTracking(analyzeJob.job_id, "analyze", project.id);
       message.success("项目创建成功，已开始分析！");
       navigate(`/projects/${project.id}/analyze`);
     } catch (error: any) {

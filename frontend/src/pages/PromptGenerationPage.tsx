@@ -100,7 +100,8 @@ export default function PromptGenerationPage() {
   const refreshStatus = useJobStore((s) => s.refreshStatus);
   const setActiveJob = useJobStore((s) => s.setActive);
 
-  const jobRunning = activeJob.status === "running" && activeJob.kind === "generate_prompts";
+  const isCurrentProjectJob = activeJob.projectId === pid;
+  const jobRunning = isCurrentProjectJob && activeJob.status === "running" && activeJob.kind === "generate_prompts";
   const progress = activeJob.result?.progress || 0;
   const total = activeJob.result?.total || 0;
   const currentSeg = activeJob.result?.current_segment || "";
@@ -141,14 +142,14 @@ export default function PromptGenerationPage() {
 
   // 页面挂载时恢复轮询
   useEffect(() => {
-    if (activeJob.jobId && activeJob.status === "running" && activeJob.kind === "generate_prompts") {
+    if (isCurrentProjectJob && activeJob.jobId && activeJob.status === "running" && activeJob.kind === "generate_prompts") {
       refreshStatus();
     }
   }, []);
 
   // 监听 job 完成
   useEffect(() => {
-    if (activeJob.status === "success" && activeJob.kind === "generate_prompts") {
+    if (isCurrentProjectJob && activeJob.status === "success" && activeJob.kind === "generate_prompts") {
       const skipped = activeJob.result?.skipped || [];
       if (skipped.length > 0) {
         message.warning(
@@ -159,11 +160,11 @@ export default function PromptGenerationPage() {
         message.success(`已生成 ${activeJob.result?.count || activeJob.result?.progress || 0} 条提示词`);
       }
       load();
-    } else if (activeJob.status === "failed" && activeJob.kind === "generate_prompts") {
+    } else if (isCurrentProjectJob && activeJob.status === "failed" && activeJob.kind === "generate_prompts") {
       if (!showApiErrorModal(activeJob.error || "未知错误", "llm", "生成失败")) {
         message.error(`生成失败: ${activeJob.error || "未知错误"}`);
       }
-    } else if (activeJob.status === "canceled" && activeJob.kind === "generate_prompts") {
+    } else if (isCurrentProjectJob && activeJob.status === "canceled" && activeJob.kind === "generate_prompts") {
       message.warning("已取消提示词生成任务");
     }
   }, [activeJob.status]);
@@ -172,7 +173,7 @@ export default function PromptGenerationPage() {
     if (!pid) return;
     try {
       const res = await generatePrompts(pid);
-      startTracking(res.job_id, "generate_prompts");
+      startTracking(res.job_id, "generate_prompts", pid);
     } catch (e: any) {
       if (!showApiErrorModal(e, "llm", "启动生成失败")) {
         message.error(getApiErrorMessage(e) || "启动生成失败");
@@ -368,14 +369,14 @@ export default function PromptGenerationPage() {
         </div>
       )}
 
-      {!jobRunning && activeJob.status === "canceled" && activeJob.kind === "generate_prompts" && (
+      {!jobRunning && isCurrentProjectJob && activeJob.status === "canceled" && activeJob.kind === "generate_prompts" && (
         <div className="status-banner failed">
           <span>已取消提示词生成，已有内容不会被覆盖。</span>
         </div>
       )}
 
       {/* Success banner */}
-      {!jobRunning && activeJob.status === "success" && activeJob.kind === "generate_prompts" && prompts.length > 0 && (
+      {!jobRunning && isCurrentProjectJob && activeJob.status === "success" && activeJob.kind === "generate_prompts" && prompts.length > 0 && (
         <div className="status-banner success">
           <CheckCircleOutlined />
           <span>提示词已全部生成完成（{prompts.length} 段）</span>
@@ -383,7 +384,7 @@ export default function PromptGenerationPage() {
       )}
 
       {/* Failed banner */}
-      {!jobRunning && activeJob.status === "failed" && activeJob.kind === "generate_prompts" && (
+      {!jobRunning && isCurrentProjectJob && activeJob.status === "failed" && activeJob.kind === "generate_prompts" && (
         <div className="status-banner failed">
           <span>❌ 生成失败: {activeJob.error || "未知错误"}</span>
           {prompts.length > 0 && (

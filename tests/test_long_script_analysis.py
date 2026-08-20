@@ -87,3 +87,24 @@ def test_original_text_is_restored_when_model_omits_lines() -> None:
     restored = [segment["original_script_text"] for segment in parsed["segments"]]
     assert "".join(restored) == source
     assert "模型容易漏掉的动作。" in restored[1]
+
+
+def test_source_anchors_define_the_start_of_each_segment() -> None:
+    source = "场1\n阿澄冲进维修舱，警报闪烁。\n阿澄：快！\n机器人展开机械臂。\n"
+    parsed = {
+        "segments": [
+            {"source_anchor": "阿澄冲进维修舱"},
+            {"source_anchor": "阿澄：快！"},
+            {"source_anchor": "机器人展开机械臂"},
+        ]
+    }
+
+    _restore_batch_original_text(parsed, source)
+
+    restored = [segment["original_script_text"] for segment in parsed["segments"]]
+    assert restored == [
+        "场1\n阿澄冲进维修舱，警报闪烁。\n",
+        "阿澄：快！\n",
+        "机器人展开机械臂。\n",
+    ]
+    assert "".join(restored) == source

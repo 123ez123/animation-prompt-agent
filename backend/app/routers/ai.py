@@ -145,20 +145,45 @@ def _restore_batch_original_text(parsed: dict, source_text: str) -> None:
     cursor = 0
     restored: list[str] = []
     exact_alignment = True
-    for segment in segments[:-1]:
-        # 新协议只返回很短的 source_anchor，而非整段原文。这样对白中的引号、
-        # 换行不会再被模型塞进 JSON；旧数据仍可用 original_script_text 回填。
-        returned = str(segment.get("source_anchor") or segment.get("original_script_text", ""))
-        position = source_text.find(returned, cursor) if returned else -1
-        if position < cursor:
-            exact_alignment = False
-            break
-        end = position + len(returned)
-        restored.append(source_text[cursor:end])
-        cursor = end
-    if exact_alignment and cursor < len(source_text):
-        restored.append(source_text[cursor:])
+    uses_source_anchors = any(str(segment.get("source_anchor") or "").strip() for segment in segments)
+
+    if uses_source_anchors:
+        # source_anchor 表示“当前段的开头”，所以真正的分段边界是下一段的
+        # source_anchor，而不是当前段锚点的末尾。旧实现把当前锚点当成段尾，
+        # 会造成段落在句中被截断。
+        first_anchor = str(segments[0].get("source_anchor") or "").strip()
+        search_cursor = 0
+        if first_anchor:
+            first_position = source_text.find(first_anchor)
+            if first_position >= 0:
+                search_cursor = first_position + len(first_anchor)
+        for segment in segments[1:]:
+            anchor = str(segment.get("source_anchor") or "").strip()
+            position = source_text.find(anchor, search_cursor) if anchor else -1
+            if position <= cursor:
+                exact_alignment = False
+                break
+            restored.append(source_text[cursor:position])
+            cursor = position
+            search_cursor = position + len(anchor)
+        if exact_alignment:
+            restored.append(source_text[cursor:])
     else:
+        # 兼容旧协议：original_script_text 是模型返回的整段文本，本段文本的
+        # 末尾可继续作为边界；遗漏的原文会被并入下一段。
+        for segment in segments[:-1]:
+            returned = str(segment.get("original_script_text", ""))
+            position = source_text.find(returned, cursor) if returned else -1
+            if position < cursor:
+                exact_alignment = False
+                break
+            end = position + len(returned)
+            restored.append(source_text[cursor:end])
+            cursor = end
+        if exact_alignment and cursor < len(source_text):
+            restored.append(source_text[cursor:])
+
+    if not exact_alignment or len(restored) != len(segments):
         restored = _split_text_by_natural_units(source_text, len(segments))
         if len(restored) != len(segments):
             restored = []

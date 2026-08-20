@@ -2,6 +2,16 @@ import axios from "axios";
 
 const api = axios.create({ baseURL: "/api" });
 
+api.interceptors.response.use(
+  (response) => response,
+  (error) => {
+    if (error?.response?.status === 401 && error?.config?.url !== "/auth/login") {
+      window.dispatchEvent(new CustomEvent("auth-session-expired"));
+    }
+    return Promise.reject(error);
+  },
+);
+
 export interface AuthUser { id: string; username: string; name: string; role: string; active: boolean; created_at: string; updated_at: string; }
 export const login = (body: { username: string; password: string }) => api.post("/auth/login", body).then((r) => r.data as { token: string; user: AuthUser });
 export const getMe = () => api.get("/auth/me").then((r) => r.data.user as AuthUser);

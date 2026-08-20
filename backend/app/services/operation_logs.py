@@ -5,12 +5,15 @@
 from __future__ import annotations
 
 import json
+import logging
 from contextvars import ContextVar
 from typing import Any
 
 from sqlalchemy.orm import Session
 
 from ..models import OperationLog
+
+logger = logging.getLogger(__name__)
 
 _actor_context: ContextVar[tuple[str | None, str] | None] = ContextVar("operation_log_actor", default=None)
 
@@ -48,4 +51,6 @@ def add_operation_log(
             detail=json.dumps(detail or {}, ensure_ascii=False),
         ))
     except Exception:
-        pass
+        # 审计日志失败不能影响业务，但必须写入服务日志，否则生产排障时会
+        # 出现没有任何痕迹的审计缺口。
+        logger.exception("写入操作日志失败: action=%s project_id=%s", action, project_id)

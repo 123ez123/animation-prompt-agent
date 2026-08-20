@@ -37,7 +37,7 @@ export default function AgentDrawer({ pid }: { pid: string }) {
   const navigate = useNavigate();
   const activeJob = useJobStore((s) => s.active);
   const startTracking = useJobStore((s) => s.startTracking);
-  const directingRunning = activeJob.kind === "generate_director_statements" && activeJob.status === "running";
+  const directingRunning = activeJob.projectId === pid && activeJob.kind === "generate_director_statements" && activeJob.status === "running";
 
   useEffect(() => {
     if (open) {
@@ -171,7 +171,7 @@ export default function AgentDrawer({ pid }: { pid: string }) {
     try {
       const res = await generateDirectorStatements(pid);
       setDirectingSession((current) => current ? { ...current, status: "generating" } : current);
-      startTracking(res.job_id, "generate_director_statements");
+      startTracking(res.job_id, "generate_director_statements", pid);
       message.success("已确认方向，正在生成分段导演阐述");
     } catch (error: any) {
       message.error(directingError(error), 6);
@@ -292,7 +292,7 @@ export default function AgentDrawer({ pid }: { pid: string }) {
             {directingRunning && (
               <Alert type="info" showIcon icon={<LoadingOutlined />} message="正在把确认的方向写成分段导演阐述" description="生成完成后，可在“导演阐述”页面逐段修改。" />
             )}
-            {activeJob.kind === "generate_director_statements" && activeJob.status === "success" && (
+            {activeJob.projectId === pid && activeJob.kind === "generate_director_statements" && activeJob.status === "success" && (
               <Alert type="success" showIcon icon={<CheckCircleOutlined />} message="分段导演阐述已生成" description="已写入导演阐述页面；手动编辑过的段落会保留。" />
             )}
           </div>

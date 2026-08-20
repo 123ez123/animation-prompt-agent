@@ -46,9 +46,23 @@ const KIND_LABELS: Record<string, string> = {
   asset_image_generate: "资产图生成",
   asset_voice_generate: "音色生成",
   asset_batch_generate: "批量生成",
+  generate_director_statements: "导演阐述生成",
+  art_direction_image: "美术定调图生成",
+  music_analyze: "音乐分析",
+  music_compose_all: "全剧音乐提示词",
+  music_generate: "音乐生成",
+  music_generate_all: "全剧音乐生成",
 };
 
 const kindLabel = (kind: string) => KIND_LABELS[kind] || kind;
+const STATUS_LABELS: Record<string, string> = {
+  pending: "等待中",
+  running: "运行中",
+  success: "成功",
+  failed: "失败",
+  canceled: "已取消",
+  warning: "警告",
+};
 
 const statusTag = (status: string) => {
   switch (status) {
@@ -272,7 +286,7 @@ export default function Sidebar({ collapsed, setCollapsed }: SidebarProps) {
             <List.Item.Meta
               title={
                 <Space wrap size={6}>
-                  <Tag color={color} style={{ margin: 0 }}>{log.status}</Tag>
+                  <Tag color={color} style={{ margin: 0 }}>{STATUS_LABELS[log.status] || log.status}</Tag>
                   <Typography.Text strong>{log.message || log.action}</Typography.Text>
                 </Space>
               }

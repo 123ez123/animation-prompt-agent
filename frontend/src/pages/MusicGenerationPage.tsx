@@ -176,7 +176,7 @@ export default function MusicGenerationPage() {
       <Card className="music-onboarding-main">
         <div className="music-onboarding-icon"><RobotOutlined /></div>
         <Typography.Title level={3}>先分析本集剧本</Typography.Title>
-        <Typography.Paragraph type="secondary">系统会读取剧情、导演阐述和段落节奏，提出逐段配乐方案。分析阶段不会生成音乐，也不会产生模型费用。</Typography.Paragraph>
+        <Typography.Paragraph type="secondary">系统会调用文本模型读取剧情、导演阐述和段落节奏，提出逐段配乐方案。分析阶段不会生成音乐，但会产生少量文本模型费用。</Typography.Paragraph>
         {analyzing && <Alert type="info" showIcon message={stage} style={{ textAlign: "left", marginBottom: 18 }} />}
         <Button size="large" type="primary" icon={<RobotOutlined />} loading={analyzing} onClick={() => void analyze()}>{analyzing ? "正在分析" : "开始分析剧本"}</Button>
       </Card>

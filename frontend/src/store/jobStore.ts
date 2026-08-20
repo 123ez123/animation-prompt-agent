@@ -5,6 +5,7 @@ const JOB_STORAGE_KEY = "animation_prompt_agent_active_job";
 
 export interface JobState {
   jobId: string | null;
+  projectId: string | null;
   kind: string | null;
   status: "pending" | "running" | "success" | "failed" | "canceled" | null;
   result: any;
@@ -18,7 +19,7 @@ interface JobStore {
   _timer: ReturnType<typeof setInterval> | null;
 
   // 开始追踪一个 job
-  startTracking: (jobId: string, kind: string) => void;
+  startTracking: (jobId: string, kind: string, projectId: string) => void;
   // 停止追踪（job 完成或失败时自动调用）
   stopTracking: () => void;
   // 刷新 job 状态（供页面挂载时调用，检查是否有遗留的 running job）
@@ -30,10 +31,11 @@ interface JobStore {
 function loadStoredJob(): JobState {
   try {
     const raw = window.localStorage.getItem(JOB_STORAGE_KEY);
-    if (!raw) return { jobId: null, kind: null, status: null, result: null, error: null };
+    if (!raw) return { jobId: null, projectId: null, kind: null, status: null, result: null, error: null };
     const parsed = JSON.parse(raw);
     const restored = {
       jobId: parsed.jobId || null,
+      projectId: parsed.projectId || null,
       kind: parsed.kind || null,
       status: parsed.status || null,
       result: parsed.result || null,
@@ -43,11 +45,11 @@ function loadStoredJob(): JobState {
     // 用户重新进入项目时再次弹窗打断工作。
     if (["success", "failed", "canceled"].includes(restored.status || "")) {
       window.localStorage.removeItem(JOB_STORAGE_KEY);
-      return { jobId: null, kind: null, status: null, result: null, error: null };
+      return { jobId: null, projectId: null, kind: null, status: null, result: null, error: null };
     }
     return restored;
   } catch {
-    return { jobId: null, kind: null, status: null, result: null, error: null };
+    return { jobId: null, projectId: null, kind: null, status: null, result: null, error: null };
   }
 }
 
@@ -67,12 +69,12 @@ export const useJobStore = create<JobStore>((set, get) => ({
   active: loadStoredJob(),
   _timer: null,
 
-  startTracking: (jobId: string, kind: string) => {
+  startTracking: (jobId: string, kind: string, projectId: string) => {
     // 清除旧定时器
     const old = get()._timer;
     if (old) clearInterval(old);
 
-    const active = { jobId, kind, status: "running" as const, result: null, error: null };
+    const active = { jobId, projectId, kind, status: "running" as const, result: null, error: null };
     saveStoredJob(active);
     set({ active });
 

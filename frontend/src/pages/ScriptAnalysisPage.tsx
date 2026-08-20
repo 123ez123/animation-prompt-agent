@@ -37,7 +37,8 @@ export default function ScriptAnalysisPage() {
   const refreshStatus = useJobStore((s) => s.refreshStatus);
   const setActiveJob = useJobStore((s) => s.setActive);
 
-  const jobRunning = activeJob.status === "running" && activeJob.kind === "analyze";
+  const isCurrentProjectJob = activeJob.projectId === pid;
+  const jobRunning = isCurrentProjectJob && activeJob.status === "running" && activeJob.kind === "analyze";
   const jobMessage = activeJob.result?.message || "";
   const jobStage = activeJob.result?.stage || "";
   const analysisStageText: Record<string, string> = {
@@ -70,21 +71,21 @@ export default function ScriptAnalysisPage() {
 
   // 页面挂载时恢复轮询
   useEffect(() => {
-    if (activeJob.jobId && activeJob.status === "running" && activeJob.kind === "analyze") {
+    if (isCurrentProjectJob && activeJob.jobId && activeJob.status === "running" && activeJob.kind === "analyze") {
       refreshStatus();
     }
   }, []);
 
   // 监听 job 完成
   useEffect(() => {
-    if (activeJob.status === "success" && activeJob.kind === "analyze") {
+    if (isCurrentProjectJob && activeJob.status === "success" && activeJob.kind === "analyze") {
       message.success("AI 分析完成！");
       load();
-    } else if (activeJob.status === "failed" && activeJob.kind === "analyze") {
+    } else if (isCurrentProjectJob && activeJob.status === "failed" && activeJob.kind === "analyze") {
       if (!showApiErrorModal(activeJob.error || "未知错误", "llm", "分析失败")) {
         message.error(`分析失败: ${activeJob.error || "未知错误"}`);
       }
-    } else if (activeJob.status === "canceled" && activeJob.kind === "analyze") {
+    } else if (isCurrentProjectJob && activeJob.status === "canceled" && activeJob.kind === "analyze") {
       message.warning("已取消剧本分析任务");
     }
   }, [activeJob.status]);
@@ -93,7 +94,7 @@ export default function ScriptAnalysisPage() {
     if (!pid) return;
     try {
       const res = await analyzeScript(pid);
-      startTracking(res.job_id, "analyze");
+      startTracking(res.job_id, "analyze", pid);
     } catch (e: any) {
       if (!showApiErrorModal(e, "llm", "启动分析失败")) {
         message.error(getApiErrorMessage(e) || "启动分析失败");
@@ -209,7 +210,7 @@ export default function ScriptAnalysisPage() {
         </div>
       )}
 
-      {!jobRunning && activeJob.status === "canceled" && activeJob.kind === "analyze" && (
+      {!jobRunning && isCurrentProjectJob && activeJob.status === "canceled" && activeJob.kind === "analyze" && (
         <div className="status-banner failed">
           <span>已取消剧本分析，当前页面数据不会被新的分析结果覆盖。</span>
         </div>

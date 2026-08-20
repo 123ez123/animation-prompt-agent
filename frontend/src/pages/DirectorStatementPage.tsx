@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useState } from "react";
+import { useCallback, useEffect, useRef, useState } from "react";
 import { useParams } from "react-router-dom";
 import { App, Button, Card, Empty, Space, Spin, Tag, Typography } from "antd";
 import { CheckCircleOutlined, EditOutlined } from "@ant-design/icons";
@@ -18,6 +18,10 @@ export default function DirectorStatementPage() {
   const [loading, setLoading] = useState(true);
   const [saving, setSaving] = useState(false);
   const [isDirty, setIsDirty] = useState(false);
+  const overviewRef = useRef("");
+  const segDirectorMapRef = useRef<Record<string, string>>({});
+  const editRevisionRef = useRef(0);
+  const saveInFlightRef = useRef(false);
 
   const load = useCallback(async () => {
     if (!pid) return;
@@ -39,6 +43,8 @@ export default function DirectorStatementPage() {
       setOverviewText(epData?.episode?.director_overview || "");
       setSegDirectorMap(dirMap);
       setOriginalSegDirectorMap(dirMap);
+      overviewRef.current = epData?.episode?.director_overview || "";
+      segDirectorMapRef.current = dirMap;
       setIsDirty(false);
     } catch {
       message.error("读取导演阐述失败");
@@ -50,16 +56,20 @@ export default function DirectorStatementPage() {
   useEffect(() => { load(); }, [load]);
 
   const handleSave = async (silent = false) => {
-    if (!pid || !episodeData) return;
+    if (!pid || !episodeData || saveInFlightRef.current) return;
+    const revisionAtStart = editRevisionRef.current;
+    const overviewAtStart = overviewRef.current;
+    const directorMapAtStart = { ...segDirectorMapRef.current };
+    saveInFlightRef.current = true;
     setSaving(true);
 
     // 这里仍然保存到 episode 文档：导演阐述和资产共用同一份项目前期数据，
     // 但只更新导演相关字段，避免误改资产清单。
     const data = { ...episodeData };
-    data.episode = { ...(data.episode || {}), director_overview: overviewText };
+    data.episode = { ...(data.episode || {}), director_overview: overviewAtStart };
     data.segments = (data.segments || []).map((segment: any) => {
-      if (!segment.segment_id || segDirectorMap[segment.segment_id] === undefined) return segment;
-      const nextText = segDirectorMap[segment.segment_id];
+      if (!segment.segment_id || directorMapAtStart[segment.segment_id] === undefined) return segment;
+      const nextText = directorMapAtStart[segment.segment_id];
       // 用户在结果页修改过的段落不会被下一次 AI 批量生成覆盖。
       const edited = nextText !== (originalSegDirectorMap[segment.segment_id] || "");
       return {
@@ -73,13 +83,16 @@ export default function DirectorStatementPage() {
     try {
       const res = await saveDocument(pid, "episode", data, docVersion);
       setDocVersion(res.version);
-      setOriginalSegDirectorMap(segDirectorMap);
-      setIsDirty(false);
+      setOriginalSegDirectorMap(directorMapAtStart);
+      // 请求期间继续输入时，新修订不能被旧请求错误标成“已保存”；保存结束后
+      // 防抖 effect 会继续提交最新 ref 中的内容。
+      setIsDirty(editRevisionRef.current !== revisionAtStart);
       if (!silent) message.success("已保存");
     } catch (error: any) {
       if (error?.response?.status === 409) message.warning("数据已被修改，请刷新后再保存");
       else message.error("保存失败");
     } finally {
+      saveInFlightRef.current = false;
       setSaving(false);
     }
   };
@@ -114,7 +127,13 @@ export default function DirectorStatementPage() {
       >
         <ExpandableTextArea
           value={overviewText}
-          onChange={(event) => { setOverviewText(event.target.value); setIsDirty(true); }}
+          onChange={(event) => {
+            const value = event.target.value;
+            overviewRef.current = value;
+            editRevisionRef.current += 1;
+            setOverviewText(value);
+            setIsDirty(true);
+          }}
           rows={6}
           expandTitle="放大编辑导演总阐述"
           placeholder="整集导演总阐述（可编辑，保存后 AI 会按最新执行）..."
@@ -172,7 +191,10 @@ export default function DirectorStatementPage() {
                 <ExpandableTextArea
                   value={segDirectorMap[segment.segment_id] || ""}
                   onChange={(event) => {
-                    setSegDirectorMap((prev) => ({ ...prev, [segment.segment_id]: event.target.value }));
+                    const next = { ...segDirectorMapRef.current, [segment.segment_id]: event.target.value };
+                    segDirectorMapRef.current = next;
+                    editRevisionRef.current += 1;
+                    setSegDirectorMap(next);
                     setIsDirty(true);
                   }}
                   rows={5}

@@ -35,11 +35,14 @@ import {
   deleteAssetCard,
   generateAssetVoiceDesignJob,
   generateAssetImageJob,
+  rewriteAssetPromptByStyle,
   getJob,
   createStateAsset,
   createAsset,
   batchGenerateAssets,
   downloadFinalAssetVersions,
+  listAssetStyleSkills,
+  type AssetStyleSkill,
 } from "../api/client";
 import { resolveUrl } from "../api/utils";
 import PageHeader from "../components/layout/PageHeader";
@@ -161,6 +164,7 @@ export default function AssetManagementPage() {
   const [episodeData, setEpisodeData] = useState<any>(null);
   const [docVersion, setDocVersion] = useState(0);
   const [assets, setAssets] = useState<AssetItem[]>([]);
+  const [assetStyleSkills, setAssetStyleSkills] = useState<AssetStyleSkill[]>([]);
   const [assetTypeFilter, setAssetTypeFilter] = useState<string>("all");
   const [assetStateFilter, setAssetStateFilter] = useState<string>("all");
   const [showAssetDetails, setShowAssetDetails] = useState(() => localStorage.getItem("asset-card-show-details") === "true");
@@ -173,16 +177,18 @@ export default function AssetManagementPage() {
     if (!pid) return;
     setLoading(true);
     try {
-      const [proj, doc, asts] = await Promise.all([
+      const [proj, doc, asts, styles] = await Promise.all([
         getProject(pid),
         getDocument(pid, "episode"),
         listAssets(pid),
+        listAssetStyleSkills(),
       ]);
       setProject(proj);
       const epData = doc.data || {};
       setEpisodeData(epData);
       setDocVersion(doc.version || 0);
       setAssets(asts);
+      setAssetStyleSkills(styles);
       setIsDirty(false);
     } catch {}
     setLoading(false);
@@ -259,6 +265,7 @@ export default function AssetManagementPage() {
   const [hoveredImageId, setHoveredImageId] = useState("");
   const [dropTargetId, setDropTargetId] = useState("");
   const [editPrompt, setEditPrompt] = useState("");
+  const [rewritingPromptId, setRewritingPromptId] = useState("");
   const [voiceEditAsset, setVoiceEditAsset] = useState<AssetItem | null>(null);
   const [voicePrompt, setVoicePrompt] = useState("");
   const [voicePreviewText, setVoicePreviewText] = useState("");
@@ -346,6 +353,25 @@ export default function AssetManagementPage() {
     }
   };
 
+  const handleRewritePromptByStyle = async () => {
+    if (!pid || !viewAsset) return;
+    setRewritingPromptId(viewAsset.id);
+    try {
+      const result = await rewriteAssetPromptByStyle(pid, viewAsset.id);
+      handleAssetPromptChange(result.prompt);
+      message.success("已按当前资产风格改写提示词；请确认后再生成图片");
+    } catch (error: any) {
+      message.error(error?.response?.data?.detail || "按风格改写提示词失败");
+    } finally {
+      setRewritingPromptId("");
+    }
+  };
+
+  const handleAssetStyleChange = (assetStyleSkillId: string) => {
+    setEpisodeData((current: any) => ({ ...current, asset_style_skill_id: assetStyleSkillId }));
+    setIsDirty(true);
+  };
+
   const handleDeleteAssetVersion = async (asset: AssetItem, path: string) => {
     try {
       const res = await deleteAssetVersion(pid!, asset.id, path);
@@ -392,7 +418,7 @@ export default function AssetManagementPage() {
     setVersionAsset((prev) => (prev?.id === aid ? { ...prev, ...patch } : prev));
   }, []);
 
-  const pollAssetJob = useCallback((aid: string, jobId: string) => {
+  const pollAssetJob = useCallback((aid: string, jobId: string, notifyOnFailure = false) => {
     if (!pid || !jobId || assetJobTimers.current[aid]) return;
 
     const pollOnce = async () => {
@@ -419,7 +445,7 @@ export default function AssetManagementPage() {
           setGenLoading((prev) => ({ ...prev, [aid]: false }));
           setVoiceLoading((prev) => ({ ...prev, [aid]: false }));
           const assetType = assets.find((a) => a.id === aid)?.type;
-          if (!showApiErrorModal(errorText, assetType === "sound" ? "voice" : "image", "生成失败")) {
+          if (notifyOnFailure && !showApiErrorModal(errorText, assetType === "sound" ? "voice" : "image", "生成失败")) {
             message.error(errorText);
           }
         }
@@ -491,7 +517,7 @@ export default function AssetManagementPage() {
       const res = await generateAssetImageJob(pid!, aid, effectivePrompt);
       if (res.asset) mergeAssetState(aid, res.asset);
       if (res.job_id) {
-        pollAssetJob(aid, res.job_id);
+        pollAssetJob(aid, res.job_id, true);
         message.success(`${aid} 已提交生成，离开页面后进度也会保留`);
       }
     } catch (e: any) {
@@ -529,7 +555,7 @@ export default function AssetManagementPage() {
       setVoicePrompt((res.asset?.voice_design_prompt || res.asset?.voice_profile || prompt) as string);
       setVoicePreviewText((res.asset?.sample_text || previewText) as string);
       if (res.job_id) {
-        pollAssetJob(asset.id, res.job_id);
+        pollAssetJob(asset.id, res.job_id, true);
         message.success(`${asset.id} 已提交音色生成，离开页面后进度也会保留`);
       }
     } catch (e: any) {
@@ -750,6 +776,9 @@ export default function AssetManagementPage() {
   const readyCount = assets.filter((a) => a.status === "ready").length;
   const noneCount = assets.filter((a) => a.status === "none").length;
   const reusedCount = assets.filter((a) => a.reuse_status === "reused" || a.reused_from_project_id).length;
+  const selectedAssetStyleId = assetStyleSkills.some((skill) => skill.id === episodeData?.asset_style_skill_id)
+    ? episodeData.asset_style_skill_id
+    : "cinematic-stylized-3d";
   const displayAssets = sortAssetsForDisplay(assets).filter((asset) => {
     if (assetTypeFilter !== "all" && asset.type !== assetTypeFilter) return false;
     if (assetStateFilter === "ready") return asset.status === "ready";
@@ -1143,6 +1172,15 @@ export default function AssetManagementPage() {
         breadcrumb={[{ label: "项目列表", path: "/" }, { label: project?.name }]}
         extra={
           <Space>
+            <Tooltip title="此项目的资产生图与手动重生成都会自动使用该风格 Skill">
+              <Select
+                value={selectedAssetStyleId}
+                onChange={handleAssetStyleChange}
+                style={{ width: 196 }}
+                options={assetStyleSkills.map((skill) => ({ value: skill.id, label: skill.name }))}
+                placeholder="选择资产风格"
+              />
+            </Tooltip>
             <Button icon={<DownloadOutlined />} onClick={handleDownloadFinalAssets} loading={downloadingFinalAssets}>
               下载最终版本
             </Button>
@@ -1277,6 +1315,16 @@ export default function AssetManagementPage() {
                 style={{ fontSize: 12, lineHeight: 1.7 }}
               />
               <Space>
+	                <Tooltip title="保留当前资产身份和既有构图，只按项目当前资产风格改写提示词；不会直接生成图片">
+	                  <Button
+	                    icon={<RobotOutlined />}
+	                    loading={rewritingPromptId === viewAsset.id}
+	                    disabled={isAssetGenerating(viewAsset) || !!genLoading[viewAsset.id]}
+	                    onClick={() => void handleRewritePromptByStyle()}
+	                  >
+	                    按风格改写提示词
+	                  </Button>
+	                </Tooltip>
 	                <Button
 	                  type="primary"
 	                  icon={<RobotOutlined />}

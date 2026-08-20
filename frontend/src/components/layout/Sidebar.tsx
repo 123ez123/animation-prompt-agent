@@ -86,6 +86,7 @@ export default function Sidebar({ collapsed, setCollapsed }: SidebarProps) {
   const { pid } = useParams();
   const location = useLocation();
   const [centerOpen, setCenterOpen] = useState(false);
+  const [centerTab, setCenterTab] = useState("tasks");
   const setAgentOpen = useProjectStore((s) => s.setAgentOpen);
   const { message } = App.useApp();
   const { data: currentUser } = useQuery({ queryKey: ["me"], queryFn: getMe, retry: false });
@@ -107,6 +108,16 @@ export default function Sidebar({ collapsed, setCollapsed }: SidebarProps) {
     window.addEventListener("open-app-settings", handler);
     return () => window.removeEventListener("open-app-settings", handler);
   }, [navigate, setCollapsed]);
+
+  useEffect(() => {
+    const handler = (event: Event) => {
+      const detail = (event as CustomEvent).detail || {};
+      setCenterTab(detail.tab === "logs" ? "logs" : "tasks");
+      setCenterOpen(true);
+    };
+    window.addEventListener("open-task-center", handler);
+    return () => window.removeEventListener("open-task-center", handler);
+  }, []);
 
   const { data: projects = [] } = useQuery({
     queryKey: ["projects"],
@@ -473,7 +484,7 @@ export default function Sidebar({ collapsed, setCollapsed }: SidebarProps) {
               block
               aria-label="任务中心"
               icon={<UnorderedListOutlined />}
-              onClick={() => setCenterOpen(true)}
+              onClick={() => { setCenterTab("tasks"); setCenterOpen(true); }}
               style={{
                 color: "var(--color-primary)",
                 justifyContent: collapsed ? "center" : "flex-start",
@@ -531,7 +542,8 @@ export default function Sidebar({ collapsed, setCollapsed }: SidebarProps) {
         }}
       >
         <Tabs
-          defaultActiveKey="tasks"
+          activeKey={centerTab}
+          onChange={setCenterTab}
           items={[
             { key: "tasks", label: "任务", children: tasksContent },
             { key: "logs", label: "日志", children: logsContent },

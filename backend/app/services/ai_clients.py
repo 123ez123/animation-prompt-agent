@@ -9,7 +9,7 @@ import logging
 import re
 import time
 from pathlib import Path
-from typing import Any
+from typing import Any, Callable
 
 import httpx
 from openai import AsyncOpenAI
@@ -516,6 +516,7 @@ class ImageGenClient:
         aspect_ratio: str = "16:9",
         resolution: str = "2k",
         extra_params: dict[str, Any] | None = None,
+        on_task_submitted: Callable[[str], None] | None = None,
     ) -> dict[str, Any]:
         """提交文生图任务并等待完成。默认 16:9, 2K。
         参数遵循 Runninghub 标准模型 API：prompt, resolution, aspectRatio。"""
@@ -530,6 +531,8 @@ class ImageGenClient:
         if extra_params:
             params.update(extra_params)
         task_id = await self.submit_task(ep, params)
+        if on_task_submitted:
+            on_task_submitted(task_id)
         result = await self.poll_task(task_id)
         return {"task_id": task_id, **result}
 
@@ -541,6 +544,7 @@ class ImageGenClient:
         aspect_ratio: str = "16:9",
         resolution: str = "2k",
         extra_params: dict[str, Any] | None = None,
+        on_task_submitted: Callable[[str], None] | None = None,
     ) -> dict[str, Any]:
         """提交图生图任务并等待完成。默认 16:9, 2K。
         参数遵循 Runninghub 标准模型 API：imageUrls (公网 URL 数组, ≤10), prompt, resolution, aspectRatio。
@@ -559,6 +563,8 @@ class ImageGenClient:
         if extra_params:
             params.update(extra_params)
         task_id = await self.submit_task(ep, params)
+        if on_task_submitted:
+            on_task_submitted(task_id)
         result = await self.poll_task(task_id)
         return {"task_id": task_id, **result}
 

@@ -8,10 +8,11 @@ from fastapi import FastAPI, Request
 from fastapi.responses import JSONResponse
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.staticfiles import StaticFiles
+from sqlalchemy import and_, or_
 
 from .config import settings as app_settings
 from .database import engine, ensure_schema_migrations, SessionLocal
-from .models import Base, Job, Project, ProjectFolder, User, UserSession
+from .models import Base, Document, Job, Project, ProjectFolder, User, UserSession
 from .services.auth import can_access_project, migrate_legacy_users
 from .routers import admin_system, ai, art_direction, assets, auth, chat, documents, logs, music, projects, settings, storyboard
 from .services.document_backups import register_document_backup_events
@@ -65,17 +66,48 @@ def _cleanup_orphaned_jobs():
     try:
         # queued/pending 同样依赖本进程的 asyncio task；重启后不会自行恢复，不能
         # 永久显示“排队中”。统一标为可见失败，用户可明确重试。
-        orphaned = db.query(Job).filter(Job.status.in_(["pending", "running"])).all()
+        restart_error = "服务器重启导致任务中断"
+        orphaned = db.query(Job).filter(or_(
+            Job.status.in_(["pending", "running"]),
+            and_(Job.status == "failed", Job.error == restart_error),
+        )).all()
         for job in orphaned:
             job.status = "failed"
-            job.error = "服务器重启导致任务中断"
+            job.error = restart_error
             try:
                 prev = json.loads(job.result) if job.result else {}
             except (json.JSONDecodeError, TypeError):
                 prev = {}
             prev["stage"] = "error"
-            prev["error"] = "服务器重启导致任务中断"
+            prev["error"] = restart_error
             job.result = json.dumps(prev, ensure_ascii=False)
+            # Job 已中断时，资产卡也必须退出“生成中”。否则页面每次进入都会
+            # 重新轮询这个历史失败 Job，并反复弹出同一条错误。
+            if job.kind != "asset_image_generate":
+                continue
+            asset_id = str(prev.get("asset_id") or "")
+            if not asset_id:
+                continue
+            doc = db.query(Document).filter_by(project_id=job.project_id, kind="episode").first()
+            if not doc:
+                continue
+            try:
+                episode = json.loads(doc.data or "{}")
+            except (TypeError, json.JSONDecodeError):
+                continue
+            for asset in episode.get("assets", []):
+                if str(asset.get("id")) != asset_id or str(asset.get("renderJobId") or "") != job.id:
+                    continue
+                asset.update({
+                    "generation_status": "failed",
+                    "generation_error": restart_error,
+                    "renderJobId": "",
+                })
+                if prev.get("provider_task_id"):
+                    asset["provider_task_id"] = prev["provider_task_id"]
+                doc.data = json.dumps(episode, ensure_ascii=False)
+                doc.version = (doc.version or 0) + 1
+                break
         if orphaned:
             db.commit()
         # 外部启动器在旧进程退出后才会完成重启/恢复，因此最终结果由新进程

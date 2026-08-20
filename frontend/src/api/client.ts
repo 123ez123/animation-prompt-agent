@@ -148,6 +148,8 @@ export const generateAssetImage = (pid: string, aid: string, prompt?: string) =>
   api.post(`/projects/${pid}/assets/${aid}/generate`, prompt ? { prompt } : {}).then((r) => r.data);
 export const generateAssetImageJob = (pid: string, aid: string, prompt?: string) =>
   api.post(`/projects/${pid}/assets/${aid}/generate-job`, prompt ? { prompt } : {}).then((r) => r.data);
+export const rewriteAssetPromptByStyle = (pid: string, aid: string) =>
+  api.post(`/projects/${pid}/assets/${aid}/rewrite-prompt-by-style`).then((r) => r.data as Promise<{ prompt: string; asset_id: string; style_skill_id: string }>);
 export const createStateAsset = (
   pid: string,
   aid: string,
@@ -406,6 +408,21 @@ export const updateArtDirectionSkill = (skill: ArtDirectionSkill) =>
   api.put(`/settings/art-direction-skills/${skill.id}`, skill).then((r) => r.data as Promise<ArtDirectionSkill>);
 export const createArtDirectionSkill = (body: Pick<ArtDirectionSkill, "name" | "description"> & { content?: string }) =>
   api.post("/settings/art-direction-skills", body).then((r) => r.data as Promise<ArtDirectionSkill>);
+export interface AssetStyleSkill {
+  id: string;
+  name: string;
+  description: string;
+  content: string;
+  built_in?: boolean;
+}
+export const listAssetStyleSkills = () =>
+  api.get("/settings/asset-style-skills").then((r) => r.data as Promise<AssetStyleSkill[]>);
+export const updateAssetStyleSkill = (skill: AssetStyleSkill) =>
+  api.put(`/settings/asset-style-skills/${skill.id}`, skill).then((r) => r.data as Promise<AssetStyleSkill>);
+export const createAssetStyleSkill = (body: Pick<AssetStyleSkill, "name" | "description"> & { content?: string }) =>
+  api.post("/settings/asset-style-skills", body).then((r) => r.data as Promise<AssetStyleSkill>);
+export const deleteAssetStyleSkill = (skillId: string) =>
+  api.delete(`/settings/asset-style-skills/${skillId}`).then((r) => r.data as Promise<{ ok: boolean; fallback_id: string }>);
 export const getServiceStatus = () =>
   api.get("/settings/status").then((r) => r.data as Promise<{
     llm_ready: boolean;

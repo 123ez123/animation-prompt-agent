@@ -58,6 +58,21 @@ def _find_asset(data: dict, asset_id: str) -> dict | None:
     return next((a for a in data.get("assets", []) if a.get("id") == asset_id), None)
 
 
+def _prepend_asset_style_skill(prompt: str, style_skill: str) -> str:
+    """将当前资产风格 Skill 作为提示词第一段，并清除旧版重复段落。"""
+    marker = "[资产风格 Skill]"
+    core = str(prompt or "").strip()
+    if marker in core:
+        # 兼容旧版已保存提示词：旧标记后面仍是资产核心描述，不能整段截断。
+        # 这里只删除标记本身；下方会再去除与当前 Skill 完全相同的重复前缀。
+        core = core.replace(marker, "", 1).strip()
+    normalized_style = style_skill.strip()
+    # 新版不再向用户或模型输出内部标记；重生成时也避免把同一套风格重复叠加。
+    if normalized_style and core.startswith(normalized_style):
+        core = core[len(normalized_style):].lstrip()
+    return f"{normalized_style}\n\n{core}".strip()
+
+
 def _archive_current_asset_version(asset: dict) -> None:
     """将当前图片放入版本历史，供手动替换、AI 重生成与撤销误操作时回看。"""
     old_path = str(asset.get("path") or "")
@@ -946,6 +961,54 @@ async def generate_asset_image_job(pid: str, aid: str, body: dict | None = None,
     return {"job_id": job_id, "asset": updated_asset}
 
 
+@router.post("/api/projects/{pid}/assets/{aid}/rewrite-prompt-by-style")
+async def rewrite_asset_prompt_by_style(pid: str, aid: str, db: Session = Depends(get_db)):
+    """按项目当前资产风格 Skill 改写单个资产提示词，不生成图片也不重做资产设计。"""
+    data, _ = _get_episode_data(pid, db)
+    asset = _find_asset(data, aid)
+    if not asset:
+        raise HTTPException(404, "资产编号不存在")
+    if asset.get("type") == "sound":
+        raise HTTPException(400, "声音资产没有图片提示词")
+
+    from ..routers.settings import load_asset_style_skill
+    from ..services.ai_clients import llm_client
+
+    style_id = str(data.get("asset_style_skill_id") or "cinematic-stylized-3d")
+    style_skill = load_asset_style_skill(style_id)
+    current_prompt = str(asset.get("gen_prompt") or "").strip()
+    asset_type = {"character": "角色", "location": "场景", "prop": "道具", "vehicle": "载具"}.get(asset.get("type"), "资产")
+    story_context = _asset_story_context(data, aid)
+    prompt = f"""资产类型：{asset_type}
+资产名称：{asset.get("name", aid)}
+资产设定：{asset.get("notes", "")}
+相关剧情上下文（只用于理解身份和用途，不得重新设计）：
+{story_context or "无"}
+
+当前提示词：
+{current_prompt or "无；请根据资产设定补全一条可生成的资产提示词"}
+
+当前项目的资产风格 Skill（只控制风格，不改构图）：
+{style_skill}
+"""
+    instruction = """你是资产提示词编辑器。只输出一条可直接生图的中文提示词，不要解释。
+任务是把当前提示词的视觉风格改写为项目资产风格 Skill；绝不是重新分析剧本或重新设计资产。
+必须保留当前资产的身份、名称、服装/材质、道具、状态、场景信息，以及所有既有构图、视图数量、左右版式和镜头要求；尤其角色“左侧大头、右侧三视图”等原有版式不得变动。
+只补充或替换风格相关表述，例如角色年龄感、材质渲染、光线、背景质感、整体视觉语言和禁止项。相关剧情上下文只可用于校验身份与用途，不能新增剧情元素或重写设计。"""
+    try:
+        rewritten = (await llm_client.chat([
+            {"role": "system", "content": instruction},
+            {"role": "user", "content": prompt},
+        ], max_tokens=1100)).strip()
+    except Exception as exc:
+        raise HTTPException(500, f"提示词改写失败: {exc}")
+    if not rewritten:
+        raise HTTPException(500, "提示词改写失败：模型未返回内容")
+    # Skill 必须作为可见、可编辑的第一段，而非仅隐含在模型改写结果或附在末尾。
+    rewritten = _prepend_asset_style_skill(rewritten, style_skill)
+    return {"prompt": rewritten, "asset_id": aid, "style_skill_id": style_id}
+
+
 @router.post("/api/projects/{pid}/assets/{aid}/generate")
 async def generate_asset_image(pid: str, aid: str, body: dict | None = None, db: Session = Depends(get_db)):
     """兼容旧同步接口。
@@ -994,6 +1057,10 @@ async def _generate_asset_image_now(pid: str, aid: str, body: dict, db: Session,
 
     custom_prompt = (body.get("prompt") or "").strip()
     print(f"[资产生成] {aid} body.prompt={custom_prompt[:60]!r}", flush=True)
+    # 每个项目可选择一套资产风格 Skill；旧项目没有保存选择时回退截图反推的默认风格。
+    from ..routers.settings import load_asset_style_skill
+    asset_style_skill_id = str(data.get("asset_style_skill_id") or "cinematic-stylized-3d")
+    asset_style_skill = load_asset_style_skill(asset_style_skill_id)
 
     if custom_prompt:
         # 用户手动编辑了提示词 → 跳过 LLM，直发 Runninghub
@@ -1002,10 +1069,7 @@ async def _generate_asset_image_now(pid: str, aid: str, body: dict, db: Session,
         # 加载视觉风格设置
         from ..routers.settings import _load_from_file
         saved_settings = _load_from_file()
-        style = (
-            saved_settings.get("asset_gen_style")
-            or "高端 3D 动画电影资产参考图，PBR 材质，电影级布光，真实三维体积，非二维插画"
-        )
+        style = asset_style_skill
 
         # 按资产类型定制构图策略
         if is_state_variant:
@@ -1152,6 +1216,8 @@ async def _generate_asset_image_now(pid: str, aid: str, body: dict, db: Session,
             raise HTTPException(500, "LLM 未返回有效提示词,请重试")
 
     # 保存用户/LLM 的核心提示词（不含固定硬约束），下次编辑时展示这个，而不是带固定规则的长文本
+    # 手动提示词也必须继承项目选中的风格，并以第一段优先约束生成。
+    image_prompt = _prepend_asset_style_skill(image_prompt, asset_style_skill)
     prompt_core = image_prompt.strip()
     image_prompt = _soften_image_safety_terms(image_prompt)
     fixed_negative_rules = (
@@ -1244,6 +1310,27 @@ async def _generate_asset_image_now(pid: str, aid: str, body: dict, db: Session,
                 "香蕉皮必须挂在头盔外壳顶部，污损与水渍叠加在竞赛服和头盔表面。"
             )
 
+    def _record_runninghub_task(task_id: str) -> None:
+        """任务一提交即落库；进程重启后仍可让用户核查外部任务。"""
+        if not task_id:
+            return
+
+        def _apply_submitted(asset_latest: dict) -> None:
+            if not job_id or asset_latest.get("renderJobId") == job_id:
+                asset_latest["provider_task_id"] = task_id
+
+        _atomic_asset_update(pid, aid, _apply_submitted, db)
+        if job_id:
+            job_latest = db.query(Job).filter_by(id=job_id).first()
+            if job_latest:
+                try:
+                    job_result = json.loads(job_latest.result or "{}")
+                except (TypeError, json.JSONDecodeError):
+                    job_result = {}
+                job_result["provider_task_id"] = task_id
+                job_latest.result = json.dumps(job_result, ensure_ascii=False)
+        db.commit()
+
     # 提交生图任务。状态资产走图生图，确保只从主资产演变，不重新设计。
     try:
         if reference_images:
@@ -1252,12 +1339,14 @@ async def _generate_asset_image_now(pid: str, aid: str, body: dict, db: Session,
                 image_urls=reference_images,
                 aspect_ratio="16:9",
                 resolution="2k",
+                on_task_submitted=_record_runninghub_task,
             )
         else:
             result = await image_gen_client.generate_image(
                 prompt=image_prompt,
                 aspect_ratio="16:9",
                 resolution="2k",
+                on_task_submitted=_record_runninghub_task,
             )
     except Exception as e:
         raise HTTPException(500, f"图片生成失败: {e}")

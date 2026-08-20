@@ -18,6 +18,7 @@ SKILL_FILE = settings.data_dir / "prompt_skill.md"
 DIRECTING_SKILLS_FILE = settings.data_dir / "directing_skills.json"
 VIDEO_PROMPT_SKILLS_FILE = settings.data_dir / "video_prompt_skills.json"
 ART_DIRECTION_SKILLS_FILE = settings.data_dir / "art_direction_skills.json"
+ASSET_STYLE_SKILLS_FILE = settings.data_dir / "asset_style_skills.json"
 
 
 def _resolve_secret_value(new_value: str, saved_value: str, env_value: str) -> str:
@@ -63,6 +64,25 @@ _BUILTIN_ART_DIRECTION_SKILLS = [
         "name": "默认美术指导",
         "description": "从剧本与资产推导场景的光位、主色调、色温、对比度与空气氛围，输出 100 字以内的中文定调提示词。",
         "content": ART_DIRECTION_DEFAULT_SYSTEM,
+    },
+]
+
+# 截图反推的默认资产风格：保持角色、道具和载具在同一部作品中有统一的三维动画资产板语言。
+ASSET_STYLE_DEFAULT = """- 采用高完成度、明亮干净的少儿向风格化三维动画渲染：视觉亲和、活泼、温暖，造型轮廓圆润清晰，形体简洁饱满，细节精致但不脏乱；拒绝写实摄影感、粗粝写实、厚重末世感和低清游戏资产感。
+- 整体呈现柔和、可爱的动画质感：表情和视觉氛围自然友好，表面过渡平滑，边缘带适度圆角与柔光；不要真人皮肤毛孔、硬朗军事写实感或僵硬蜡像感。
+- 材质为干净、细腻、可读的动画 PBR：塑胶、树脂、金属、布料、木材和玻璃都有清楚的边缘、高光、厚度与轻微接触阴影；整体表面平整、色块纯净，避免过度脏污、颗粒噪点、锈蚀和杂乱纹理。
+- 色彩明快且控制统一：使用清晰的主色与少量对比点缀，整体中高明度、中高饱和；白色与浅色保持通透，深色保持干净层次，不使用灰暗、发黄、浑浊或过度电影调色。
+- 光线采用柔和高键的动画棚拍或日光效果：大面积柔光、轻微轮廓光、柔和环境反射和干净的地面接触阴影，画面通透、无脏灰、无强烈硬阴影；场景仍按原有剧情光线要求执行。
+- 禁止二维插画、赛璐璐、漫画线稿、照片级真人、恐怖写实、低多边形、廉价塑料玩具感、过强磨皮滤镜和杂乱背景；不得出现文字、标签、编号、水印、箭头、尺寸线、UI 或说明框。
+"""
+
+_BUILTIN_ASSET_STYLE_SKILLS = [
+    {
+        "id": "cinematic-stylized-3d",
+        "name": "KS4 明亮少儿风格化 3D（当前）",
+        "description": "基于 KS4_E06 已上传资产反推：明亮、干净、亲和的少儿向风格化 3D 动画视觉；只约束风格。",
+        "content": ASSET_STYLE_DEFAULT,
+        "built_in": True,
     },
 ]
 
@@ -225,6 +245,37 @@ def load_art_direction_skill(skill_id: str = "") -> str:
     return ART_DIRECTION_DEFAULT_SYSTEM
 
 
+def _load_asset_style_skills() -> list[dict]:
+    """资产风格 Skill 库。内置项始终保留，确保删除自定义项后仍可稳定生成。"""
+    if not ASSET_STYLE_SKILLS_FILE.exists():
+        ASSET_STYLE_SKILLS_FILE.parent.mkdir(parents=True, exist_ok=True)
+        ASSET_STYLE_SKILLS_FILE.write_text(json.dumps(_BUILTIN_ASSET_STYLE_SKILLS, ensure_ascii=False, indent=2), "utf-8")
+        return [dict(item) for item in _BUILTIN_ASSET_STYLE_SKILLS]
+    try:
+        data = json.loads(ASSET_STYLE_SKILLS_FILE.read_text("utf-8"))
+    except (OSError, json.JSONDecodeError):
+        return [dict(item) for item in _BUILTIN_ASSET_STYLE_SKILLS]
+    items = data if isinstance(data, list) else []
+    # 旧文件或用户误删内置项时，自动补回默认项。
+    if not any(item.get("id") == "cinematic-stylized-3d" for item in items):
+        items = [dict(_BUILTIN_ASSET_STYLE_SKILLS[0]), *items]
+        _save_asset_style_skills(items)
+    return items
+
+
+def _save_asset_style_skills(items: list[dict]) -> None:
+    ASSET_STYLE_SKILLS_FILE.parent.mkdir(parents=True, exist_ok=True)
+    ASSET_STYLE_SKILLS_FILE.write_text(json.dumps(items, ensure_ascii=False, indent=2), "utf-8")
+
+
+def load_asset_style_skill(skill_id: str = "") -> str:
+    """读取项目选中的资产风格；不存在时回退截图反推的默认风格。"""
+    for skill in _load_asset_style_skills():
+        if skill.get("id") == skill_id:
+            return str(skill.get("content", "")).strip() or ASSET_STYLE_DEFAULT
+    return ASSET_STYLE_DEFAULT
+
+
 def _clear_skill_cache():
     """清除 Skill 缓存（保存新 Skill 后调用）。"""
     global _skill_cache
@@ -378,6 +429,20 @@ class ArtDirectionSkillDoc(BaseModel):
 
 
 class ArtDirectionSkillCreate(BaseModel):
+    name: str
+    description: str = ""
+    content: str = ""
+
+
+class AssetStyleSkillDoc(BaseModel):
+    id: str
+    name: str
+    description: str = ""
+    content: str
+    built_in: bool = False
+
+
+class AssetStyleSkillCreate(BaseModel):
     name: str
     description: str = ""
     content: str = ""
@@ -626,3 +691,54 @@ def create_art_direction_skill(body: ArtDirectionSkillCreate) -> ArtDirectionSki
     items.append(item.model_dump())
     _save_art_direction_skills(items)
     return item
+
+
+@router.get("/asset-style-skills")
+def list_asset_style_skills() -> list[AssetStyleSkillDoc]:
+    return [AssetStyleSkillDoc(**item) for item in _load_asset_style_skills()]
+
+
+@router.put("/asset-style-skills/{skill_id}")
+def update_asset_style_skill(skill_id: str, body: AssetStyleSkillDoc) -> AssetStyleSkillDoc:
+    if body.id != skill_id:
+        raise HTTPException(400, "Skill id 不可修改")
+    items = _load_asset_style_skills()
+    index = next((i for i, item in enumerate(items) if item.get("id") == skill_id), None)
+    if index is None:
+        raise HTTPException(404, "资产风格 Skill 不存在")
+    items[index] = {**body.model_dump(), "built_in": skill_id == "cinematic-stylized-3d"}
+    _save_asset_style_skills(items)
+    return AssetStyleSkillDoc(**items[index])
+
+
+@router.post("/asset-style-skills")
+def create_asset_style_skill(body: AssetStyleSkillCreate) -> AssetStyleSkillDoc:
+    items = _load_asset_style_skills()
+    stem = re.sub(r"[^a-z0-9]+", "-", body.name.lower()).strip("-") or "custom-asset-style"
+    skill_id = stem
+    number = 2
+    existing = {str(item.get("id", "")) for item in items}
+    while skill_id in existing:
+        skill_id = f"{stem}-{number}"
+        number += 1
+    item = AssetStyleSkillDoc(
+        id=skill_id,
+        name=body.name.strip() or "未命名资产风格",
+        description=body.description.strip(),
+        content=body.content.strip() or "# 自定义资产风格\n\n- 写明角色、场景、道具和载具需要保持的统一视觉语言。\n",
+    )
+    items.append(item.model_dump())
+    _save_asset_style_skills(items)
+    return item
+
+
+@router.delete("/asset-style-skills/{skill_id}")
+def delete_asset_style_skill(skill_id: str) -> dict:
+    if skill_id == "cinematic-stylized-3d":
+        raise HTTPException(400, "当前默认资产风格不可删除，但可以编辑；请先新增一个风格再删除自定义项")
+    items = _load_asset_style_skills()
+    remaining = [item for item in items if item.get("id") != skill_id]
+    if len(remaining) == len(items):
+        raise HTTPException(404, "资产风格 Skill 不存在")
+    _save_asset_style_skills(remaining)
+    return {"ok": True, "fallback_id": "cinematic-stylized-3d"}

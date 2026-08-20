@@ -11,9 +11,10 @@ interface FriendlyApiError {
   rechargeUrl?: string;
   apiKeyUrl?: string;
   activationUrl?: string;
+  taskUrl?: string;
 }
 
-const PROVIDER_LINKS: Record<ProviderKind, { name: string; rechargeUrl?: string; apiKeyUrl?: string; activationUrl?: string }> = {
+const PROVIDER_LINKS: Record<ProviderKind, { name: string; rechargeUrl?: string; apiKeyUrl?: string; activationUrl?: string; taskUrl?: string }> = {
   llm: {
     name: "文本模型",
     rechargeUrl: "https://platform.moonshot.cn/console/account",
@@ -28,6 +29,7 @@ const PROVIDER_LINKS: Record<ProviderKind, { name: string; rechargeUrl?: string;
     name: "RunningHub 图片生成",
     rechargeUrl: "https://www.runninghub.ai/account",
     apiKeyUrl: "https://www.runninghub.ai/account",
+    taskUrl: "https://www.runninghub.ai/zh-cn/bill-task?tab=detail",
   },
   voice: {
     name: "MiniMax 音色设计",
@@ -125,6 +127,7 @@ export function classifyApiError(error: unknown, providerHint?: ProviderKind): F
     rechargeUrl: links.rechargeUrl,
     apiKeyUrl: links.apiKeyUrl,
     activationUrl: links.activationUrl,
+    taskUrl: links.taskUrl,
   };
 }
 
@@ -151,27 +154,36 @@ export function showApiErrorModal(error: unknown, providerHint?: ProviderKind, f
           原始错误：{rawMessage || fallbackMessage}
         </Typography.Paragraph>
         <Space wrap>
-          <Button
-            type="primary"
-            onClick={() => window.dispatchEvent(new CustomEvent("open-app-settings", { detail: { tab: friendly.provider } }))}
-          >
-            打开设置
-          </Button>
-          {friendly.rechargeUrl && (
-            <Button onClick={() => window.open(friendly.rechargeUrl, "_blank", "noopener,noreferrer")}>
-              去充值
+          {friendly.provider === "image" ? <>
+            <Button type="primary" onClick={() => window.open(friendly.taskUrl, "_blank", "noopener,noreferrer")}>
+              查看任务
             </Button>
-          )}
-          {friendly.apiKeyUrl && (
-            <Button onClick={() => window.open(friendly.apiKeyUrl, "_blank", "noopener,noreferrer")}>
-              获取 API Key
+            <Button onClick={() => window.dispatchEvent(new CustomEvent("open-task-center", { detail: { tab: "logs" } }))}>
+              查看日志
             </Button>
-          )}
-          {friendly.activationUrl && (
-            <Button onClick={() => window.open(friendly.activationUrl, "_blank", "noopener,noreferrer")}>
-              模型开通管理
+          </> : <>
+            <Button
+              type="primary"
+              onClick={() => window.dispatchEvent(new CustomEvent("open-app-settings", { detail: { tab: friendly.provider } }))}
+            >
+              打开设置
             </Button>
-          )}
+            {friendly.rechargeUrl && (
+              <Button onClick={() => window.open(friendly.rechargeUrl, "_blank", "noopener,noreferrer")}>
+                去充值
+              </Button>
+            )}
+            {friendly.apiKeyUrl && (
+              <Button onClick={() => window.open(friendly.apiKeyUrl, "_blank", "noopener,noreferrer")}>
+                获取 API Key
+              </Button>
+            )}
+            {friendly.activationUrl && (
+              <Button onClick={() => window.open(friendly.activationUrl, "_blank", "noopener,noreferrer")}>
+                模型开通管理
+              </Button>
+            )}
+          </>}
         </Space>
       </div>
     ),

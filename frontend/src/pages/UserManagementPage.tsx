@@ -2,6 +2,7 @@ import { useState } from "react";
 import { EditOutlined } from "@ant-design/icons";
 import { App, Button, Form, Input, Modal, Select, Space, Switch, Table, Tag } from "antd";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
+import { useNavigate } from "react-router-dom";
 import { createUser, listUsers, updateUser, type AuthUser } from "../api/client";
 
 const roles = [
@@ -13,6 +14,7 @@ const roles = [
 ];
 
 export default function UserManagementPage() {
+  const navigate = useNavigate();
   const { message } = App.useApp();
   const client = useQueryClient();
   const users = useQuery({ queryKey: ["users"], queryFn: listUsers });
@@ -63,7 +65,7 @@ export default function UserManagementPage() {
     <div>
       <Space style={{ width: "100%", justifyContent: "space-between", marginBottom: 18 }}>
         <h2 style={{ margin: 0 }}>用户管理</h2>
-        <Button type="primary" onClick={openCreate}>新增用户</Button>
+        <Space><Button onClick={() => navigate(-1)}>返回</Button><Button type="primary" onClick={openCreate}>新增用户</Button></Space>
       </Space>
       <Table
         rowKey="id"

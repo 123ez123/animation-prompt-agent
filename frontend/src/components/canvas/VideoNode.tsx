@@ -1,7 +1,7 @@
 import { memo, useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { Handle, Position, useReactFlow, type NodeProps } from "@xyflow/react";
 import { Button, Modal, Space, Tooltip } from "antd";
-import { AudioOutlined, EditOutlined, HistoryOutlined, PictureOutlined, PlayCircleOutlined, StarFilled, VideoCameraOutlined } from "@ant-design/icons";
+import { AudioOutlined, DownloadOutlined, EditOutlined, FullscreenOutlined, HistoryOutlined, PictureOutlined, PlayCircleOutlined, StarFilled, VideoCameraOutlined } from "@ant-design/icons";
 import { buildVideoReferenceText, collectInputMedia, type InputMedia } from "../../utils/canvasUtils";
 
 interface VideoNodeData {
@@ -59,6 +59,7 @@ function VideoNode({ data, selected, id }: NodeProps) {
   // 才挂载真实 video；节点离开完整视图时会由父级卸载整个节点内容。
   const [videoPlayerOpen, setVideoPlayerOpen] = useState(false);
   const [videoSize, setVideoSize] = useState<{ width: number; height: number; duration: number } | null>(null);
+  const [mentionMenuOpen, setMentionMenuOpen] = useState(false);
   const textareaRef = useRef<HTMLTextAreaElement>(null);
   const { getNodes, getEdges } = useReactFlow();
   const hasVideo = status === "ready" && !!videoUrl;
@@ -66,6 +67,13 @@ function VideoNode({ data, selected, id }: NodeProps) {
     setVideoSize(null);
     setVideoPlayerOpen(false);
   }, [videoUrl]);
+  useEffect(() => {
+    setPromptExpanded(selected);
+    if (!selected) {
+      setEditingPrompt(false);
+      setMentionMenuOpen(false);
+    }
+  }, [selected]);
   const resolutionTip = videoSize
     ? `分辨率：${videoSize.width} × ${videoSize.height}（${(videoSize.width / videoSize.height).toFixed(2)}:1）｜实际时长：${videoSize.duration.toFixed(1)} 秒`
     : undefined;
@@ -111,6 +119,32 @@ function VideoNode({ data, selected, id }: NodeProps) {
       ta.setSelectionRange(pos, pos);
     });
   }, []);
+
+  const insertMentionAtCursor = useCallback((token: string) => {
+    const ta = textareaRef.current;
+    if (!ta) return;
+    const cursor = ta.selectionStart ?? ta.value.length;
+    const match = ta.value.slice(0, cursor).match(/@[^\s@]*$/);
+    const start = match ? cursor - match[0].length : cursor;
+    const nextText = ta.value.slice(0, start) + token + " " + ta.value.slice(cursor);
+    setDraftPrompt(nextText);
+    setMentionMenuOpen(false);
+    requestAnimationFrame(() => {
+      ta.focus();
+      ta.setSelectionRange(start + token.length + 1, start + token.length + 1);
+    });
+  }, []);
+
+  const downloadCurrentVideo = useCallback((event: React.MouseEvent) => {
+    event.stopPropagation();
+    if (!videoUrl) return;
+    const link = document.createElement("a");
+    link.href = videoUrl;
+    link.download = `${segmentId || "视频"}.mp4`;
+    document.body.appendChild(link);
+    link.click();
+    link.remove();
+  }, [segmentId, videoUrl]);
 
   const handleGenerateClick = useCallback(
     (e: React.MouseEvent) => {
@@ -360,10 +394,16 @@ function VideoNode({ data, selected, id }: NodeProps) {
             </div>
           </div>
         )}
+        {videoUrl && (
+          <div className="canvas-media-actions">
+            <Tooltip title="放大播放"><button onClick={(event) => { event.stopPropagation(); setVideoPlayerOpen(true); }}><FullscreenOutlined /></button></Tooltip>
+            <Tooltip title="下载当前版本"><button onClick={downloadCurrentVideo}><DownloadOutlined /></button></Tooltip>
+          </div>
+        )}
       </div>
 
       {/* ── Prompt preview / editor ── */}
-      {!compact && savedPrompt && (
+      {selected && !compact && savedPrompt && (
         <div
           style={{
             position: "relative",
@@ -425,7 +465,12 @@ function VideoNode({ data, selected, id }: NodeProps) {
                 ref={textareaRef}
                 autoFocus
                 value={draftPrompt}
-                onChange={(e) => setDraftPrompt(e.target.value)}
+                onChange={(e) => {
+                  const next = e.target.value;
+                  setDraftPrompt(next);
+                  const cursor = e.target.selectionStart ?? next.length;
+                  setMentionMenuOpen(/@[^\s@]*$/.test(next.slice(0, cursor)));
+                }}
                 onClick={(e) => e.stopPropagation()}
                 onMouseDown={(e) => e.stopPropagation()}
                 onBlur={() => {
@@ -457,8 +502,21 @@ function VideoNode({ data, selected, id }: NodeProps) {
                   fontFamily: "inherit",
                   overflowY: "auto",
                 }}
-              />
-              {referenceMedia.length > 0 && (
+                />
+              {mentionMenuOpen && referenceMedia.length > 0 && (
+                <div className="canvas-mention-menu">
+                  {referenceMedia.map((item, index) => {
+                    const token = item.mediaType === "audio" ? `@voice${index + 1}` : `@image${index + 1}`;
+                    return (
+                      <button key={item.nodeId} onMouseDown={(event) => event.preventDefault()} onClick={(event) => {
+                        event.stopPropagation();
+                        insertMentionAtCursor(token);
+                      }}><span>{token}</span>{item.name || item.nodeId}</button>
+                    );
+                  })}
+                </div>
+              )}
+              {!mentionMenuOpen && referenceMedia.length > 0 && (
                 <div style={{ marginTop: 5, display: "flex", flexWrap: "wrap", gap: 4 }}>
                   {referenceMedia.map((item) => {
                     const index = referenceMedia

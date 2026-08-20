@@ -1,7 +1,7 @@
 import { memo, useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { Handle, Position, useReactFlow, type NodeProps } from "@xyflow/react";
 import { Button, Modal, Space, Spin, Tag, Tooltip } from "antd";
-import { PictureOutlined, CaretDownOutlined, CaretRightOutlined, EditOutlined, HistoryOutlined, StarFilled } from "@ant-design/icons";
+import { PictureOutlined, CaretDownOutlined, CaretRightOutlined, DownloadOutlined, EditOutlined, FullscreenOutlined, HistoryOutlined, StarFilled } from "@ant-design/icons";
 import { collectInputImages, type InputImage } from "../../utils/canvasUtils";
 import { canvasPreviewUrl } from "../../api/utils";
 
@@ -66,10 +66,19 @@ function StoryboardNode({ data, selected, id }: NodeProps) {
   const [draftPrompt, setDraftPrompt] = useState(promptText);
   const [versionOpen, setVersionOpen] = useState(false);
   const [imageSize, setImageSize] = useState<{ width: number; height: number } | null>(null);
+  const [mentionMenuOpen, setMentionMenuOpen] = useState(false);
 
   useEffect(() => {
     setImageSize(null);
   }, [imageUrl]);
+
+  useEffect(() => {
+    setPromptExpanded(selected);
+    if (!selected) {
+      setEditingPrompt(false);
+      setMentionMenuOpen(false);
+    }
+  }, [selected]);
 
   // Only compute connectedImages when prompt is expanded (avoids work during drag)
   const connectedImages: InputImage[] = useMemo(() => {
@@ -142,6 +151,33 @@ function StoryboardNode({ data, selected, id }: NodeProps) {
     },
     [],
   );
+
+  const insertMentionAtCursor = useCallback((token: string) => {
+    const ta = textareaRef.current;
+    if (!ta) return;
+    const cursor = ta.selectionStart ?? ta.value.length;
+    const prefix = ta.value.slice(0, cursor);
+    const match = prefix.match(/@[^\s@]*$/);
+    const start = match ? cursor - match[0].length : cursor;
+    const nextText = ta.value.slice(0, start) + token + " " + ta.value.slice(cursor);
+    setDraftPrompt(nextText);
+    setMentionMenuOpen(false);
+    requestAnimationFrame(() => {
+      ta.focus();
+      ta.setSelectionRange(start + token.length + 1, start + token.length + 1);
+    });
+  }, []);
+
+  const downloadCurrentImage = useCallback((event: React.MouseEvent) => {
+    event.stopPropagation();
+    if (!imageUrl) return;
+    const link = document.createElement("a");
+    link.href = imageUrl;
+    link.download = `${segmentId || "构图"}.png`;
+    document.body.appendChild(link);
+    link.click();
+    link.remove();
+  }, [imageUrl, segmentId]);
 
   const isReady = !!imageUrl;
   const compact = canvasDetail !== "full";
@@ -388,10 +424,16 @@ function StoryboardNode({ data, selected, id }: NodeProps) {
         >
           {segmentId}
         </span>
+        {imageUrl && (
+          <div className="canvas-media-actions">
+            <Tooltip title="放大查看"><button onClick={(event) => { event.stopPropagation(); onImageClick?.(imageUrl, segmentId); }}><FullscreenOutlined /></button></Tooltip>
+            <Tooltip title="下载当前版本"><button onClick={downloadCurrentImage}><DownloadOutlined /></button></Tooltip>
+          </div>
+        )}
       </div>
 
       {/* ── Prompt preview / editor ── */}
-      <div
+      {selected && !compact && <div
         style={{
           position: "relative",
           zIndex: 1,
@@ -457,7 +499,12 @@ function StoryboardNode({ data, selected, id }: NodeProps) {
               ref={textareaRef}
               autoFocus
               value={draftPrompt}
-              onChange={(e) => setDraftPrompt(e.target.value)}
+              onChange={(e) => {
+                const next = e.target.value;
+                setDraftPrompt(next);
+                const cursor = e.target.selectionStart ?? next.length;
+                setMentionMenuOpen(/@[^\s@]*$/.test(next.slice(0, cursor)));
+              }}
               onClick={(e) => e.stopPropagation()}
               onMouseDown={(e) => e.stopPropagation()}
               onBlur={() => {
@@ -491,8 +538,20 @@ function StoryboardNode({ data, selected, id }: NodeProps) {
                 overflowY: "auto",
               }}
             />
+            {mentionMenuOpen && connectedImages.length > 0 && (
+              <div className="canvas-mention-menu">
+                {connectedImages.map((img, i) => (
+                  <button key={img.nodeId} onMouseDown={(event) => event.preventDefault()} onClick={(event) => {
+                    event.stopPropagation();
+                    insertMentionAtCursor(`@图片${i + 1}`);
+                  }}>
+                    <span>@图片{i + 1}</span>{img.name || img.nodeId}
+                  </button>
+                ))}
+              </div>
+            )}
             {/* @图N hint chips */}
-            {connectedImages && connectedImages.length > 0 && (
+            {!mentionMenuOpen && connectedImages && connectedImages.length > 0 && (
               <div style={{
                 marginTop: 4, display: "flex", flexWrap: "wrap", gap: 3,
                 fontSize: 9, color: "#546072",
@@ -544,7 +603,7 @@ function StoryboardNode({ data, selected, id }: NodeProps) {
             )}
           </div>
         ) : null}
-      </div>
+      </div>}
       {/* End of prompt section */}
 
       {/* ── Scene label ── */}
@@ -566,7 +625,7 @@ function StoryboardNode({ data, selected, id }: NodeProps) {
       </div>
 
       {/* ── Connected asset chips ── */}
-      {assetChips && assetChips.length > 0 && (
+      {selected && !compact && assetChips && assetChips.length > 0 && (
         <div
           style={{
             position: "relative",
@@ -602,7 +661,7 @@ function StoryboardNode({ data, selected, id }: NodeProps) {
       )}
 
       {/* ── Action bar ── */}
-      {!compact && onRender && (
+      {selected && !compact && onRender && (
         <div style={{ position: "relative", zIndex: 1, padding: "6px 10px" }}>
           <Button
             block

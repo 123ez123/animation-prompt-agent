@@ -20,6 +20,7 @@ import { getSettings, updateSettings, getServiceStatus, AppSettings } from "../.
 import DirectingSkillManager from "../settings/DirectingSkillManager";
 import VideoPromptSkillManager from "../settings/VideoPromptSkillManager";
 import ArtDirectionSkillManager from "../settings/ArtDirectionSkillManager";
+import AssetStyleSkillManager from "../settings/AssetStyleSkillManager";
 
 const { Text } = Typography;
 
@@ -457,6 +458,13 @@ export default function SettingsModal({ open, onClose, initialTab = "basic", pag
     </div>
   );
 
+  const assetStyleSkillPanel = (
+    <div className="settings-skill-panel">
+      {sectionTitle(<PictureOutlined />, "资产风格 Skill", null, "控制角色、场景、道具和载具生成时的统一视觉语言；在资产设定页按项目选择。")}
+      <AssetStyleSkillManager compact />
+    </div>
+  );
+
   const settingsContent = fetching ? (
     <div style={{ textAlign: "center", padding: 56 }}><Spin /></div>
   ) : (
@@ -474,6 +482,7 @@ export default function SettingsModal({ open, onClose, initialTab = "basic", pag
           { key: "prompt", label: "提示词系统", children: <div className="settings-tab-content">{promptPanel}</div> },
           { key: "video-prompt-skill", label: "视频 Skill", children: <div className="settings-tab-content">{videoPromptSkillPanel}</div> },
           { key: "art-direction-skill", label: "美术指导 Skill", children: <div className="settings-tab-content">{artDirectionSkillPanel}</div> },
+          { key: "asset-style-skill", label: "资产风格 Skill", children: <div className="settings-tab-content">{assetStyleSkillPanel}</div> },
           { key: "directing-skill", label: "导演 Skill", children: <div className="settings-tab-content">{directingSkillPanel}</div> },
         ]}
         style={{ flex: "1 1 auto", minHeight: 0 }}

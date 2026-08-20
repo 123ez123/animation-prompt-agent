@@ -310,8 +310,8 @@ function dagreLayout(
       target: `video-${f.segmentId}`,
       type: "gradient",
       animated: false,
-      style: { stroke: "#c5f955", strokeWidth: 2 },
-      markerEnd: { type: MarkerType.ArrowClosed, color: "#c5f955", width: 10, height: 10 },
+      style: { stroke: "#e8e8e8", strokeWidth: 2 },
+      markerEnd: { type: MarkerType.ArrowClosed, color: "#e8e8e8", width: 10, height: 10 },
     });
 
     const assets = segAssets.get(f.segmentId) || [];
@@ -776,13 +776,13 @@ function CanvasConnectionLine({
       <path
         d={edgePath}
         fill="none"
-        stroke="#c5f955"
+        stroke="#e8e8e8"
         strokeWidth={2.2}
         strokeOpacity={0.45}
         strokeDasharray="6 5"
         strokeLinecap="round"
       />
-      <circle cx={toX} cy={toY} r={4} fill="#c5f955" opacity={0.65} />
+      <circle cx={toX} cy={toY} r={4} fill="#e8e8e8" opacity={0.65} />
     </g>
   );
 }
@@ -855,8 +855,12 @@ function InnerCanvas({
   const [edges, setEdges, onEdgesChangeRaw] = useEdgesState(initialEdges);
   const { fitView, setCenter, zoomIn, zoomOut, getZoom, screenToFlowPosition } = useReactFlow();
   const [zoomLevel, setZoomLevel] = useState(100);
+  const [nodeDetail, setNodeDetail] = useState<"full" | "compact" | "minimal">("full");
   const [saveStatus, setSaveStatus] = useState<"saved" | "dirty" | "saving" | "failed">("saved");
   const [isNodeDragging, setIsNodeDragging] = useState(false);
+  const [draggingNodeId, setDraggingNodeId] = useState<string | null>(null);
+  const [visibleNodeIds, setVisibleNodeIds] = useState<Set<string>>(new Set());
+  const [viewportRevision, setViewportRevision] = useState(0);
 
   // ── Clipboard for copy/paste ──
   const clipboardRef = useRef<Node[]>([]);
@@ -963,6 +967,7 @@ function InnerCanvas({
     const nextViewport = { x: viewport.x, y: viewport.y, zoom: viewport.zoom };
     const nextZoomLevel = Math.round(viewport.zoom * 100);
     setZoomLevel((current) => current === nextZoomLevel ? current : nextZoomLevel);
+    setViewportRevision((current) => current + 1);
     onInteractionChange(false);
     onViewportChange(nextViewport);
     if (pid) debouncedSave(pid, nodes, edges, saveTimerRef, nextViewport);
@@ -971,6 +976,12 @@ function InnerCanvas({
   const handleMoveStart = useCallback(() => {
     onInteractionChange(true);
   }, [onInteractionChange]);
+
+  // 高频缩放事件只在跨越 LOD 阈值时更新 React 状态；不会逐帧重渲染画布。
+  const handleMove = useCallback((_: unknown, viewport: CanvasViewport) => {
+    const nextDetail = viewport.zoom < 0.3 ? "minimal" : viewport.zoom < 0.7 ? "compact" : "full";
+    setNodeDetail((current) => current === nextDetail ? current : nextDetail);
+  }, []);
 
   // ── Re-sync only on explicit version bump (render completion / page load) ──
   // Does NOT trigger on drag → avoids fighting with onNodesChange
@@ -1287,6 +1298,7 @@ function InnerCanvas({
     (_e: any, node: Node) => {
       onInteractionChange(true);
       setIsNodeDragging(true);
+      setDraggingNodeId(node.id);
       const evt = _e as MouseEvent | TouchEvent;
       if (evt && "altKey" in evt && evt.altKey) {
         altCloneRef.current = node;
@@ -1299,6 +1311,7 @@ function InnerCanvas({
     (_e: any, node: Node) => {
       onInteractionChange(false);
       setIsNodeDragging(false);
+      setDraggingNodeId(null);
       // ── History snapshot on drag end ──
       if (!altCloneRef.current) {
         onLayoutChange(nodes, edges, false);
@@ -1345,6 +1358,7 @@ function InnerCanvas({
     onGenerateVideo: typeof onGenerateVideo;
     onImageClick: typeof handleImageClick;
     busy: boolean;
+    detail: "full" | "compact" | "minimal";
   }>());
   const nodesWithCallbacks = useMemo(
     () => {
@@ -1360,7 +1374,8 @@ function InnerCanvas({
           && cached.onRender === onRender
           && cached.onGenerateVideo === onGenerateVideo
           && cached.onImageClick === handleImageClick
-          && cached.busy === busy;
+          && cached.busy === busy
+          && cached.detail === nodeDetail;
         if (cacheMatches && cached.source === n) return cached.result;
 
         let injectedData = cacheMatches ? cached.injectedData : n.data;
@@ -1369,6 +1384,7 @@ function InnerCanvas({
               ...(n.data as Record<string, unknown>),
               onRender,
               isRendering: busy,
+              canvasDetail: nodeDetail,
               onImageClick: handleImageClick,
           };
         } else if (n.type === "videoNode") {
@@ -1377,6 +1393,7 @@ function InnerCanvas({
               _nodeId: n.id,
               onGenerateVideo,
               isGenerating: busy,
+              canvasDetail: nodeDetail,
           };
         } else if (n.type === "exportImageNode") {
           if (!cacheMatches) injectedData = {
@@ -1388,11 +1405,12 @@ function InnerCanvas({
         injectedNodeCacheRef.current.set(n.id, {
           source: n, sourceData: n.data, result, injectedData,
           onRender, onGenerateVideo, onImageClick: handleImageClick, busy,
+          detail: nodeDetail,
         });
         return result;
       });
     },
-    [nodes, onRender, onGenerateVideo, renderingJobs, handleImageClick],
+    [nodes, onRender, onGenerateVideo, renderingJobs, handleImageClick, nodeDetail],
   );
   const edgeNodeContextKey = nodes
     .map((node) => `${node.id}:${node.type}:${node.selected ? 1 : 0}:${String((node.data as any)?.kind || "")}`)
@@ -1403,6 +1421,38 @@ function InnerCanvas({
     // eslint-disable-next-line react-hooks/exhaustive-deps
     [edges, edgeNodeContextKey],
   );
+  // 大画布拖动时只保留与被拖节点直接相关的边。开始/结束各切换一次，
+  // 不是逐帧 filter，从而显著降低 200+ 边的 SVG 重绘量。
+  const renderedEdges = useMemo(() => {
+    if (isNodeDragging && draggingNodeId && edgesWithLabels.length > 160) {
+      return edgesWithLabels.filter((edge) => edge.source === draggingNodeId || edge.target === draggingNodeId);
+    }
+    const shouldCullEdges = nodes.length >= 120 && nodeDetail !== "full" && visibleNodeIds.size > 0;
+    if (!shouldCullEdges) return edgesWithLabels;
+    // 只有两端都在当前视图内的边才需要绘制；画布外节点的边会随节点一起被裁剪。
+    return edgesWithLabels.filter((edge) => visibleNodeIds.has(edge.source) && visibleNodeIds.has(edge.target));
+  }, [edgesWithLabels, isNodeDragging, draggingNodeId, nodes.length, nodeDetail, visibleNodeIds]);
+
+  // React Flow 的节点裁剪完成后，从真实 DOM 读取仍挂载的节点 ID。该同步只在
+  // 视图手势结束、缩放等级变化或节点列表变化后执行一次，不在 pointermove 中扫描。
+  useEffect(() => {
+    if (nodes.length < 120 || nodeDetail === "full" || isNodeDragging) {
+      setVisibleNodeIds((current) => current.size === 0 ? current : new Set());
+      return;
+    }
+    const frame = window.requestAnimationFrame(() => {
+      const ids = new Set(
+        Array.from(document.querySelectorAll<HTMLElement>(".react-flow__node[data-id]"))
+          .map((element) => element.dataset.id)
+          .filter((id): id is string => Boolean(id)),
+      );
+      setVisibleNodeIds((current) => {
+        if (current.size === ids.size && [...current].every((id) => ids.has(id))) return current;
+        return ids;
+      });
+    });
+    return () => window.cancelAnimationFrame(frame);
+  }, [nodes.length, nodeDetail, isNodeDragging, viewportRevision, nodesVersion]);
 
   // ── Context menu items ──
   const ctxMenuItems = useMemo(() => {
@@ -1763,7 +1813,7 @@ function InnerCanvas({
       <ReactFlow
         className={isNodeDragging && edges.length > 120 ? "canvas-node-dragging" : undefined}
         nodes={nodesWithCallbacks}
-        edges={edgesWithLabels}
+        edges={renderedEdges}
         onNodesChange={onNodesChange}
         onEdgesChange={onEdgesChange}
         onNodesDelete={handleNodesDelete}
@@ -1796,7 +1846,11 @@ function InnerCanvas({
         onDrop={handleDrop}
         onDragOver={handleDragOver}
         onMoveStart={handleMoveStart}
+        onMove={handleMove}
         onMoveEnd={handleMoveEnd}
+        // 仅在大画布缩小浏览时裁剪视口外节点，避开过去在 100% 拖动时的
+        // Windows 黑闪，同时让总览状态不再渲染全部复杂节点。
+        onlyRenderVisibleElements={nodes.length >= 120 && nodeDetail !== "full" && !isNodeDragging}
         // 大图节点在 Windows GPU 合成时，视区裁剪会在拖动边界反复卸载节点，表现为整块黑闪。
         // 当前画布规模优先保证稳定；节点数量明显增大后再以阈值方式启用该优化。
         onDoubleClick={(event: React.MouseEvent) => {
@@ -2899,6 +2953,7 @@ export default function StoryboardCanvasPage() {
 
       const segments = epDoc.data?.segments || [];
       const prompts = promptDoc.data?.prompts || [];
+      const deletedPromptIds = new Set<string>(promptDoc.data?.deleted_segment_ids || []);
       const pmap: Record<string, string> = {};
       for (const p of prompts) pmap[p.segment_id] = p.prompt;
 
@@ -2913,7 +2968,7 @@ export default function StoryboardCanvasPage() {
         segmentId: seg.segment_id,
         scene: seg.scene || "",
         duration: seg.duration || 0,
-        preview: pmap[seg.segment_id] || seg.director_description || "",
+        preview: deletedPromptIds.has(seg.segment_id) ? "" : (pmap[seg.segment_id] || seg.director_description || ""),
         imageUrl: savedNodeMap[seg.segment_id]?.data?.imageUrl || "",
         status: savedNodeMap[seg.segment_id]?.data?.status || "none",
         versions: savedNodeMap[seg.segment_id]?.data?.versions,
@@ -3230,6 +3285,19 @@ export default function StoryboardCanvasPage() {
         edgesToSet = layout.edges;
       }
 
+      // 任务是在后端持续运行的。页面重新进入时先把持久化的 jobId 映射为
+      // 可见的进行中状态，再启动轮询；否则任务实际仍在跑，但按钮会瞬间恢复成
+      // “生成构图/生成视频”，用户容易重复提交。
+      nodesToSet = nodesToSet.map((node: any) => {
+        if (!(node.data as any)?.renderJobId) return node;
+        if (node.type === "storyboardNode") {
+          return { ...node, data: { ...node.data, isRendering: true, status: "generating" } };
+        }
+        if (node.type === "videoNode") {
+          return { ...node, data: { ...node.data, isGenerating: true, status: "generating" } };
+        }
+        return node;
+      });
       setCanvasNodes(nodesToSet);
       setCanvasEdges(edgesToSet);
       setNodesVersion((v) => v + 1); // sync InnerCanvas on initial load

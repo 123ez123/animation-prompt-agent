@@ -89,6 +89,10 @@ def _apply_final_version(anchor: dict, versions: list[dict], final_version_id: s
         result["final_version_id"] = selected["id"]
         result["image_path"] = selected["image_path"]
         result["status"] = "ready"
+    else:
+        result["final_version_id"] = ""
+        result["image_path"] = ""
+        result["status"] = ""
     return result
 
 
@@ -224,6 +228,62 @@ def select_anchor_version(pid: str, body: dict, db: Session = Depends(get_db)):
         ad_doc.version += 1
         db.commit()
     return {"ok": True, "anchor": anchors[scene], "version": ad_doc.version}
+
+
+@router.delete("/version")
+def delete_anchor_version(pid: str, body: dict, db: Session = Depends(get_db)):
+    scene = str(body.get("scene") or "").strip()
+    version_id = str(body.get("version_id") or "").strip()
+    if not scene or not version_id:
+        raise HTTPException(400, "需要 scene 和 version_id")
+    lock = _get_art_direction_lock(pid)
+    with lock:
+        ad_doc = db.query(Document).filter_by(project_id=pid, kind="art_direction").first()
+        if not ad_doc:
+            raise HTTPException(404, "尚无美术定调数据")
+        data = json.loads(ad_doc.data)
+        anchors = data.get("anchors") if isinstance(data.get("anchors"), dict) else {}
+        anchor = anchors.get(scene)
+        if not isinstance(anchor, dict):
+            raise HTTPException(404, "场景定调卡片不存在")
+        versions = _anchor_versions(anchor)
+        if not any(str(item.get("id")) == version_id for item in versions):
+            raise HTTPException(404, "指定版本不存在")
+        remaining = [item for item in versions if str(item.get("id")) != version_id]
+        anchors[scene] = _apply_final_version({**anchor, "updated_at": datetime.now().isoformat(timespec="seconds")}, remaining, anchor.get("final_version_id"))
+        data["anchors"] = anchors
+        ad_doc.data = json.dumps(data, ensure_ascii=False)
+        ad_doc.version += 1
+        add_operation_log(db, project_id=pid, action="art_direction.version.delete", message=f"删除美术定调版本：{scene}", detail={"scene": scene, "version_id": version_id, "fallback_version_id": anchors[scene].get("final_version_id", "")})
+        db.commit()
+    return {"ok": True, "anchor": anchors[scene], "version": ad_doc.version}
+
+
+@router.delete("/card")
+def delete_anchor_card(pid: str, body: dict, db: Session = Depends(get_db)):
+    scene = str(body.get("scene") or "").strip()
+    if not scene:
+        raise HTTPException(400, "需要 scene")
+    lock = _get_art_direction_lock(pid)
+    with lock:
+        ad_doc = db.query(Document).filter_by(project_id=pid, kind="art_direction").first()
+        if not ad_doc:
+            raise HTTPException(404, "尚无美术定调数据")
+        data = json.loads(ad_doc.data)
+        anchors = data.get("anchors") if isinstance(data.get("anchors"), dict) else {}
+        existing = anchors.get(scene)
+        if isinstance(existing, dict) and existing.get("status") == "generating":
+            raise HTTPException(409, "该场景正在生成定调图，请生成完成后再删除")
+        if scene not in anchors and scene in (data.get("deleted_scenes") or []):
+            raise HTTPException(404, "美术定调卡片已删除")
+        anchors.pop(scene, None)
+        data["anchors"] = anchors
+        data["deleted_scenes"] = list(dict.fromkeys([*(data.get("deleted_scenes") or []), scene]))
+        ad_doc.data = json.dumps(data, ensure_ascii=False)
+        ad_doc.version = (ad_doc.version or 0) + 1
+        add_operation_log(db, project_id=pid, action="art_direction.card.delete", message=f"删除美术定调卡片：{scene}", detail={"scene": scene})
+        db.commit()
+    return {"ok": True, "scene": scene, "version": ad_doc.version, "deleted_scenes": data["deleted_scenes"]}
 
 
 async def _draft_art_prompt(scene: str, segments: list[dict], assets: list[dict], skill_id: str = "default") -> str:

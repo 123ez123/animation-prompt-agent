@@ -150,28 +150,18 @@ export default function ScriptAnalysisPage() {
     {
       title: "戏剧目标",
       dataIndex: "beat_goal",
-      ellipsis: true,
       render: (text: string) => (
-        <Typography.Text style={{ maxWidth: 200 }} ellipsis>
+        <Typography.Text
+          style={{
+            display: "block",
+            whiteSpace: "normal",
+            overflowWrap: "anywhere",
+            lineHeight: 1.6,
+          }}
+        >
           {text}
         </Typography.Text>
       ),
-    },
-    {
-      title: "情绪",
-      width: 100,
-      render: (_: any, r: any) => {
-        const emo = r.director_fields?.emotion_intent || "";
-        return <Typography.Text ellipsis style={{ maxWidth: 90, fontSize: 13 }}>{emo}</Typography.Text>;
-      },
-    },
-    {
-      title: "镜头要求",
-      width: 120,
-      render: (_: any, r: any) => {
-        const cam = r.director_fields?.camera_must_show || "";
-        return <Typography.Text ellipsis style={{ maxWidth: 110, fontSize: 13 }}>{cam}</Typography.Text>;
-      },
     },
   ];
 

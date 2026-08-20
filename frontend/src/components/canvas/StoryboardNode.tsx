@@ -16,6 +16,7 @@ interface StoryboardNodeData {
   imagePool?: string[];
   onRender?: (segmentId: string, prompt: string) => void;
   isRendering?: boolean;
+  canvasDetail?: "full" | "compact" | "minimal";
   onImageClick?: (imageUrl: string, label: string) => void;
   /** Connected asset metadata — displayed as small chips */
   assetChips?: Array<{ id: string; name: string; kind?: string }>;
@@ -49,6 +50,7 @@ function StoryboardNode({ data, selected, id }: NodeProps) {
     imageUrl,
     onRender,
     isRendering,
+    canvasDetail = "full",
     onImageClick,
     assetChips,
     versions = [],
@@ -142,6 +144,8 @@ function StoryboardNode({ data, selected, id }: NodeProps) {
   );
 
   const isReady = !!imageUrl;
+  const compact = canvasDetail !== "full";
+  const minimal = canvasDetail === "minimal";
   const resolutionTip = imageSize
     ? `分辨率：${imageSize.width} × ${imageSize.height}（${(imageSize.width / imageSize.height).toFixed(2)}:1）`
     : undefined;
@@ -305,7 +309,9 @@ function StoryboardNode({ data, selected, id }: NodeProps) {
           borderBottom: "1px solid rgba(0,0,0,0.3)",
         }}
       >
-        {isRendering ? (
+        {minimal ? (
+          <div style={{ color: "#93a0b2", fontSize: 10 }}>{segmentId}</div>
+        ) : isRendering ? (
           <div style={{ textAlign: "center", padding: 16 }}>
             <Spin size="default" />
             <div style={{ fontSize: 11, color: "#f4d59b", marginTop: 8 }}>
@@ -517,7 +523,7 @@ function StoryboardNode({ data, selected, id }: NodeProps) {
               </div>
             )}
           </div>
-        ) : promptText ? (
+        ) : !compact && promptText ? (
           <div
             style={{
               padding: promptExpanded ? "2px 10px 8px" : "2px 10px 6px",
@@ -596,7 +602,7 @@ function StoryboardNode({ data, selected, id }: NodeProps) {
       )}
 
       {/* ── Action bar ── */}
-      {onRender && (
+      {!compact && onRender && (
         <div style={{ position: "relative", zIndex: 1, padding: "6px 10px" }}>
           <Button
             block

@@ -13,14 +13,16 @@ import {
   Badge,
   Tooltip,
   Select,
+  Popconfirm,
 } from "antd";
-import { RobotOutlined, CopyOutlined, CheckCircleOutlined, LoadingOutlined, FormOutlined, ReloadOutlined, StopOutlined } from "@ant-design/icons";
+import { RobotOutlined, CopyOutlined, CheckCircleOutlined, DeleteOutlined, LoadingOutlined, FormOutlined, ReloadOutlined, StopOutlined } from "@ant-design/icons";
 import {
   getProject,
   getDocument,
   saveDocument,
   generatePrompts,
   regeneratePrompt,
+  deletePromptCard,
   cancelJob,
   listVideoPromptSkills,
   type VideoPromptSkill,
@@ -39,21 +41,46 @@ interface PromptItem {
   duration: number;
 }
 
+// “生成规格”是下游构图/视频读取时长、画幅、镜头数的固定契约。用户编辑时按
+// End 键只会跳到当前行末，可能把补充要求插到标题和规格之间；保存时将规格行
+// 归位，既保留用户文字，也避免下游把契约误读成普通正文。
+function normalizeGenerationSpec(prompt: string): string {
+  const lines = prompt.replace(/\r\n/g, "\n").split("\n");
+  if (lines[0]?.trim() !== "生成规格") return prompt;
+  const specIndex = lines.findIndex((line, index) =>
+    index > 0 && /片段\s*：.+镜头数\s*：.+总时长\s*：.+画幅\s*：/u.test(line),
+  );
+  if (specIndex <= 1) return prompt;
+  const [spec] = lines.splice(specIndex, 1);
+  lines.splice(1, 0, spec);
+  return lines.join("\n");
+}
+
 export default function PromptGenerationPage() {
   const { pid } = useParams<{ pid: string }>();
   const { message } = App.useApp();
   const [project, setProject] = useState<any>(null);
   const [prompts, setPrompts] = useState<PromptItem[]>([]);
   const [docVersion, setDocVersion] = useState(0);
+  const promptsRef = useRef<PromptItem[]>([]);
+  const docVersionRef = useRef(0);
+  const promptRevisionRef = useRef(0);
+  const saveInFlightRef = useRef(false);
   const [loading, setLoading] = useState(true);
   const [saving, setSaving] = useState(false);
   const [isDirty, setIsDirty] = useState(false);
   const [copiedId, setCopiedId] = useState<string | null>(null);
+  const [activePromptId, setActivePromptId] = useState<string | null>(null);
   const [videoPromptSkills, setVideoPromptSkills] = useState<VideoPromptSkill[]>([]);
   const [videoPromptSkillId, setVideoPromptSkillId] = useState("animation");
   const [videoPromptSkillVersion, setVideoPromptSkillVersion] = useState(0);
   const [savingVideoPromptSkill, setSavingVideoPromptSkill] = useState(false);
   const { regenerating, setRegenerating } = usePromptRegenStore();
+
+  // The debounce callback must always save the newest text, not the render
+  // snapshot that happened to schedule it.
+  promptsRef.current = prompts;
+  docVersionRef.current = docVersion;
 
   // ── Unsaved changes warning ──
   useEffect(() => {
@@ -100,6 +127,8 @@ export default function PromptGenerationPage() {
       const data = doc.data || { prompts: [] };
       setPrompts(data.prompts || []);
       setDocVersion(doc.version || 0);
+      promptsRef.current = data.prompts || [];
+      docVersionRef.current = doc.version || 0;
       setVideoPromptSkills(skills);
       setVideoPromptSkillId(skillDoc.data?.skill_id || "animation");
       setVideoPromptSkillVersion(skillDoc.version || 0);
@@ -183,10 +212,29 @@ export default function PromptGenerationPage() {
   };
 
   const handlePromptChange = (segId: string, text: string) => {
+    promptRevisionRef.current += 1;
     setPrompts((prev) =>
       prev.map((p) => (p.segment_id === segId ? { ...p, prompt: text } : p))
     );
     setIsDirty(true);
+  };
+
+  const handleDeletePrompt = async (segmentId: string) => {
+    if (!pid) return;
+    try {
+      const result = await deletePromptCard(pid, segmentId);
+      const remaining = promptsRef.current.filter((item) => item.segment_id !== segmentId);
+      promptsRef.current = remaining;
+      setPrompts(remaining);
+      const nextVersion = result.version || docVersionRef.current + 1;
+      docVersionRef.current = nextVersion;
+      setDocVersion(nextVersion);
+      setActivePromptId((current) => current === segmentId ? (remaining[0]?.segment_id || "") : current);
+      setIsDirty(false);
+      message.success(`${segmentId} 提示词卡片已删除`);
+    } catch (error: any) {
+      message.error(error?.response?.data?.detail || "删除提示词卡片失败");
+    }
   };
 
   const handleCopy = (segId: string, text: string) => {
@@ -205,7 +253,10 @@ export default function PromptGenerationPage() {
       );
       // 重新生成接口已由后端原子保存并递增 prompts 文档版本；不能再把它标成
       // 未保存，否则防抖保存会带旧 docVersion 反复触发 409 和“请刷新后重试”。
-      if (typeof res.version === "number") setDocVersion(res.version);
+      if (typeof res.version === "number") {
+        docVersionRef.current = res.version;
+        setDocVersion(res.version);
+      }
       setIsDirty(false);
       message.success(`${segId} 已重新生成`);
     } catch (e: any) {
@@ -218,17 +269,27 @@ export default function PromptGenerationPage() {
   };
 
   const handleSave = async (silent = false) => {
-    if (!pid) return;
+    if (!pid || saveInFlightRef.current) return;
+    const revisionAtStart = promptRevisionRef.current;
+    const normalizedPrompts = promptsRef.current.map((item) => ({
+      ...item,
+      prompt: normalizeGenerationSpec(item.prompt),
+    }));
+    saveInFlightRef.current = true;
     setSaving(true);
     try {
-      const res = await saveDocument(pid, "prompts", { prompts }, docVersion);
+      const res = await saveDocument(pid, "prompts", { prompts: normalizedPrompts }, docVersionRef.current);
+      promptsRef.current = normalizedPrompts;
+      docVersionRef.current = res.version;
+      setPrompts(normalizedPrompts);
       setDocVersion(res.version);
-      setIsDirty(false);
+      setIsDirty(promptRevisionRef.current !== revisionAtStart);
       if (!silent) message.success("已保存");
     } catch (e: any) {
       if (e?.response?.status === 409) message.warning("请刷新后重试");
       else message.error("保存失败");
     }
+    saveInFlightRef.current = false;
     setSaving(false);
   };
 
@@ -345,36 +406,45 @@ export default function PromptGenerationPage() {
           </Empty>
         </Card>
       ) : (
-        <div className="prompt-list-layout">
+        <div className="prompt-focus-layout">
           <div className="prompt-index-panel">
-            {prompts.map((item, idx) => {
-              const isCurrent = jobRunning && currentSeg === item.segment_id;
-              const wasJustDone = !jobRunning && activeJob.result?.progress && idx < activeJob.result.progress;
-              return (
-                <a
-                  key={item.segment_id}
-                  href={`#prompt-${item.segment_id}`}
-                  className="prompt-index-row"
-                  style={{
-                    background: isCurrent ? "rgba(244, 184, 71, 0.08)" : "transparent",
-                    color: isCurrent ? "var(--text-primary)" : undefined,
-                  }}
-                >
-                  <Badge status={isCurrent ? "processing" : (wasJustDone ? "success" : "default")} />
-                  <Tag color="blue" style={{ margin: 0 }}>{item.segment_id}</Tag>
-                  <Typography.Text ellipsis style={{ flex: 1, color: "inherit", fontSize: 12 }}>
-                    {item.scene || `第 ${idx + 1} 段`}
-                  </Typography.Text>
-                  <Typography.Text style={{ color: "var(--text-muted)", fontSize: 12 }}>
-                    {item.duration}s
-                  </Typography.Text>
-                </a>
-              );
-            })}
+            <div className="prompt-index-heading">
+              <span>段落</span>
+              <Tag>{prompts.length} 段</Tag>
+            </div>
+            <div className="prompt-segment-strip">
+              {prompts.map((item, idx) => {
+                const isCurrent = jobRunning && currentSeg === item.segment_id;
+                const wasJustDone = !jobRunning && activeJob.result?.progress && idx < activeJob.result.progress;
+                const isSelected = (activePromptId || prompts[0]?.segment_id) === item.segment_id;
+                return (
+                  <button
+                    type="button"
+                    key={item.segment_id}
+                    className={`prompt-index-row${isSelected ? " selected" : ""}`}
+                    onClick={() => setActivePromptId(item.segment_id)}
+                    style={{
+                      background: isCurrent ? "rgba(244, 184, 71, 0.08)" : undefined,
+                      color: isCurrent ? "var(--text-primary)" : undefined,
+                    }}
+                  >
+                    <Badge status={isCurrent ? "processing" : (wasJustDone ? "success" : "default")} />
+                    <Tag color="blue" style={{ margin: 0 }}>{item.segment_id}</Tag>
+                    <Typography.Text ellipsis title={item.scene || `第 ${idx + 1} 段`} style={{ color: "inherit", fontSize: 12 }}>
+                      {item.scene || `第 ${idx + 1} 段`}
+                    </Typography.Text>
+                    <Typography.Text className="prompt-segment-duration">
+                      {item.duration}s
+                    </Typography.Text>
+                  </button>
+                );
+              })}
+            </div>
           </div>
 
-          <div>
-            {prompts.map((item, idx) => {
+          <div className="prompt-editor-column">
+            {prompts.filter((item) => item.segment_id === (activePromptId || prompts[0]?.segment_id)).map((item) => {
+              const idx = prompts.findIndex((prompt) => prompt.segment_id === item.segment_id);
               const isCurrent = jobRunning && currentSeg === item.segment_id;
               const wasJustDone = !jobRunning && activeJob.result?.progress && idx < activeJob.result.progress;
               const isCopied = copiedId === item.segment_id;
@@ -415,17 +485,35 @@ export default function PromptGenerationPage() {
                           style={isCopied ? { borderColor: "var(--color-success)", color: "var(--color-success)" } : {}}
                         />
                       </Tooltip>
+                      <Popconfirm
+                        title={`删除 ${item.segment_id} 提示词卡片？`}
+                        description="只删除该段生成提示词并清空画布里的提示词文字，不会删除原剧本分段。"
+                        okText="确认删除"
+                        cancelText="取消"
+                        okButtonProps={{ danger: true }}
+                        onConfirm={() => handleDeletePrompt(item.segment_id)}
+                      >
+                        <Tooltip title="删除提示词卡片">
+                          <Button size="small" danger icon={<DeleteOutlined />} disabled={jobRunning || !!regenerating[item.segment_id]} />
+                        </Tooltip>
+                      </Popconfirm>
                     </Space>
                   }
                   style={{
-                    marginBottom: 12,
                     borderColor: isCurrent ? "var(--color-warning-border)" : "var(--border-default)",
                   }}
                 >
+                  <div className="prompt-editor-intro">
+                    <div>
+                      <strong>视频提示词</strong>
+                      <span>修改会自动保存；右上角可重新生成或复制本段。</span>
+                    </div>
+                    <Tag color={isDirty ? "gold" : "green"}>{isDirty ? "有未保存修改" : "已同步"}</Tag>
+                  </div>
                   <ExpandableTextArea
                     value={item.prompt}
                     onChange={(e) => handlePromptChange(item.segment_id, e.target.value)}
-                    autoSize={{ minRows: 5, maxRows: 10 }}
+                    autoSize={{ minRows: 18, maxRows: 30 }}
                     expandTitle={`${item.segment_id} · 放大编辑视频提示词`}
                     style={{ fontFamily: "inherit", fontSize: 13, lineHeight: 1.7, background: "var(--bg-input)" }}
                     placeholder={isCurrent ? "正在生成..." : ""}

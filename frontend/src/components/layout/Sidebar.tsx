@@ -24,11 +24,11 @@ import {
   ReloadOutlined,
   CustomerServiceOutlined,
   TeamOutlined,
+  SafetyCertificateOutlined,
   LogoutOutlined,
 } from "@ant-design/icons";
 import { useQuery } from "@tanstack/react-query";
 import { listOperationLogs, listProjects, listJobs, cancelJob, getMe, logout, OperationLogItem, JobItem } from "../../api/client";
-import SettingsModal from "./SettingsModal";
 import { useProjectStore } from "../../store/projectStore";
 
 const { Sider } = Layout;
@@ -71,8 +71,6 @@ export default function Sidebar({ collapsed, setCollapsed }: SidebarProps) {
   const navigate = useNavigate();
   const { pid } = useParams();
   const location = useLocation();
-  const [settingsOpen, setSettingsOpen] = useState(false);
-  const [settingsInitialTab, setSettingsInitialTab] = useState("basic");
   const [centerOpen, setCenterOpen] = useState(false);
   const setAgentOpen = useProjectStore((s) => s.setAgentOpen);
   const { message } = App.useApp();
@@ -89,13 +87,12 @@ export default function Sidebar({ collapsed, setCollapsed }: SidebarProps) {
         voice: "voice",
         video: "video",
       };
-      setSettingsInitialTab(tabMap[detail.tab] || "basic");
-      setSettingsOpen(true);
+      navigate(`/settings?tab=${tabMap[detail.tab] || "basic"}`);
       setCollapsed(false);
     };
     window.addEventListener("open-app-settings", handler);
     return () => window.removeEventListener("open-app-settings", handler);
-  }, [setCollapsed]);
+  }, [navigate, setCollapsed]);
 
   const { data: projects = [] } = useQuery({
     queryKey: ["projects"],
@@ -152,43 +149,43 @@ export default function Sidebar({ collapsed, setCollapsed }: SidebarProps) {
       {
         key: "analyze",
         icon: <FileSearchOutlined style={{ color: currentPage === "analyze" ? undefined : "var(--color-primary)" }} />,
-        label: "剧本分析",
+        label: <span className="workflow-nav-label"><b>01</b>剧本分析</span>,
         onClick: () => navigate(`/projects/${pid}/analyze`),
       },
       {
         key: "director",
         icon: <EditOutlined style={{ color: currentPage === "director" ? undefined : "var(--color-location)" }} />,
-        label: "导演阐述",
+        label: <span className="workflow-nav-label"><b>02</b>导演阐述</span>,
         onClick: () => navigate(`/projects/${pid}/director`),
       },
       {
         key: "assets",
         icon: <AppstoreOutlined style={{ color: currentPage === "assets" ? undefined : "var(--color-character)" }} />,
-        label: "资产设定",
+        label: <span className="workflow-nav-label"><b>03</b>资产设定</span>,
         onClick: () => navigate(`/projects/${pid}/assets`),
       },
       {
         key: "art-direction",
         icon: <BgColorsOutlined style={{ color: currentPage === "art-direction" ? undefined : "var(--color-warning)" }} />,
-        label: "美术定调",
+        label: <span className="workflow-nav-label"><b>04</b>美术定调</span>,
         onClick: () => navigate(`/projects/${pid}/art-direction`),
       },
       {
         key: "prompts",
         icon: <BulbOutlined style={{ color: currentPage === "prompts" ? undefined : "var(--color-warning)" }} />,
-        label: "提示词生成",
+        label: <span className="workflow-nav-label"><b>05</b>提示词生成</span>,
         onClick: () => navigate(`/projects/${pid}/prompts`),
       },
       {
         key: "storyboard",
         icon: <NodeIndexOutlined style={{ color: currentPage === "storyboard" ? undefined : "var(--color-prop)" }} />,
-        label: "无限画布",
+        label: <span className="workflow-nav-label"><b>06</b>无限画布</span>,
         onClick: () => navigate(`/projects/${pid}/storyboard`),
       },
       {
         key: "music",
         icon: <CustomerServiceOutlined style={{ color: currentPage === "music" ? undefined : "#c084fc" }} />,
-        label: "AI 音乐",
+        label: <span className="workflow-nav-label"><b>07</b>AI 音乐</span>,
         onClick: () => navigate(`/projects/${pid}/music`),
       },
     );
@@ -282,7 +279,7 @@ export default function Sidebar({ collapsed, setCollapsed }: SidebarProps) {
               description={
                 <Space direction="vertical" size={4} style={{ width: "100%" }}>
                   <Typography.Text type="secondary">
-                    {new Date(log.created_at).toLocaleString()} · {log.action}
+                    {new Date(log.created_at).toLocaleString()} · {log.actor_name || "系统"} · {log.action}
                     {log.project_id ? ` · ${log.project_id}` : ""}
                   </Typography.Text>
                   {log.detail && Object.keys(log.detail).length > 0 && (
@@ -309,8 +306,8 @@ export default function Sidebar({ collapsed, setCollapsed }: SidebarProps) {
       collapsed={collapsed}
       onCollapse={setCollapsed}
       trigger={null}
-      width={168}
-      collapsedWidth={56}
+      width={232}
+      collapsedWidth={64}
       style={{
         background: sidebarBg,
         borderRight: "1px solid var(--border-default)",
@@ -380,18 +377,20 @@ export default function Sidebar({ collapsed, setCollapsed }: SidebarProps) {
 
       {/* ── 高频项目动作：回项目列表 / 新建项目 ── */}
       <div style={{ padding: collapsed ? "0 8px 10px" : "0 10px 12px", flexShrink: 0 }}>
-        <Space direction={collapsed ? "vertical" : "horizontal"} size={8} style={{ width: "100%", justifyContent: "center" }}>
+        <Space direction="vertical" size={6} style={{ width: "100%" }}>
           <Tooltip title="项目主页" placement="right">
             <Button
               aria-label="项目主页"
               icon={<HomeOutlined />}
               type={currentPage === "home" ? "primary" : "text"}
               onClick={() => navigate("/")}
+              block
               style={{
-                width: collapsed ? 40 : 44,
+                width: collapsed ? 40 : "100%",
+                justifyContent: collapsed ? "center" : "flex-start",
                 color: currentPage === "home" ? undefined : "var(--color-primary)",
               }}
-            />
+            >{collapsed ? null : "项目主页"}</Button>
           </Tooltip>
           <Tooltip title="新建项目" placement="right">
             <Button
@@ -399,13 +398,15 @@ export default function Sidebar({ collapsed, setCollapsed }: SidebarProps) {
               type="text"
               icon={<PlusOutlined />}
               onClick={() => navigate("/projects/new")}
-              style={{ width: collapsed ? 40 : 44, color: "var(--color-primary)" }}
-            />
+              block
+              style={{ width: collapsed ? 40 : "100%", justifyContent: collapsed ? "center" : "flex-start", color: "var(--color-primary)" }}
+            >{collapsed ? null : "新建项目"}</Button>
           </Tooltip>
         </Space>
       </div>
 
       {/* ── Navigation menu ── */}
+      {pid && !collapsed && <div className="workflow-nav-heading">制作流程</div>}
       <Menu
         mode="inline"
         theme="dark"
@@ -469,16 +470,18 @@ export default function Sidebar({ collapsed, setCollapsed }: SidebarProps) {
               {collapsed ? null : "用户"}
             </Button>
           </Tooltip>}
+          {isAdmin && <Tooltip title="系统管理" placement="right">
+            <Button type="text" block icon={<SafetyCertificateOutlined />} onClick={() => navigate("/admin/system")} style={{ color: "var(--color-primary)", justifyContent: collapsed ? "center" : "flex-start" }}>
+              {collapsed ? null : "系统"}
+            </Button>
+          </Tooltip>}
           {isAdmin && <Tooltip title="设置" placement="right">
             <Button
               type="text"
               block
               aria-label="设置"
               icon={<SettingOutlined />}
-              onClick={() => {
-                setSettingsInitialTab("basic");
-                setSettingsOpen(true);
-              }}
+              onClick={() => navigate("/settings")}
               style={{
                 color: "var(--color-primary)",
                 justifyContent: collapsed ? "center" : "flex-start",
@@ -495,7 +498,6 @@ export default function Sidebar({ collapsed, setCollapsed }: SidebarProps) {
         </Space>
       </div>
 
-      <SettingsModal open={settingsOpen} onClose={() => setSettingsOpen(false)} initialTab={settingsInitialTab} />
       <Drawer
         className="studio-drawer"
         title={

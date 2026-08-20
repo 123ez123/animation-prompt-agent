@@ -1,5 +1,5 @@
 import { type CSSProperties, type ReactNode, useEffect, useState } from "react";
-import { Drawer, Form, Input, Button, App, Spin, Typography, Tag, Tabs, Modal, Space, Select } from "antd";
+import { Form, Input, Button, App, Spin, Typography, Tag, Tabs, Modal, Space, Select } from "antd";
 import {
   ArrowsAltOutlined,
   AudioOutlined,
@@ -27,6 +27,7 @@ interface Props {
   open: boolean;
   onClose: () => void;
   initialTab?: string;
+  pageMode?: boolean;
 }
 
 type SettingKey = keyof AppSettings;
@@ -34,9 +35,9 @@ type SettingKey = keyof AppSettings;
 const PANEL_STYLE: CSSProperties = {
   background: "#141920",
   borderRadius: 8,
-  padding: "14px 16px",
+  padding: "8px 10px",
   border: "1px solid #1e293b",
-  marginBottom: 14,
+  marginBottom: 6,
 };
 
 const IMAGE_MODEL_PRESETS = [
@@ -77,7 +78,7 @@ const IMAGE_MODEL_PRESETS = [
   },
 ];
 
-export default function SettingsModal({ open, onClose, initialTab = "basic" }: Props) {
+export default function SettingsModal({ open, onClose, initialTab = "basic", pageMode = false }: Props) {
   const [form] = Form.useForm<AppSettings>();
   const selectedTextImageEndpoint = Form.useWatch("image_endpoint", form);
   const selectedImageToImageEndpoint = Form.useWatch("image_to_image_endpoint", form);
@@ -210,12 +211,12 @@ export default function SettingsModal({ open, onClose, initialTab = "basic" }: P
   );
 
   const sectionTitle = (icon: ReactNode, title: string, badge?: ReactNode, hint?: string) => (
-    <div style={{ marginBottom: 12 }}>
+    <div style={{ marginBottom: 6 }}>
       <Text strong style={{ color: "#70a7ff", fontSize: 14 }}>
         {icon} {title}
         {badge}
       </Text>
-      {hint && <div style={{ color: "#65758b", fontSize: 12, marginTop: 4 }}>{hint}</div>}
+      {hint && <div style={{ color: "#65758b", fontSize: 11, lineHeight: 1.4, marginTop: 2 }}>{hint}</div>}
     </div>
   );
 
@@ -436,103 +437,128 @@ export default function SettingsModal({ open, onClose, initialTab = "basic" }: P
   );
 
   const directingSkillPanel = (
-    <div>
+    <div className="settings-skill-panel">
       {sectionTitle(<VideoCameraOutlined />, "导演 Skill", null, "独立存放摄影、构图、调度和表演方法；不会覆盖主 Seedance Skill 的硬规则。")}
       <DirectingSkillManager compact />
     </div>
   );
 
   const videoPromptSkillPanel = (
-    <div>
+    <div className="settings-skill-panel">
       {sectionTitle(<EditOutlined />, "视频生成 Skill", null, "控制动画、实拍或自定义项目的视频提示词写法；在提示词生成页按项目选择。")}
       <VideoPromptSkillManager compact />
     </div>
   );
 
   const artDirectionSkillPanel = (
-    <div>
+    <div className="settings-skill-panel">
       {sectionTitle(<BgColorsOutlined />, "美术指导 Skill", null, "控制起草美术定调提示词（光位/主色调/色温/氛围）的写法；在美术定调页按项目选择。")}
       <ArtDirectionSkillManager compact />
     </div>
   );
 
+  const settingsContent = fetching ? (
+    <div style={{ textAlign: "center", padding: 56 }}><Spin /></div>
+  ) : (
+    <Form form={form} layout="vertical" style={{ flex: "1 1 auto", minHeight: 0, display: "flex", flexDirection: "column" }}>
+      <Tabs
+        className="settings-tabs"
+        tabPosition="left"
+        activeKey={activeTab}
+        onChange={setActiveTab}
+        items={[
+          { key: "basic", label: "基础模型", children: <div className="settings-tab-content">{basicModelPanel}</div> },
+          { key: "image", label: "图片生成", children: <div className="settings-tab-content">{imagePanel}</div> },
+          { key: "voice", label: "声音设计", children: <div className="settings-tab-content">{voicePanel}</div> },
+          { key: "video", label: "视频生成", children: <div className="settings-tab-content">{videoPanel}</div> },
+          { key: "prompt", label: "提示词系统", children: <div className="settings-tab-content">{promptPanel}</div> },
+          { key: "video-prompt-skill", label: "视频 Skill", children: <div className="settings-tab-content">{videoPromptSkillPanel}</div> },
+          { key: "art-direction-skill", label: "美术指导 Skill", children: <div className="settings-tab-content">{artDirectionSkillPanel}</div> },
+          { key: "directing-skill", label: "导演 Skill", children: <div className="settings-tab-content">{directingSkillPanel}</div> },
+        ]}
+        style={{ flex: "1 1 auto", minHeight: 0 }}
+        tabBarStyle={{
+          width: pageMode ? 168 : 132,
+          paddingTop: 8,
+          background: "#0f131b",
+          borderRight: "1px solid var(--border-default)",
+        }}
+      />
+    </Form>
+  );
+
+  const largeEditorModal = (
+    <Modal
+      title={largeEditor?.title || "放大编辑"}
+      open={!!largeEditor}
+      onCancel={() => setLargeEditor(null)}
+      footer={null}
+      width="min(980px, 92vw)"
+      destroyOnClose
+      styles={{ body: { maxHeight: "calc(100vh - 150px)", overflowY: "auto" } }}
+    >
+      <Input.TextArea
+        value={largeEditor?.value || ""}
+        onChange={(e) => {
+          const value = e.target.value;
+          setLargeEditor((prev) => prev ? { ...prev, value } : prev);
+          if (largeEditor) form.setFieldValue(largeEditor.field, value);
+        }}
+        autoSize={false}
+        style={{
+          height: "min(62vh, 620px)",
+          fontSize: largeEditor?.monospace ? 12 : 13,
+          fontFamily: largeEditor?.monospace ? "monospace" : undefined,
+          lineHeight: 1.7,
+        }}
+      />
+    </Modal>
+  );
+
+  if (pageMode) {
+    return (
+      <div className="page-enter workspace-page settings-page">
+        <div className="settings-page-header">
+          <div>
+            <Typography.Title level={2} style={{ margin: 0 }}><SettingOutlined /> 设置</Typography.Title>
+            <Text type="secondary">管理模型服务、生成能力与制作 Skill</Text>
+          </div>
+          <Space>
+            <Button onClick={onClose}>返回</Button>
+            <Button type="primary" onClick={handleSave} loading={loading}>保存设置</Button>
+          </Space>
+        </div>
+        <div className="settings-page-panel">{settingsContent}</div>
+        {largeEditorModal}
+      </div>
+    );
+  }
+
   return (
     <>
-      <Drawer
-        className="studio-drawer"
+      <Modal
+        className="settings-modal"
         title={<><SettingOutlined style={{ marginRight: 8 }} />设置</>}
         open={open}
-        onClose={onClose}
-        width="min(820px, 92vw)"
+        onCancel={onClose}
+        width={760}
+        centered
         destroyOnClose
-        extra={
+        footer={
           <Space>
             <Button onClick={onClose}>取消</Button>
             <Button type="primary" onClick={handleSave} loading={loading}>保存</Button>
           </Space>
         }
         styles={{
-          // 抽屉本身不滚动；右侧标签页内容单独滚动，左侧分类始终可见。
-          body: { padding: 0, background: "var(--bg-app)", overflow: "hidden", display: "flex", flexDirection: "column", minHeight: 0 },
+          body: { padding: 0, background: "var(--bg-app)", overflow: "hidden", display: "flex", flexDirection: "column", height: "min(68vh, 620px)", minHeight: 0 },
           header: { borderBottom: "1px solid var(--border-default)" },
+          footer: { borderTop: "1px solid var(--border-default)", marginTop: 0, paddingTop: 10 },
         }}
       >
-        {fetching ? (
-          <div style={{ textAlign: "center", padding: 56 }}><Spin /></div>
-        ) : (
-          <Form form={form} layout="vertical" style={{ flex: "1 1 auto", minHeight: 0, display: "flex", flexDirection: "column" }}>
-            <Tabs
-              className="settings-tabs"
-              tabPosition="left"
-              activeKey={activeTab}
-              onChange={setActiveTab}
-              items={[
-                { key: "basic", label: "基础模型", children: <div style={{ padding: 18 }}>{basicModelPanel}</div> },
-                { key: "image", label: "图片生成", children: <div style={{ padding: 18 }}>{imagePanel}</div> },
-                { key: "voice", label: "声音设计", children: <div style={{ padding: 18 }}>{voicePanel}</div> },
-                { key: "video", label: "视频生成", children: <div style={{ padding: 18 }}>{videoPanel}</div> },
-                { key: "prompt", label: "提示词系统", children: <div style={{ padding: 18 }}>{promptPanel}</div> },
-                { key: "video-prompt-skill", label: "视频 Skill", children: <div style={{ padding: 18 }}>{videoPromptSkillPanel}</div> },
-                { key: "art-direction-skill", label: "美术指导 Skill", children: <div style={{ padding: 18 }}>{artDirectionSkillPanel}</div> },
-                { key: "directing-skill", label: "导演 Skill", children: <div style={{ padding: 18 }}>{directingSkillPanel}</div> },
-              ]}
-              style={{ flex: "1 1 auto", minHeight: 0 }}
-              tabBarStyle={{
-                width: 150,
-                paddingTop: 12,
-                background: "#0f131b",
-                borderRight: "1px solid var(--border-default)",
-              }}
-            />
-          </Form>
-        )}
-      </Drawer>
-
-      <Modal
-        title={largeEditor?.title || "放大编辑"}
-        open={!!largeEditor}
-        onCancel={() => setLargeEditor(null)}
-        footer={null}
-        width="min(980px, 92vw)"
-        destroyOnClose
-        styles={{ body: { maxHeight: "calc(100vh - 150px)", overflowY: "auto" } }}
-      >
-        <Input.TextArea
-          value={largeEditor?.value || ""}
-          onChange={(e) => {
-            const value = e.target.value;
-            setLargeEditor((prev) => prev ? { ...prev, value } : prev);
-            if (largeEditor) form.setFieldValue(largeEditor.field, value);
-          }}
-          autoSize={false}
-          style={{
-            height: "min(62vh, 620px)",
-            fontSize: largeEditor?.monospace ? 12 : 13,
-            fontFamily: largeEditor?.monospace ? "monospace" : undefined,
-            lineHeight: 1.7,
-          }}
-        />
+        {settingsContent}
       </Modal>
+      {largeEditorModal}
     </>
   );
 }

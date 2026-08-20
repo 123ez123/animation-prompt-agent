@@ -74,8 +74,8 @@ export default function VideoPromptSkillManager({ compact = false }: Props) {
 
   return (
     <>
-      <Card style={{ background: "var(--bg-card)", border: "1px solid var(--border-default)" }} styles={{ body: { padding: compact ? 12 : 18 } }}>
-        <div style={{ display: "grid", gridTemplateColumns: compact ? "190px minmax(0, 1fr)" : "230px minmax(0, 1fr)", gap: compact ? 14 : 18 }}>
+      <Card className="skill-manager-card" style={{ background: "var(--bg-card)", border: "1px solid var(--border-default)" }} styles={{ body: { padding: compact ? 12 : 18 } }}>
+        <div className="skill-manager-grid" style={{ display: "grid", gridTemplateColumns: compact ? "190px minmax(0, 1fr)" : "230px minmax(0, 1fr)", gap: compact ? 14 : 18 }}>
           <div style={{ borderRight: "1px solid var(--border-default)", paddingRight: 14 }}>
             <Space style={{ display: "flex", justifyContent: "space-between" }}>
               <Typography.Text type="secondary">视频生成 Skill</Typography.Text>
@@ -89,14 +89,14 @@ export default function VideoPromptSkillManager({ compact = false }: Props) {
               ))}
             </div>
           </div>
-          <div style={{ minWidth: 0 }}>
+          <div className="skill-manager-editor" style={{ minWidth: 0 }}>
             <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 12, marginBottom: 4 }}>
               <Typography.Title level={4} style={{ margin: 0 }}>{draft.name}</Typography.Title>
               <Button type="primary" size="small" icon={<SaveOutlined />} loading={saving} onClick={save}>保存</Button>
             </div>
             <Typography.Paragraph type="secondary" style={{ marginBottom: 14 }}>{draft.description || "暂无说明"}</Typography.Paragraph>
             <Typography.Text strong>提示词规则</Typography.Text>
-            <ExpandableTextArea value={draft.content} onChange={(event) => setDraft({ ...draft, content: event.target.value })} rows={compact ? 14 : 18} expandTitle={`放大编辑 ${draft.name}`} monospace />
+            <ExpandableTextArea containerClassName="skill-manager-textarea" value={draft.content} onChange={(event) => setDraft({ ...draft, content: event.target.value })} rows={compact ? 14 : 18} expandTitle={`放大编辑 ${draft.name}`} monospace />
           </div>
         </div>
       </Card>

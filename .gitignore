@@ -13,6 +13,8 @@ assets/
 *.zip
 *.html
 data/
+.platform/
+.platform_backups/
 frontend/dist/
 frontend/node_modules/
 *.upload

@@ -99,6 +99,8 @@ class OperationLog(Base):
 
     id = Column(Integer, primary_key=True, autoincrement=True)
     project_id = Column(String, ForeignKey("projects.id", ondelete="SET NULL"), nullable=True, index=True)
+    actor_id = Column(String, nullable=True, index=True)
+    actor_name = Column(String, default="系统")
     action = Column(String, nullable=False)
     status = Column(String, default="success")  # success | failed | warning | running
     message = Column(String, default="")

@@ -8,20 +8,17 @@ const { Content } = Layout;
 
 export default function MainLayout() {
   const { pid } = useParams();
-  const [sidebarCollapsed, setSidebarCollapsed] = useState(true);
+  const [sidebarCollapsed, setSidebarCollapsed] = useState(false);
 
   return (
     <Layout style={{ minHeight: "100vh" }}>
       <Sidebar collapsed={sidebarCollapsed} setCollapsed={setSidebarCollapsed} />
       <Layout>
         <Content
-          onClick={() => {
-            // 点击右侧工作区时自动收起侧栏，项目很多时可以把注意力还给主页面。
-            if (!sidebarCollapsed) setSidebarCollapsed(true);
-          }}
+          className="app-workspace"
           style={{
             margin: 0,
-            padding: 16,
+            padding: "20px 24px 32px",
             background: "var(--bg-app)",
             minHeight: "100vh",
             overflow: "auto",

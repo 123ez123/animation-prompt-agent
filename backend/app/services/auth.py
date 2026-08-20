@@ -50,6 +50,8 @@ def current_user(request: Request, db: Session = Depends(get_db)) -> User:
     if settings.auth_dev_bypass:
         user = db.query(User).filter(User.role == "admin", User.active == 1).order_by(User.created_at.asc()).first()
         if user:
+            from .operation_logs import set_operation_actor
+            set_operation_actor(user.id, user.name)
             return user
         raise HTTPException(503, "开发者模式未找到管理员账号")
     header = request.headers.get("Authorization", "")
@@ -62,6 +64,8 @@ def current_user(request: Request, db: Session = Depends(get_db)) -> User:
     user = db.query(User).filter(User.id == session.user_id, User.active == 1).first()
     if not user:
         raise HTTPException(401, "账号已停用")
+    from .operation_logs import set_operation_actor
+    set_operation_actor(user.id, user.name)
     return user
 
 

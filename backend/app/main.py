@@ -13,7 +13,7 @@ from .config import settings as app_settings
 from .database import engine, ensure_schema_migrations, SessionLocal
 from .models import Base, Job, Project, ProjectFolder, User, UserSession
 from .services.auth import can_access_project, migrate_legacy_users
-from .routers import ai, art_direction, assets, auth, chat, documents, logs, music, projects, settings, storyboard
+from .routers import admin_system, ai, art_direction, assets, auth, chat, documents, logs, music, projects, settings, storyboard
 from .services.document_backups import register_document_backup_events
 
 # 创建数据库表
@@ -78,6 +78,26 @@ def _cleanup_orphaned_jobs():
             job.result = json.dumps(prev, ensure_ascii=False)
         if orphaned:
             db.commit()
+        # 外部启动器在旧进程退出后才会完成重启/恢复，因此最终结果由新进程
+        # 启动时补写到审计日志，管理员能看到完整的“请求 -> 完成”链路。
+        from .services.operation_logs import add_operation_log
+        from .services.system_control import control_request, mark_control_audited
+        control = control_request()
+        if control.get("status") in {"done", "failed"} and not control.get("audit_recorded"):
+            actor = db.query(User).filter(User.id == control.get("requested_by")).first()
+            succeeded = control.get("status") == "done"
+            action_name = "恢复备份" if control.get("action") == "restore" else "重启平台"
+            add_operation_log(
+                db,
+                action=f"system.{control.get('action', 'control')}.{'complete' if succeeded else 'failed'}",
+                status="success" if succeeded else "failed",
+                message=f"{action_name}{'完成' if succeeded else '失败'}",
+                detail={"request_id": control.get("request_id"), "error": control.get("error", "")},
+                actor_id=actor.id if actor else None,
+                actor_name=actor.name if actor else "系统",
+            )
+            db.commit()
+            mark_control_audited(control)
     finally:
         db.close()
 
@@ -102,6 +122,7 @@ app.include_router(storyboard.router)
 app.include_router(music.router)
 app.include_router(chat.router)
 app.include_router(logs.router)
+app.include_router(admin_system.router)
 
 @app.get("/api/health")
 def health():

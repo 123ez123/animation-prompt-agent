@@ -53,6 +53,8 @@ export const restoreProject = (pid: string) =>
 export interface OperationLogItem {
   id: number;
   project_id?: string | null;
+  actor_id?: string | null;
+  actor_name?: string;
   action: string;
   status: "success" | "failed" | "warning" | "running" | string;
   message: string;
@@ -61,6 +63,21 @@ export interface OperationLogItem {
 }
 export const listOperationLogs = (params?: { project_id?: string; limit?: number }) =>
   api.get("/logs", { params }).then((r) => r.data as OperationLogItem[]);
+
+export interface SystemStatus {
+  server_pid: number;
+  running_jobs: number;
+  launcher: { online: boolean; status: Record<string, unknown> };
+  control_request: Record<string, unknown>;
+  backup_task: Record<string, unknown>;
+  security: { auth_dev_bypass: boolean; login_required: boolean; settings_admin_only: boolean; tenant_isolation: boolean };
+}
+export interface SystemBackup { id: string; filename: string; created_at: string; mode: "core" | "full"; size: number; }
+export const getSystemStatus = () => api.get("/admin/system/status").then((r) => r.data as SystemStatus);
+export const restartSystem = () => api.post("/admin/system/restart").then((r) => r.data);
+export const listSystemBackups = () => api.get("/admin/system/backups").then((r) => r.data as { items: SystemBackup[]; task: Record<string, any> });
+export const createSystemBackup = (mode: "core" | "full") => api.post("/admin/system/backups", { mode }).then((r) => r.data);
+export const restoreSystemBackup = (id: string) => api.post(`/admin/system/backups/${encodeURIComponent(id)}/restore`).then((r) => r.data);
 
 // ── 文档 ──
 export const getDocument = (pid: string, kind = "episode") =>
@@ -71,6 +88,8 @@ export const saveDocument = (
   data: unknown,
   version: number
 ) => api.put(`/projects/${pid}/documents`, { kind, data, version }).then((r) => r.data);
+export const deletePromptCard = (pid: string, segmentId: string) =>
+  api.delete(`/projects/${pid}/documents/prompts/${encodeURIComponent(segmentId)}`).then((r) => r.data);
 
 // ── 资产 ──
 export const listAssets = (pid: string) =>
@@ -109,6 +128,10 @@ export const restoreAssetFromNone = (pid: string, aid: string) =>
   api.post(`/projects/${pid}/assets/${aid}/restore`).then((r) => r.data);
 export const selectAssetVersion = (pid: string, aid: string, path: string) =>
   api.post(`/projects/${pid}/assets/${aid}/select-version`, { path }).then((r) => r.data);
+export const deleteAssetVersion = (pid: string, aid: string, path: string) =>
+  api.delete(`/projects/${pid}/assets/${aid}/versions`, { data: { path } }).then((r) => r.data);
+export const deleteAssetCard = (pid: string, aid: string) =>
+  api.delete(`/projects/${pid}/assets/${aid}`).then((r) => r.data as { ok: boolean; deleted_ids: string[]; version: number });
 export const generateAssetImage = (pid: string, aid: string, prompt?: string) =>
   api.post(`/projects/${pid}/assets/${aid}/generate`, prompt ? { prompt } : {}).then((r) => r.data);
 export const generateAssetImageJob = (pid: string, aid: string, prompt?: string) =>
@@ -208,6 +231,12 @@ export const uploadArtDirectionAnchor = (pid: string, scene: string, file: File)
 export const selectArtDirectionAnchorVersion = (pid: string, scene: string, versionId: string) =>
   api.post(`/projects/${pid}/art-direction/select-version`, { scene, version_id: versionId })
     .then((r) => r.data as { ok: boolean; anchor: any; version: number });
+export const deleteArtDirectionVersion = (pid: string, scene: string, versionId: string) =>
+  api.delete(`/projects/${pid}/art-direction/version`, { data: { scene, version_id: versionId } })
+    .then((r) => r.data as { ok: boolean; anchor: any; version: number });
+export const deleteArtDirectionCard = (pid: string, scene: string) =>
+  api.delete(`/projects/${pid}/art-direction/card`, { data: { scene } })
+    .then((r) => r.data as { ok: boolean; scene: string; version: number; deleted_scenes: string[] });
 export interface JobItem {
   id: string;
   project_id: string;

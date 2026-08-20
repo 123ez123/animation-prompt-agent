@@ -37,6 +37,8 @@ def list_operation_logs(
         result.append(OperationLogResponse(
             id=row.id,
             project_id=row.project_id,
+            actor_id=row.actor_id,
+            actor_name=row.actor_name or "系统",
             action=row.action,
             status=row.status or "success",
             message=row.message or "",

@@ -49,8 +49,8 @@ export default function DirectingSkillManager({ compact = false }: Props) {
   if (!draft) return <Empty description="暂无导演 Skill" />;
 
   return (
-    <Card style={{ background: "var(--bg-card)", border: "1px solid var(--border-default)" }} styles={{ body: { padding: compact ? 12 : 18 } }}>
-      <div style={{ display: "grid", gridTemplateColumns: compact ? "180px minmax(0, 1fr)" : "220px minmax(0, 1fr)", gap: compact ? 14 : 18 }}>
+    <Card className="skill-manager-card" style={{ background: "var(--bg-card)", border: "1px solid var(--border-default)" }} styles={{ body: { padding: compact ? 12 : 18 } }}>
+      <div className="skill-manager-grid" style={{ display: "grid", gridTemplateColumns: compact ? "180px minmax(0, 1fr)" : "220px minmax(0, 1fr)", gap: compact ? 14 : 18 }}>
         <div style={{ borderRight: "1px solid var(--border-default)", paddingRight: 14 }}>
           <Typography.Text type="secondary">导演方法</Typography.Text>
           <div style={{ display: "flex", flexDirection: "column", gap: 6, marginTop: 10 }}>
@@ -64,14 +64,14 @@ export default function DirectingSkillManager({ compact = false }: Props) {
             项目默认不使用导演 Skill；在 AI 导演助手的“导演策划”中选择，用于生成分段导演阐述。
           </Typography.Paragraph>
         </div>
-        <div style={{ minWidth: 0 }}>
+        <div className="skill-manager-editor" style={{ minWidth: 0 }}>
           <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 12, marginBottom: 4 }}>
             <Typography.Title level={4} style={{ margin: 0 }}>{draft.name}</Typography.Title>
             <Space><Button type="primary" size="small" icon={<SaveOutlined />} loading={saving} onClick={handleSave}>保存</Button></Space>
           </div>
           <Typography.Paragraph type="secondary" style={{ marginBottom: 14 }}>{draft.description}</Typography.Paragraph>
           <Typography.Text strong>提示词规则</Typography.Text>
-          <ExpandableTextArea value={draft.content} onChange={(e) => setDraft({ ...draft, content: e.target.value })} rows={compact ? 14 : 18} expandTitle="放大编辑导演 Skill" monospace />
+          <ExpandableTextArea containerClassName="skill-manager-textarea" value={draft.content} onChange={(e) => setDraft({ ...draft, content: e.target.value })} rows={compact ? 14 : 18} expandTitle="放大编辑导演 Skill" monospace />
         </div>
       </div>
     </Card>

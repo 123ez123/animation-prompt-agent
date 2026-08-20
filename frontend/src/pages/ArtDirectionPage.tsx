@@ -1,6 +1,6 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { useParams } from "react-router-dom";
-import { Alert, App, Button, Card, Empty, Modal, Select, Space, Spin, Tag, Tooltip, Typography } from "antd";
+import { Alert, App, Button, Card, Empty, Modal, Popconfirm, Select, Space, Spin, Tag, Tooltip, Typography } from "antd";
 import {
   BgColorsOutlined,
   ReloadOutlined,
@@ -10,9 +10,10 @@ import {
   ArrowRightOutlined,
   UploadOutlined,
   CheckCircleFilled,
+  DeleteOutlined,
   InboxOutlined,
 } from "@ant-design/icons";
-import { generateArtDirectionAnchor, getDocument, getJob, getProject, listArtDirectionSkills, saveDocument, selectArtDirectionAnchorVersion, uploadArtDirectionAnchor, type ArtDirectionSkill } from "../api/client";
+import { deleteArtDirectionCard, deleteArtDirectionVersion, generateArtDirectionAnchor, getDocument, getJob, getProject, listArtDirectionSkills, saveDocument, selectArtDirectionAnchorVersion, uploadArtDirectionAnchor, type ArtDirectionSkill } from "../api/client";
 import { resolveUrl } from "../api/utils";
 import PageHeader from "../components/layout/PageHeader";
 import ExpandableTextArea from "../components/common/ExpandableTextArea";
@@ -51,6 +52,7 @@ export default function ArtDirectionPage() {
   const [project, setProject] = useState<any>(null);
   const [episodeData, setEpisodeData] = useState<any>(null);
   const [anchors, setAnchors] = useState<Record<string, any>>({});
+  const [deletedScenes, setDeletedScenes] = useState<string[]>([]);
   const [docVersion, setDocVersion] = useState(0);
   const [loading, setLoading] = useState(true);
   const [saving, setSaving] = useState(false);
@@ -81,6 +83,7 @@ export default function ArtDirectionPage() {
       setProject(proj);
       setEpisodeData(epDoc.data || {});
       setAnchors((adDoc.data?.anchors && typeof adDoc.data.anchors === "object") ? adDoc.data.anchors : {});
+      setDeletedScenes(Array.isArray(adDoc.data?.deleted_scenes) ? adDoc.data.deleted_scenes : []);
       setDocVersion(adDoc.version || 0);
       setArtDirectionSkills(skills);
       const storedSkillId = (skillDoc.data?.skill_id) || "";
@@ -109,7 +112,7 @@ export default function ArtDirectionPage() {
     }
     const assetById: Record<string, any> = {};
     for (const a of assetList) assetById[String(a.id)] = a;
-    return order.map((sc) => {
+    return order.filter((sc) => !deletedScenes.includes(sc)).map((sc) => {
       const sceneSegs = segMap[sc];
       const ids: string[] = [];
       const seen = new Set<string>();
@@ -124,7 +127,7 @@ export default function ArtDirectionPage() {
         .filter((a) => a && REF_ASSET_TYPES.includes(a.type) && String(a.path || "").startsWith("/files/"));
       return { scene: sc, segments: sceneSegs, assets };
     });
-  }, [episodeData]);
+  }, [episodeData, deletedScenes]);
 
   // 有 ready 定调图的场景（按页面顺序），供大图查看器左右切换。
   const readyScenes = useMemo(
@@ -146,7 +149,7 @@ export default function ArtDirectionPage() {
     if (!pid) return;
     setSaving(true);
     try {
-      const res = await saveDocument(pid, "art_direction", { anchors }, docVersion);
+      const res = await saveDocument(pid, "art_direction", { anchors, deleted_scenes: deletedScenes }, docVersion);
       setDocVersion(res.version);
       setIsDirty(false);
       if (!silent) message.success("已保存");
@@ -160,13 +163,13 @@ export default function ArtDirectionPage() {
     } finally {
       setSaving(false);
     }
-  }, [pid, anchors, docVersion, message, load]);
+  }, [pid, anchors, deletedScenes, docVersion, message, load]);
 
   useEffect(() => {
     if (!isDirty || saving || !pid) return;
     const timer = window.setTimeout(() => void handleSave(true), 800);
     return () => window.clearTimeout(timer);
-  }, [isDirty, saving, pid, anchors, docVersion, handleSave]);
+  }, [isDirty, saving, pid, anchors, deletedScenes, docVersion, handleSave]);
 
   const stopPoll = useCallback((scene: string) => {
     const timer = pollTimers.current[scene];
@@ -253,6 +256,33 @@ export default function ArtDirectionPage() {
       message.success("已设为最终定调图；无线画布将只读取这一版");
     } catch (error: any) {
       message.error(error?.response?.data?.detail || "切换最终版本失败");
+    }
+  };
+
+  const handleDeleteVersion = async (scene: string, versionId: string) => {
+    if (!pid) return;
+    try {
+      const result = await deleteArtDirectionVersion(pid, scene, versionId);
+      setAnchors((prev) => ({ ...prev, [scene]: result.anchor }));
+      setDocVersion(result.version);
+      setIsDirty(false);
+      message.success(result.anchor?.image_path ? "版本已删除，已自动切换到可用版本" : "最后一个版本已删除，定调图已清空");
+    } catch (error: any) {
+      message.error(error?.response?.data?.detail || "删除定调版本失败");
+    }
+  };
+
+  const handleDeleteCard = async (scene: string) => {
+    if (!pid) return;
+    try {
+      const result = await deleteArtDirectionCard(pid, scene);
+      setAnchors((prev) => { const next = { ...prev }; delete next[scene]; return next; });
+      setDeletedScenes(result.deleted_scenes || [...deletedScenes, scene]);
+      setDocVersion(result.version);
+      setIsDirty(false);
+      message.success(`场景「${scene}」美术定调卡片已删除`);
+    } catch (error: any) {
+      message.error(error?.response?.data?.detail || "删除美术定调卡片失败");
     }
   };
 
@@ -370,6 +400,18 @@ export default function ArtDirectionPage() {
                     {group.segments.length} 段 · {group.assets.length} 个参考资产
                   </span>
                 </Space>
+              }
+              extra={
+                <Popconfirm
+                  title={`删除场景「${group.scene}」的美术定调卡片？`}
+                  description="该卡片的提示词和全部版本将从当前项目移除，无限画布也不会再读取它。"
+                  okText="确认删除"
+                  cancelText="取消"
+                  okButtonProps={{ danger: true }}
+                  onConfirm={() => handleDeleteCard(group.scene)}
+                >
+                  <Button danger type="text" size="small" icon={<DeleteOutlined />} disabled={isGen}>删除卡片</Button>
+                </Popconfirm>
               }
               style={{ marginBottom: 12, border: "1px solid var(--border-default)", background: "var(--bg-card)" }}
             >
@@ -573,25 +615,32 @@ export default function ArtDirectionPage() {
                         {versions.map((version: any, index: number) => {
                           const isFinal = version.id === finalVersionId;
                           return (
-                            <button
-                              key={version.id}
-                              type="button"
-                              onClick={() => !isFinal && void handleSelectFinalVersion(group.scene, version.id)}
-                              title={isFinal ? "当前最终版本" : "点击设为最终版本"}
-                              style={{
-                                position: "relative", flex: "0 0 auto", width: 74, height: 54, padding: 0,
-                                overflow: "hidden", cursor: isFinal ? "default" : "pointer", borderRadius: 7,
-                                border: isFinal ? "2px solid #6f96ef" : "1px solid var(--border-strong)",
-                                background: "var(--bg-input)",
-                              }}
-                            >
-                              <img src={resolveUrl(version.image_path, pid!)} alt={`版本 ${index + 1}`} style={{ width: "100%", height: "100%", display: "block", objectFit: "cover" }} />
-                              {isFinal && (
-                                <span style={{ position: "absolute", right: 3, top: 3, color: "#91caff", fontSize: 16, lineHeight: 1, filter: "drop-shadow(0 1px 2px #000)" }}>
-                                  <CheckCircleFilled />
-                                </span>
-                              )}
-                            </button>
+                            <div key={version.id} style={{ flex: "0 0 auto", textAlign: "center" }}>
+                              <button
+                                type="button"
+                                onClick={() => !isFinal && void handleSelectFinalVersion(group.scene, version.id)}
+                                title={isFinal ? "当前最终版本" : "点击设为最终版本"}
+                                style={{
+                                  position: "relative", width: 74, height: 54, padding: 0,
+                                  overflow: "hidden", cursor: isFinal ? "default" : "pointer", borderRadius: 7,
+                                  border: isFinal ? "2px solid #6f96ef" : "1px solid var(--border-strong)",
+                                  background: "var(--bg-input)",
+                                }}
+                              >
+                                <img src={resolveUrl(version.image_path, pid!)} alt={`版本 ${index + 1}`} style={{ width: "100%", height: "100%", display: "block", objectFit: "cover" }} />
+                                {isFinal && <span style={{ position: "absolute", right: 3, top: 3, color: "#91caff", fontSize: 16, lineHeight: 1, filter: "drop-shadow(0 1px 2px #000)" }}><CheckCircleFilled /></span>}
+                              </button>
+                              <Popconfirm
+                                title={isFinal ? "删除当前最终版本？" : "删除这个定调版本？"}
+                                description={isFinal ? "删除后会自动选择最近一个可用版本；没有剩余版本时定调图将清空。" : "删除后该图片将不再出现在版本列表。"}
+                                okText="确认删除"
+                                cancelText="取消"
+                                okButtonProps={{ danger: true }}
+                                onConfirm={() => handleDeleteVersion(group.scene, version.id)}
+                              >
+                                <Button danger type="text" size="small" icon={<DeleteOutlined />} style={{ marginTop: 2 }}>删除</Button>
+                              </Popconfirm>
+                            </div>
                           );
                         })}
                       </div>

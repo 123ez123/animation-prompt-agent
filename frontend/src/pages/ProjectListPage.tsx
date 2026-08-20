@@ -1,6 +1,6 @@
 import { useMemo, useState } from "react";
 import { useNavigate } from "react-router-dom";
-import { Card, Button, Typography, Popconfirm, App, Empty, Spin, Modal, Input, Drawer, List, Space, Tooltip, Select, Tag, Dropdown } from "antd";
+import { Card, Button, Typography, Popconfirm, App, Empty, Skeleton, Spin, Modal, Input, Drawer, List, Space, Tooltip, Select, Tag, Dropdown } from "antd";
 import type { MenuProps } from "antd";
 import { PlusOutlined, DeleteOutlined, DownOutlined, EditOutlined, FolderAddOutlined, FolderOpenOutlined, FolderOutlined, MoreOutlined, RollbackOutlined, SearchOutlined } from "@ant-design/icons";
 import { useQuery, useQueryClient } from "@tanstack/react-query";
@@ -326,11 +326,28 @@ export default function ProjectListPage() {
           </div>
 
       {isLoading ? (
-        <Spin size="large" style={{ display: "block", margin: "80px auto" }} />
+        <div className="project-grid" aria-label="正在加载项目">
+          {Array.from({ length: 4 }).map((_, index) => (
+            <Card key={index} className="project-card project-card-skeleton" styles={{ body: { padding: 14 } }}>
+              <Skeleton.Image active style={{ width: "100%", height: 120 }} />
+              <Skeleton active title={{ width: "62%" }} paragraph={{ rows: 1, width: "88%" }} />
+            </Card>
+          ))}
+        </div>
       ) : projects.length === 0 ? (
-        <Empty description="还没有项目，点击上方按钮创建第一个" style={{ marginTop: 60 }} />
+        <div className="workspace-empty">
+          <FolderAddOutlined />
+          <Typography.Title level={4}>创建第一个动画项目</Typography.Title>
+          <Typography.Paragraph type="secondary">粘贴剧本后，系统会依次准备分段、资产、提示词和构图工作区。</Typography.Paragraph>
+          <Button type="primary" icon={<PlusOutlined />} onClick={() => navigate("/projects/new")}>新建项目</Button>
+        </div>
       ) : visibleProjects.length === 0 ? (
-        <Empty description="没有匹配的项目" style={{ marginTop: 60 }} />
+        <div className="workspace-empty compact">
+          <SearchOutlined />
+          <Typography.Title level={4}>没有匹配的项目</Typography.Title>
+          <Typography.Paragraph type="secondary">尝试清除搜索词或切换到“全部项目”。</Typography.Paragraph>
+          <Button onClick={() => { setSearchText(""); setSelectedFolderId("all"); }}>清除筛选</Button>
+        </div>
       ) : (
         <div className="project-grid">
           {visibleProjects.map((p) => {
@@ -350,7 +367,7 @@ export default function ProjectListPage() {
             hoverable
             className="project-card card-lift card-accent primary"
             styles={{ body: { padding: 0 } }}
-            onClick={() => navigate(`/projects/${p.id}/analyze`)}
+            onClick={() => navigate(`/projects/${p.id}/assets`)}
           >
             <div className="project-card-thumb">
               {thumbnailUrl ? (
@@ -422,8 +439,11 @@ export default function ProjectListPage() {
               >
                   {p.name}
               </Typography.Text>
+              <Typography.Text className="project-card-description" ellipsis title={p.visual_style || "未设置美术风格"}>
+                {p.visual_style || "未设置美术风格"}
+              </Typography.Text>
               <div className="project-card-meta">
-                <span>{formatDate(p.created_at)}</span>
+                <span>更新于 {formatDate(p.created_at)}</span>
                 <Space size={4}>
                   {p.folder_id && (
                     <Tag color="cyan" style={{ margin: 0, fontSize: 10 }}>
@@ -434,6 +454,10 @@ export default function ProjectListPage() {
                     {p.target_model || "Seedance"}
                   </Tag>
                 </Space>
+              </div>
+              <div className="project-card-continue">
+                <span>继续制作</span>
+                <span aria-hidden="true">→</span>
               </div>
             </div>
           </Card>

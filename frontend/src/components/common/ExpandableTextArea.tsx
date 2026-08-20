@@ -11,6 +11,7 @@ interface ExpandableTextAreaProps extends TextAreaProps {
   modalRows?: { minRows: number; maxRows: number };
   monospace?: boolean;
   onCommit?: (value: string) => void;
+  containerClassName?: string;
 }
 
 export default function ExpandableTextArea({
@@ -21,6 +22,7 @@ export default function ExpandableTextArea({
   value,
   onChange,
   onCommit,
+  containerClassName,
   readOnly,
   ...rest
 }: ExpandableTextAreaProps) {
@@ -40,7 +42,7 @@ export default function ExpandableTextArea({
 
   return (
     <>
-      <div style={{ position: "relative" }}>
+      <div className={containerClassName} style={{ position: "relative" }}>
         <TextArea
           {...rest}
           value={value}
@@ -69,13 +71,18 @@ export default function ExpandableTextArea({
       </div>
 
       <Modal
+        className="expandable-editor-modal"
         title={expandTitle}
         open={open}
         onCancel={() => setOpen(false)}
         footer={null}
-        width="min(980px, 92vw)"
+        width="calc(100vw - 48px)"
+        centered
         destroyOnClose
-        styles={{ body: { maxHeight: "calc(100vh - 150px)", overflowY: "auto" } }}
+        styles={{
+          content: { height: "calc(100vh - 48px)", display: "flex", flexDirection: "column" },
+          body: { flex: 1, minHeight: 0, display: "flex", padding: 16 },
+        }}
       >
         <TextArea
           value={draft}
@@ -89,7 +96,10 @@ export default function ExpandableTextArea({
           readOnly={readOnly}
           autoSize={false}
           style={{
-            height: "min(62vh, 620px)",
+            flex: 1,
+            height: "100%",
+            minHeight: 0,
+            resize: "none",
             fontSize: monospace ? 12 : 13,
             fontFamily: monospace ? "monospace" : undefined,
             lineHeight: 1.7,

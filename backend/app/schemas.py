@@ -114,6 +114,8 @@ class ChatResponse(BaseModel):
 class OperationLogResponse(BaseModel):
     id: int
     project_id: str | None = None
+    actor_id: str | None = None
+    actor_name: str = "系统"
     action: str
     status: str
     message: str

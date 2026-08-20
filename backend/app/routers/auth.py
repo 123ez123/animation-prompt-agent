@@ -12,6 +12,7 @@ from sqlalchemy.orm import Session
 from ..database import get_db
 from ..models import User, UserSession
 from ..services.auth import ROLES, _hash_password, create_session, current_user, public_user, require_admin, verify_password
+from ..services.operation_logs import add_operation_log
 
 router = APIRouter(prefix="/api/auth", tags=["auth"])
 
@@ -37,6 +38,8 @@ def login(body: LoginBody, response: Response, db: Session = Depends(get_db)):
     if not user or not verify_password(body.password, user.password_hash):
         raise HTTPException(401, "账号或密码不正确")
     result = create_session(db, user)
+    add_operation_log(db, action="auth.login", message="登录平台", actor_id=user.id, actor_name=user.name)
+    db.commit()
     response.set_cookie("animation_session", result["token"], httponly=True, samesite="lax", max_age=30 * 24 * 3600)
     return result
 
@@ -60,11 +63,13 @@ def list_users(_: User = Depends(require_admin), db: Session = Depends(get_db)):
     return {"users": [public_user(item) for item in db.query(User).order_by(User.created_at.asc()).all()]}
 
 @router.post("/users", status_code=201)
-def create_user(body: UserCreate, _: User = Depends(require_admin), db: Session = Depends(get_db)):
+def create_user(body: UserCreate, admin: User = Depends(require_admin), db: Session = Depends(get_db)):
     if db.query(User).filter(User.username == body.username.strip()).first():
         raise HTTPException(400, "账号已存在")
     user = User(id=f"user_{secrets.token_hex(6)}", username=body.username.strip(), name=body.name.strip(), password_hash=_hash_password(body.password), role=body.role)
-    db.add(user); db.commit()
+    db.add(user)
+    add_operation_log(db, action="admin.user.create", message=f"创建用户：{user.name}", detail={"user_id": user.id, "role": user.role}, actor_id=admin.id, actor_name=admin.name)
+    db.commit()
     return {"user": public_user(user)}
 
 @router.patch("/users/{user_id}")
@@ -80,5 +85,6 @@ def update_user(user_id: str, body: UserUpdate, admin: User = Depends(require_ad
         user.active = 1 if body.active else 0
         if not user.active: db.query(UserSession).filter(UserSession.user_id == user.id).delete()
     user.updated_at = datetime.now().isoformat(timespec="seconds")
+    add_operation_log(db, action="admin.user.update", message=f"更新用户：{user.name}", detail={"user_id": user.id, "role": user.role, "active": bool(user.active)}, actor_id=admin.id, actor_name=admin.name)
     db.commit()
     return {"user": public_user(user)}

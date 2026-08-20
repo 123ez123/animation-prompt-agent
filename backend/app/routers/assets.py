@@ -171,6 +171,30 @@ def _sync_asset_to_storyboard(pid: str, asset: dict, db: Session) -> None:
         doc.version = (doc.version or 0) + 1
 
 
+def _remove_assets_from_storyboard(pid: str, asset_ids: set[str], db: Session) -> None:
+    """Remove deleted asset cards and every connected edge from the saved canvas."""
+    doc = db.query(Document).filter_by(project_id=pid, kind="storyboard").first()
+    if not doc:
+        return
+    try:
+        storyboard = json.loads(doc.data)
+    except (TypeError, json.JSONDecodeError):
+        return
+    removed_node_ids = {
+        str(node.get("id")) for node in storyboard.get("nodes", [])
+        if node.get("type") == "assetNode" and str((node.get("data") or {}).get("assetId")) in asset_ids
+    }
+    if not removed_node_ids:
+        return
+    storyboard["nodes"] = [node for node in storyboard.get("nodes", []) if str(node.get("id")) not in removed_node_ids]
+    storyboard["edges"] = [
+        edge for edge in storyboard.get("edges", [])
+        if str(edge.get("source")) not in removed_node_ids and str(edge.get("target")) not in removed_node_ids
+    ]
+    doc.data = json.dumps(storyboard, ensure_ascii=False)
+    doc.version = (doc.version or 0) + 1
+
+
 def _asset_reference_uri(pid: str, asset: dict) -> str:
     """返回图生图可用的参考图 URI。
 
@@ -458,6 +482,71 @@ def select_asset_version(pid: str, aid: str, body: dict, db: Session = Depends(g
     )
     db.commit()
     return {"ok": True, "asset": asset}
+
+
+@router.delete("/api/projects/{pid}/assets/{aid}/versions")
+def delete_asset_version(pid: str, aid: str, body: dict, db: Session = Depends(get_db)):
+    """Forget one visual/audio version; current version falls back atomically."""
+    deleted_path = str(body.get("path") or "").strip()
+    if not deleted_path:
+        raise HTTPException(400, "需要提供要删除的版本路径")
+
+    def _delete_version(asset: dict) -> None:
+        current_path = str(asset.get("path") or "")
+        history = [item for item in list(asset.get("gen_history") or []) if item.get("path")]
+        known = current_path == deleted_path or any(str(item.get("path")) == deleted_path for item in history)
+        if not known:
+            raise HTTPException(404, "指定版本不存在，请刷新后重试")
+        remaining = [item for item in history if str(item.get("path")) != deleted_path]
+        if current_path == deleted_path:
+            fallback = remaining.pop(0) if remaining else None
+            if fallback:
+                asset.update({"path": fallback.get("path", ""), "gen_prompt": fallback.get("prompt", ""), "status": "ready"})
+            else:
+                asset.update({"path": "", "status": "pending", "generation_status": "ready", "generation_error": "", "renderJobId": ""})
+        asset["gen_history"] = remaining[:20]
+
+    asset, _ = _atomic_asset_update(pid, aid, _delete_version, db)
+    latest_data, _ = _get_episode_data(pid, db)
+    _sync_asset_to_library(pid, latest_data, asset, db)
+    _sync_asset_to_storyboard(pid, asset, db)
+    add_operation_log(db, project_id=pid, action="asset.version.delete", message=f"删除资产版本：{aid}", detail={"asset_id": aid, "path": deleted_path, "fallback_path": asset.get("path", "")})
+    db.commit()
+    return {"ok": True, "asset": asset}
+
+
+@router.delete("/api/projects/{pid}/assets/{aid}")
+def delete_asset_card(pid: str, aid: str, db: Session = Depends(get_db)):
+    """Delete an asset card and its dependent state variants from this project."""
+    lock = _get_project_write_lock(pid)
+    with lock:
+        doc = db.query(Document).filter_by(project_id=pid, kind="episode").first()
+        if not doc:
+            raise HTTPException(404, "episode 文档不存在")
+        db.refresh(doc)
+        data = json.loads(doc.data)
+        assets = list(data.get("assets") or [])
+        target = next((item for item in assets if str(item.get("id")) == aid), None)
+        if not target:
+            raise HTTPException(404, "资产不存在")
+        removed_ids = {aid}
+        changed = True
+        while changed:
+            changed = False
+            for item in assets:
+                item_id = str(item.get("id") or "")
+                if item_id not in removed_ids and str(item.get("base_asset_id") or "") in removed_ids:
+                    removed_ids.add(item_id)
+                    changed = True
+        data["assets"] = [item for item in assets if str(item.get("id")) not in removed_ids]
+        for segment in data.get("segments", []):
+            segment["asset_ids"] = [str(item) for item in segment.get("asset_ids", []) if str(item) not in removed_ids]
+        doc.data = json.dumps(data, ensure_ascii=False)
+        doc.version = (doc.version or 0) + 1
+        _remove_assets_from_storyboard(pid, removed_ids, db)
+        add_operation_log(db, project_id=pid, action="asset.card.delete", message=f"删除资产卡片：{aid}", detail={"asset_ids": sorted(removed_ids), "count": len(removed_ids)})
+        db.commit()
+    return {"ok": True, "deleted_ids": sorted(removed_ids), "version": doc.version}
 
 
 @router.post("/api/projects/{pid}/assets/{aid}/voice-design")

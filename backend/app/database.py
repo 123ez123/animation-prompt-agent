@@ -59,6 +59,13 @@ def ensure_schema_migrations() -> None:
             conn.exec_driver_sql("ALTER TABLE project_folders ADD COLUMN owner_id VARCHAR DEFAULT ''")
             conn.exec_driver_sql("CREATE INDEX IF NOT EXISTS ix_project_folders_owner_id ON project_folders(owner_id)")
 
+        log_columns = {row[1] for row in conn.exec_driver_sql("PRAGMA table_info(operation_logs)").fetchall()}
+        if "actor_id" not in log_columns:
+            conn.exec_driver_sql("ALTER TABLE operation_logs ADD COLUMN actor_id VARCHAR")
+            conn.exec_driver_sql("CREATE INDEX IF NOT EXISTS ix_operation_logs_actor_id ON operation_logs(actor_id)")
+        if "actor_name" not in log_columns:
+            conn.exec_driver_sql("ALTER TABLE operation_logs ADD COLUMN actor_name VARCHAR DEFAULT '系统'")
+
 
 def get_db() -> Session:
     db = SessionLocal()

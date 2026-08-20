@@ -14,10 +14,11 @@ import {
   Empty,
   Tooltip,
   Modal,
+  Popconfirm,
   Divider,
   Select,
 } from "antd";
-import { AppstoreOutlined, AudioOutlined, DownloadOutlined, EditOutlined, FullscreenOutlined, HistoryOutlined, InboxOutlined, CheckCircleOutlined, CloseCircleOutlined, MoreOutlined, RobotOutlined, ArrowLeftOutlined, ArrowRightOutlined } from "@ant-design/icons";
+import { AppstoreOutlined, AudioOutlined, DeleteOutlined, DownloadOutlined, EditOutlined, FullscreenOutlined, HistoryOutlined, InboxOutlined, CheckCircleOutlined, CloseCircleOutlined, MoreOutlined, RobotOutlined, ArrowLeftOutlined, ArrowRightOutlined } from "@ant-design/icons";
 import type { MenuProps } from "antd";
 import {
   getProject,
@@ -29,6 +30,8 @@ import {
   markAssetNone,
   restoreAssetFromNone,
   selectAssetVersion,
+  deleteAssetVersion,
+  deleteAssetCard,
   generateAssetVoiceDesignJob,
   generateAssetImageJob,
   getJob,
@@ -151,7 +154,7 @@ function isAssetGenerating(asset?: AssetItem | null) {
 
 export default function AssetManagementPage() {
   const { pid } = useParams<{ pid: string }>();
-  const { message } = App.useApp();
+  const { message, modal } = App.useApp();
   const [project, setProject] = useState<any>(null);
   const [episodeData, setEpisodeData] = useState<any>(null);
   const [docVersion, setDocVersion] = useState(0);
@@ -337,6 +340,40 @@ export default function AssetManagementPage() {
     } catch (e: any) {
       message.error(`切换版本失败: ${e?.response?.data?.detail || e.message}`);
     }
+  };
+
+  const handleDeleteAssetVersion = async (asset: AssetItem, path: string) => {
+    try {
+      const res = await deleteAssetVersion(pid!, asset.id, path);
+      const updated = { ...asset, ...res.asset } as AssetItem;
+      setAssets((prev) => prev.map((item) => (item.id === asset.id ? updated : item)));
+      setVersionAsset(updated);
+      setViewAsset((prev) => (prev?.id === asset.id ? updated : prev));
+      message.success(updated.path ? "版本已删除，已自动切换到可用版本" : "最后一个版本已删除，资产现在为空");
+    } catch (error: any) {
+      message.error(error?.response?.data?.detail || "删除版本失败");
+    }
+  };
+
+  const confirmDeleteAsset = (asset: AssetItem) => {
+    const dependents = assets.filter((item) => item.base_asset_id === asset.id);
+    modal.confirm({
+      title: `删除资产卡片「${asset.id} ${asset.name}」？`,
+      content: dependents.length
+        ? `该资产还有 ${dependents.length} 个状态变体，删除母体时会一并删除这些变体，并从相关分段和无限画布解除引用。`
+        : "删除后会从相关分段和无限画布解除引用。底层文件暂时保留，便于从备份恢复。",
+      okText: "确认删除",
+      cancelText: "取消",
+      okButtonProps: { danger: true },
+      async onOk() {
+        const result = await deleteAssetCard(pid!, asset.id);
+        const removed = new Set(result.deleted_ids || [asset.id]);
+        setAssets((prev) => prev.filter((item) => !removed.has(item.id)));
+        setVersionAsset((prev) => prev && removed.has(prev.id) ? null : prev);
+        setViewAsset((prev) => prev && removed.has(prev.id) ? null : prev);
+        message.success(result.deleted_ids?.length > 1 ? `已删除 ${result.deleted_ids.length} 张关联资产卡片` : "资产卡片已删除");
+      },
+    });
   };
 
   const stopAssetJobPoll = useCallback((aid: string) => {
@@ -761,6 +798,11 @@ export default function AssetManagementPage() {
               )}
             </Space>
           }
+          extra={
+            <Tooltip title="删除资产卡片">
+              <Button danger type="text" size="small" icon={<DeleteOutlined />} disabled={isGenerating} onClick={() => confirmDeleteAsset(asset)} />
+            </Tooltip>
+          }
           style={{
             border: "1px solid var(--border-default)",
             background: "var(--bg-card)",
@@ -866,7 +908,8 @@ export default function AssetManagementPage() {
                     width: "100%",
                     maxHeight: 150,
                     borderRadius: "var(--radius-sm)",
-                    objectFit: "cover",
+                    objectFit: "contain",
+                    background: "#0b0d10",
                     transition: "transform var(--transition-fast)",
                     cursor: "pointer",
                   }}
@@ -1327,25 +1370,20 @@ export default function AssetManagementPage() {
               ].map((item, index) => (
                 <div
                   key={`${item.path || "empty"}-${index}`}
+                  className="asset-version-row"
                   style={{
-                    display: "grid",
-                    gridTemplateColumns: "180px 1fr auto",
-                    gap: 12,
-                    alignItems: "center",
                     border: item.current ? "1px solid var(--color-primary)" : "1px solid var(--border-default)",
-                    borderRadius: 8,
-                    padding: 10,
-                    background: item.current ? "rgba(112,167,255,0.08)" : "var(--bg-card)",
+                    background: item.current ? "rgba(183,243,74,0.06)" : "var(--bg-card)",
                   }}
                 >
                   {item.path ? (
                     <img
                       src={resolveUrl(item.path, pid!)}
                       alt={`版本 ${index + 1}`}
-                      style={{ width: 180, aspectRatio: "16 / 9", objectFit: "cover", borderRadius: 6, background: "#05070a" }}
+                      className="asset-version-thumb"
                     />
                   ) : (
-                    <div style={{ width: 180, aspectRatio: "16 / 9", borderRadius: 6, background: "var(--bg-input)" }} />
+                    <div className="asset-version-thumb" />
                   )}
                   <div style={{ minWidth: 0 }}>
                     <Space size={6} style={{ marginBottom: 4 }}>
@@ -1383,6 +1421,16 @@ export default function AssetManagementPage() {
                     >
                       {item.current ? "当前" : "使用"}
                     </Button>
+                    <Popconfirm
+                      title={item.current ? "删除当前版本？" : "删除这个历史版本？"}
+                      description={item.current ? "删除后会自动切换到最近的可用版本；没有剩余版本时资产将变为空。" : "删除后该版本将不再出现在版本列表中。"}
+                      okText="确认删除"
+                      cancelText="取消"
+                      okButtonProps={{ danger: true }}
+                      onConfirm={() => item.path && handleDeleteAssetVersion(versionAsset, item.path)}
+                    >
+                      <Button size="small" danger icon={<DeleteOutlined />} disabled={!item.path}>删除</Button>
+                    </Popconfirm>
                   </Space>
                 </div>
               ))

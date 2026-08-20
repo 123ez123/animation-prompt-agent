@@ -1,7 +1,7 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { useParams } from "react-router-dom";
 import { Alert, App, Badge, Button, Card, Checkbox, Col, Collapse, Empty, Input, InputNumber, Modal, Row, Space, Spin, Steps, Tag, Typography } from "antd";
-import { CustomerServiceOutlined, DownloadOutlined, PlayCircleOutlined, RobotOutlined, SaveOutlined, StarOutlined } from "@ant-design/icons";
+import { CheckCircleOutlined, CustomerServiceOutlined, DownloadOutlined, FileSearchOutlined, PlayCircleOutlined, RobotOutlined, SaveOutlined, SoundOutlined, StarOutlined } from "@ant-design/icons";
 import PageHeader from "../components/layout/PageHeader";
 import ExpandableTextArea from "../components/common/ExpandableTextArea";
 import { resolveUrl } from "../api/utils";
@@ -155,6 +155,13 @@ export default function MusicGenerationPage() {
   };
 
   const hasAnalysis = Boolean(data.analysis?.theme);
+  const musicStepCurrent = data.groups.length > 0 ? 3 : data.prompt_ready ? 2 : hasAnalysis ? 1 : 0;
+  const musicSteps = [
+    { title: "分析剧本", description: "识别情绪与配乐功能" },
+    { title: "确认段落", description: "调整每段音乐任务" },
+    { title: "生成提示词", description: "形成 Suno Styles" },
+    { title: "生成音乐", description: "试听并选择候选" },
+  ];
   const cueTone = (cue: Cue) => {
     const text = `${cue.title} ${cue.summary || ""} ${cue.dramatic_function || ""}`;
     if (/危机|暴走|紧张|失控/.test(text)) return { color: "#ff6b6b", label: "危机" };
@@ -163,12 +170,27 @@ export default function MusicGenerationPage() {
     return { color: "#70a5ff", label: "叙事" };
   };
   if (loading) return <Spin size="large" style={{ display: "block", margin: "100px auto" }} />;
-  if (!hasAnalysis) return <div className="page-enter workspace-page"><PageHeader icon={<CustomerServiceOutlined />} title={`${project?.name || "项目"} · AI 音乐`} subtitle="从剧本分析开始。" />
-    <Card style={{ maxWidth: 680, margin: "56px auto", textAlign: "center" }}><RobotOutlined style={{ fontSize: 42, color: "var(--primary)" }} /><Typography.Title level={3}>分析本集剧本</Typography.Title><Typography.Paragraph type="secondary">分析不生成音乐、不会扣费。完成后会给出文戏、动作戏、危机戏等逐段配乐方案。</Typography.Paragraph>{analyzing && <Alert type="info" showIcon message={stage} style={{ textAlign: "left", marginBottom: 18 }} />}<Button size="large" type="primary" icon={<RobotOutlined />} loading={analyzing} onClick={() => void analyze()}>{analyzing ? "正在分析" : "分析剧本"}</Button></Card></div>;
+  if (!hasAnalysis) return <div className="page-enter workspace-page music-page"><PageHeader icon={<CustomerServiceOutlined />} title={`${project?.name || "项目"} · AI 音乐`} subtitle="按剧情段落规划、生成并筛选配乐。" />
+    <Card className="music-steps-card" bordered={false}><Steps responsive current={0} items={musicSteps} /></Card>
+    <div className="music-onboarding">
+      <Card className="music-onboarding-main">
+        <div className="music-onboarding-icon"><RobotOutlined /></div>
+        <Typography.Title level={3}>先分析本集剧本</Typography.Title>
+        <Typography.Paragraph type="secondary">系统会读取剧情、导演阐述和段落节奏，提出逐段配乐方案。分析阶段不会生成音乐，也不会产生模型费用。</Typography.Paragraph>
+        {analyzing && <Alert type="info" showIcon message={stage} style={{ textAlign: "left", marginBottom: 18 }} />}
+        <Button size="large" type="primary" icon={<RobotOutlined />} loading={analyzing} onClick={() => void analyze()}>{analyzing ? "正在分析" : "开始分析剧本"}</Button>
+      </Card>
+      <div className="music-output-preview">
+        <div><FileSearchOutlined /><span><b>剧情分段</b><small>识别文戏、动作与危机段落</small></span></div>
+        <div><SoundOutlined /><span><b>配乐方案</b><small>情绪、节奏、乐器与编曲推进</small></span></div>
+        <div><CheckCircleOutlined /><span><b>候选试听</b><small>按段生成并保留多个版本</small></span></div>
+      </div>
+    </div>
+  </div>;
 
-  return <div className="page-enter workspace-page">
+  return <div className="page-enter workspace-page music-page">
     <PageHeader icon={<CustomerServiceOutlined />} title={`${project?.name || "项目"} · AI 音乐`} subtitle="从剧本分析到可直接生成的分段配乐。" extra={data.prompt_ready ? <Space><Button icon={<RobotOutlined />} loading={composing} onClick={() => void generatePrompts()}>重新生成全剧提示词</Button><Button type="primary" icon={<PlayCircleOutlined />} loading={generationScope === "all"} disabled={generating && generationScope !== "all"} onClick={submitGenerateAll}>批量生成全剧</Button></Space> : <Button icon={<RobotOutlined />} loading={analyzing} onClick={() => void analyze()}>重新分析</Button>} />
-    <Card bordered={false} size="small" style={{ marginBottom: 16, background: "linear-gradient(90deg, rgba(74,120,255,.14), rgba(74,120,255,.02))" }}><Steps size="small" current={data.prompt_ready ? 2 : 1} items={[{ title: "分析剧本" }, { title: "确认段落" }, { title: "生成提示词" }, { title: "生成音乐" }]} /></Card>
+    <Card bordered={false} className="music-steps-card"><Steps responsive current={musicStepCurrent} items={musicSteps} /></Card>
     {(analyzing || composing || generating) && <Alert type="info" showIcon message={stage || "任务处理中…"} description="请勿重复点击，完成后会自动刷新。" style={{ marginBottom: 14 }} />}
 
     {!data.cues.length ? <Card><Empty description="这是旧版分析结果。请点击“重新分析”，生成新的分段配乐方案。" /></Card> : !data.prompt_ready ? <>

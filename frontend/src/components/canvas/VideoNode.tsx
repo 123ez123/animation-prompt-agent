@@ -14,6 +14,7 @@ interface VideoNodeData {
   /** Callbacks injected by parent canvas */
   onGenerateVideo?: (nodeId: string, prompt: string) => void;
   isGenerating?: boolean;
+  canvasDetail?: "full" | "compact" | "minimal";
   versions?: CanvasMediaVersion[];
   currentVersionId?: string;
   approvedVersionId?: string;
@@ -44,6 +45,7 @@ function VideoNode({ data, selected, id }: NodeProps) {
     status = "none",
     onGenerateVideo,
     isGenerating = false,
+    canvasDetail = "full",
     versions = [],
     currentVersionId,
     approvedVersionId,
@@ -53,17 +55,23 @@ function VideoNode({ data, selected, id }: NodeProps) {
   const [editingPrompt, setEditingPrompt] = useState(false);
   const [draftPrompt, setDraftPrompt] = useState(savedPrompt);
   const [versionOpen, setVersionOpen] = useState(false);
+  // 视频解码器是画布扩容后最昂贵的资源。默认只画 poster，用户明确播放时
+  // 才挂载真实 video；节点离开完整视图时会由父级卸载整个节点内容。
+  const [videoPlayerOpen, setVideoPlayerOpen] = useState(false);
   const [videoSize, setVideoSize] = useState<{ width: number; height: number; duration: number } | null>(null);
   const textareaRef = useRef<HTMLTextAreaElement>(null);
   const { getNodes, getEdges } = useReactFlow();
   const hasVideo = status === "ready" && !!videoUrl;
   useEffect(() => {
     setVideoSize(null);
+    setVideoPlayerOpen(false);
   }, [videoUrl]);
   const resolutionTip = videoSize
     ? `分辨率：${videoSize.width} × ${videoSize.height}（${(videoSize.width / videoSize.height).toFixed(2)}:1）｜实际时长：${videoSize.duration.toFixed(1)} 秒`
     : undefined;
   const isGen = status === "generating" || isGenerating;
+  const compact = canvasDetail !== "full";
+  const minimal = canvasDetail === "minimal";
   const videoVersions = versions.filter((item) => item.kind === "video" && item.url);
   const referenceMedia: InputMedia[] = useMemo(() => {
     if (!promptExpanded) return [];
@@ -264,7 +272,7 @@ function VideoNode({ data, selected, id }: NodeProps) {
         style={{
           position: "relative",
           zIndex: 1,
-          height: 170,
+          height: minimal ? 42 : compact ? 76 : 170,
           background: "#0a0912",
           display: "flex",
           alignItems: "center",
@@ -274,7 +282,9 @@ function VideoNode({ data, selected, id }: NodeProps) {
           borderBottom: "1px solid rgba(0,0,0,0.3)",
         }}
       >
-        {isGen ? (
+        {minimal ? (
+          <PlayCircleOutlined style={{ fontSize: 20, color: "#a78bfa" }} />
+        ) : isGen ? (
           <div style={{ textAlign: "center", padding: 16 }}>
             <div
               style={{
@@ -291,10 +301,12 @@ function VideoNode({ data, selected, id }: NodeProps) {
               AI 视频生成中...
             </div>
           </div>
-        ) : hasVideo ? (
+        ) : hasVideo && videoPlayerOpen ? (
           <video
             src={videoUrl}
+            preload="metadata"
             controls
+            autoPlay
             style={{ width: "100%", height: "100%", objectFit: "cover" }}
             onLoadedMetadata={(event) => {
               setVideoSize({
@@ -304,6 +316,23 @@ function VideoNode({ data, selected, id }: NodeProps) {
               });
             }}
           />
+        ) : hasVideo ? (
+          <button
+            type="button"
+            onClick={(event) => {
+              event.stopPropagation();
+              setVideoPlayerOpen(true);
+            }}
+            style={{
+              width: "100%", height: "100%", border: 0, cursor: "pointer",
+              background: "linear-gradient(145deg, #171225, #0a0912)", color: "#c4b5fd",
+              display: "flex", flexDirection: "column", alignItems: "center", justifyContent: "center", gap: 8,
+            }}
+            title="点击播放视频"
+          >
+            <PlayCircleOutlined style={{ fontSize: 38 }} />
+            <span style={{ fontSize: 11 }}>点击播放</span>
+          </button>
         ) : scene ? (
           <div style={{ textAlign: "center", padding: 16 }}>
             <PlayCircleOutlined style={{ fontSize: 40, color: "#2a2040" }} />
@@ -334,7 +363,7 @@ function VideoNode({ data, selected, id }: NodeProps) {
       </div>
 
       {/* ── Prompt preview / editor ── */}
-      {savedPrompt && (
+      {!compact && savedPrompt && (
         <div
           style={{
             position: "relative",

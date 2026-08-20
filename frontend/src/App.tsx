@@ -14,6 +14,8 @@ import SkillEditorPage from "./pages/SkillEditorPage";
 import DirectingSkillLibraryPage from "./pages/DirectingSkillLibraryPage";
 import AuthGate from "./components/auth/AuthGate";
 import UserManagementPage from "./pages/UserManagementPage";
+import AdminSystemPage from "./pages/AdminSystemPage";
+import SettingsPage from "./pages/SettingsPage";
 
 export default function App() {
   return (
@@ -32,6 +34,8 @@ export default function App() {
           <Route path="/skill-editor" element={<SkillEditorPage />} />
           <Route path="/directing-skills" element={<DirectingSkillLibraryPage />} />
           <Route path="/users" element={<UserManagementPage />} />
+          <Route path="/admin/system" element={<AdminSystemPage />} />
+          <Route path="/settings" element={<SettingsPage />} />
         </Route>
       </Routes>
     </AuthGate></ErrorBoundary>

@@ -1,4 +1,4 @@
-import { useEffect, useRef, useState } from "react";
+import { useCallback, useEffect, useRef, useState } from "react";
 import { Drawer, Input, Button, Typography, message, Space, Select, Popconfirm, Alert, Modal, Tag } from "antd";
 import { CopyOutlined, SendOutlined, VideoCameraOutlined, CheckCircleOutlined, LoadingOutlined, EyeOutlined, BulbOutlined, QuestionCircleOutlined } from "@ant-design/icons";
 import { useNavigate } from "react-router-dom";
@@ -19,6 +19,7 @@ interface ChatMsg {
 export default function AgentDrawer({ pid }: { pid: string }) {
   const open = useProjectStore((s) => s.agentOpen);
   const setOpen = useProjectStore((s) => s.setAgentOpen);
+  const directingAssistantRequest = useProjectStore((s) => s.directingAssistantRequest);
   const [input, setInput] = useState("");
   const [messages, setMessages] = useState<ChatMsg[]>([]);
   const [loading, setLoading] = useState(false);
@@ -33,26 +34,27 @@ export default function AgentDrawer({ pid }: { pid: string }) {
   const [directingLoading, setDirectingLoading] = useState(false);
   const [directingPhase, setDirectingPhase] = useState("");
   const listRef = useRef<HTMLDivElement>(null);
+  const handledDirectingRequestRef = useRef(0);
   const queryClient = useQueryClient();
   const navigate = useNavigate();
   const activeJob = useJobStore((s) => s.active);
   const startTracking = useJobStore((s) => s.startTracking);
   const directingRunning = activeJob.projectId === pid && activeJob.kind === "generate_director_statements" && activeJob.status === "running";
 
+  const loadDirectingData = useCallback(async () => {
+    const [sessionResult, skills] = await Promise.all([getDirectingSession(pid), listDirectingSkills()]);
+    const session = sessionResult.data?.messages ? sessionResult.data : null;
+    setDirectingSession(session);
+    setDirectingSkills(skills);
+    setDirectingSkillId(sessionResult.data?.style_skill_id || "");
+    return session;
+  }, [pid]);
+
   useEffect(() => {
-    if (open) {
-      getChatHistory(pid)
-        .then(setMessages)
-        .catch(() => {});
-      Promise.all([getDirectingSession(pid), listDirectingSkills()])
-        .then(([sessionResult, skills]) => {
-          setDirectingSession(sessionResult.data?.messages ? sessionResult.data : null);
-          setDirectingSkills(skills);
-          setDirectingSkillId(sessionResult.data?.style_skill_id || "");
-        })
-        .catch(() => {});
-    }
-  }, [open, pid]);
+    if (!open) return;
+    getChatHistory(pid).then(setMessages).catch(() => {});
+    void loadDirectingData().catch(() => {});
+  }, [open, pid, loadDirectingData]);
 
   useEffect(() => {
     if (listRef.current) {
@@ -114,12 +116,20 @@ export default function AgentDrawer({ pid }: { pid: string }) {
     return Array.isArray(items) ? items : [];
   }
 
-  async function startDirecting(allowMissingAssets = false) {
+  async function startDirecting(
+    allowMissingAssets = false,
+    requestedSkillId = directingSkillId,
+    requestedMessage = directingInput.trim(),
+  ) {
     if (directingLoading) return;
+    if (!requestedSkillId) {
+      message.warning("请先选择导演 Skill，再开始导演讨论");
+      return;
+    }
     setDirectingLoading(true);
     setDirectingPhase(allowMissingAssets ? "正在阅读现有资产，并标记缺失参考…" : "正在阅读剧本、分段和资产参考图…");
     try {
-      const res = await startDirectingSession(pid, directingSkillId, directingInput.trim(), allowMissingAssets);
+      const res = await startDirectingSession(pid, requestedSkillId, requestedMessage, allowMissingAssets);
       setDirectingSession(res.session);
       setDirectingInput("");
     } catch (error: any) {
@@ -143,6 +153,28 @@ export default function AgentDrawer({ pid }: { pid: string }) {
       setDirectingPhase("");
     }
   }
+
+  useEffect(() => {
+    if (!directingAssistantRequest || handledDirectingRequestRef.current === directingAssistantRequest) return;
+    handledDirectingRequestRef.current = directingAssistantRequest;
+    setOpen(true);
+    setActiveMode("directing");
+    setDirectingInput("");
+
+    void (async () => {
+      try {
+        const session = await loadDirectingData();
+        // 未完成的讨论应该继续，而不是被“AI 帮我写”按钮覆盖。
+        if (session?.messages?.length) {
+          message.info("已打开当前项目的导演讨论，可继续和 AI 确认分段阐述方向");
+          return;
+        }
+        // 新会话停留在 Skill 选择页，等待用户明确选择后再启动讨论。
+      } catch {
+        // startDirecting 内部会展示可操作的资产缺失提示；读取失败则保留抽屉供用户重试。
+      }
+    })();
+  }, [directingAssistantRequest, loadDirectingData, pid]);
 
   async function continueDirecting() {
     const text = directingInput.trim();
@@ -225,9 +257,9 @@ export default function AgentDrawer({ pid }: { pid: string }) {
         </>
       ) : activeMode === "directing" ? (
         <div style={{ flex: 1, minHeight: 0, display: "flex", flexDirection: "column" }}>
-          <div ref={listRef} style={{ flex: 1, overflow: "auto", padding: 16 }}>
+          <div ref={listRef} style={{ flex: 1, minHeight: 0, overflow: "auto", padding: 16 }}>
             <Typography.Paragraph type="secondary" style={{ fontSize: 12, lineHeight: 1.65, marginBottom: 12 }}>
-              导演会先阅读剧本和已完成的关联资产图，再提出拍摄想法与需要你确认的问题。确认前不会修改任何分段。
+              导演会先阅读剧本和已完成的关联资产图，再提出拍摄想法与需要你确认的问题。确认后只会生成分段导演阐述，不会修改整集导演总阐述。
             </Typography.Paragraph>
             {directingSession?.visual_reference_count !== undefined && (
               <Alert
@@ -240,19 +272,27 @@ export default function AgentDrawer({ pid }: { pid: string }) {
             )}
             {!directingSession?.messages?.length && (
               <>
+                <Alert
+                  type="info"
+                  showIcon
+                  message="请先选择导演 Skill"
+                  description="Skill 决定导演分析剧本、观察资产以及提出拍摄方案的方法。选择后，再让导演阅读剧本与资产。"
+                  style={{ marginBottom: 10 }}
+                />
                 <Select
-                  value={directingSkillId}
+                  value={directingSkillId || undefined}
                   onChange={setDirectingSkillId}
+                  placeholder="请选择导演 Skill"
                   style={{ width: "100%", marginBottom: 10 }}
-                  options={[{ value: "", label: "无导演 Skill（默认）" }, ...directingSkills.map((skill) => ({ value: skill.id, label: skill.name }))]}
+                  options={directingSkills.map((skill) => ({ value: skill.id, label: skill.name }))}
                 />
                 <Input.TextArea
                   value={directingInput}
                   onChange={(event) => setDirectingInput(event.target.value)}
-                  autoSize={{ minRows: 3, maxRows: 6 }}
+                  autoSize={{ minRows: 9, maxRows: 14 }}
                   placeholder="可选：先告诉导演这集最想突出的感觉或限制…"
                 />
-                <Button type="primary" block icon={<VideoCameraOutlined />} loading={directingLoading} onClick={() => void startDirecting()} style={{ marginTop: 10 }}>
+                <Button type="primary" block icon={<VideoCameraOutlined />} loading={directingLoading} disabled={!directingSkillId} onClick={() => void startDirecting()} style={{ marginTop: 12, height: 42 }}>
                   让导演阅读剧本与资产
                 </Button>
               </>
@@ -304,7 +344,7 @@ export default function AgentDrawer({ pid }: { pid: string }) {
                 <Popconfirm title="确认当前导演方向后，系统将生成简洁的分段导演阐述。" okText="确认生成" cancelText="继续讨论" onConfirm={confirmDirecting}>
                   <Button type="primary" icon={<CheckCircleOutlined />} loading={directingRunning}>确认方向并生成</Button>
                 </Popconfirm>
-                <Button type="text" disabled={directingRunning} onClick={() => { setDirectingSession(null); setDirectingInput(""); }}>重新开始</Button>
+                <Button type="text" disabled={directingRunning} onClick={() => { setDirectingSession(null); setDirectingSkillId(""); setDirectingInput(""); }}>重新开始</Button>
               </Space>
             </div>
           ) : null}

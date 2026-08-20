@@ -10,11 +10,14 @@ import threading
 import time
 import base64
 import hashlib
+import zipfile
 from datetime import datetime
 from io import BytesIO
 from pathlib import Path
+from urllib.parse import quote
 
 from fastapi import APIRouter, Depends, File, Header, HTTPException, UploadFile
+from fastapi.responses import StreamingResponse
 from PIL import Image
 from sqlalchemy.orm import Session
 
@@ -23,7 +26,7 @@ from ..models import Document, Job, Project
 from ..services.storage import asset_disk_path, project_data_dir, safe_file_path
 from ..services.asset_library import project_series_id, save_assets_to_series_library
 from ..services.operation_logs import add_operation_log
-from ..validators import ALLOWED_AUDIO_EXTENSIONS, ALLOWED_IMAGE_EXTENSIONS
+from ..validators import ALLOWED_AUDIO_EXTENSIONS, ALLOWED_IMAGE_EXTENSIONS, safe_name
 
 logger = logging.getLogger(__name__)
 
@@ -307,6 +310,62 @@ def _normalize_voice_preview_text(text: str) -> str:
 def list_assets(pid: str, db: Session = Depends(get_db)):
     data, _ = _get_episode_data(pid, db)
     return data.get("assets", [])
+
+
+@router.get("/api/projects/{pid}/assets/download-final")
+def download_final_asset_versions(pid: str, db: Session = Depends(get_db)):
+    """下载每张资产当前选定的最终版本，并按类型归档到 ZIP。"""
+    data, _ = _get_episode_data(pid, db)
+    folder_by_type = {
+        "location": "场景",
+        "character": "角色",
+        "prop": "道具",
+        "vehicle": "道具",
+        "sound": "声音",
+    }
+    archive_buffer = BytesIO()
+    used_names: set[str] = set()
+    included = 0
+
+    # 图片、音频通常已是压缩格式；使用存储模式可避免大批量导出时长时间占用服务。
+    with zipfile.ZipFile(archive_buffer, "w", compression=zipfile.ZIP_STORED) as archive:
+        for asset in data.get("assets", []):
+            raw_path = str(asset.get("path") or "").strip()
+            if not raw_path or raw_path.startswith(("http://", "https://", "data:")):
+                continue
+
+            source_pid = pid
+            relative_path = raw_path
+            if raw_path.startswith("/files/"):
+                parts = raw_path[len("/files/"):].split("/", 1)
+                if len(parts) != 2:
+                    continue
+                source_pid, relative_path = parts
+
+            source_file = safe_file_path(source_pid, relative_path)
+            if not source_file:
+                continue
+
+            folder = folder_by_type.get(str(asset.get("type") or ""), "其他")
+            extension = source_file.suffix.lower()
+            base_name = safe_name(str(asset.get("name") or asset.get("id") or "资产"))
+            archive_name = f"{folder}/{base_name}{extension}"
+            suffix = 2
+            while archive_name.casefold() in used_names:
+                archive_name = f"{folder}/{base_name} ({suffix}){extension}"
+                suffix += 1
+            used_names.add(archive_name.casefold())
+            archive.write(source_file, archive_name)
+            included += 1
+
+    if not included:
+        raise HTTPException(400, "没有可下载的最终版本资产")
+
+    archive_buffer.seek(0)
+    zip_name = safe_name(str(data.get("episode", {}).get("title") or "资产最终版本"))
+    encoded_name = quote(f"{zip_name}-最终版本.zip")
+    headers = {"Content-Disposition": f"attachment; filename=assets-final.zip; filename*=UTF-8''{encoded_name}"}
+    return StreamingResponse(archive_buffer, media_type="application/zip", headers=headers)
 
 
 @router.post("/api/projects/{pid}/assets/{aid}/file")

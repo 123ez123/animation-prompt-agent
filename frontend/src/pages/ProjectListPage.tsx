@@ -431,17 +431,12 @@ export default function ProjectListPage() {
             </div>
 
             <div className="project-card-body">
-              <Typography.Text
-                strong
-                title={p.name}
-                ellipsis={{ tooltip: p.name }}
-                className="project-card-title"
-              >
-                  {p.name}
-              </Typography.Text>
-              <Typography.Text className="project-card-description" ellipsis title={p.visual_style || "未设置美术风格"}>
+              <div className="project-card-title" title={p.name}>
+                {p.name}
+              </div>
+              <div className="project-card-description" title={p.visual_style || "未设置美术风格"}>
                 {p.visual_style || "未设置美术风格"}
-              </Typography.Text>
+              </div>
               <div className="project-card-meta">
                 <span>更新于 {formatDate(p.created_at)}</span>
                 <Space size={4}>

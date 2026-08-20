@@ -34,3 +34,16 @@ def test_director_autosave_does_not_clear_edits_made_in_flight() -> None:
     assert "editRevisionRef.current !== revisionAtStart" in page
     assert "saveInFlightRef.current" in page
     assert "segDirectorMapRef.current" in page
+
+
+def test_director_page_opens_the_assistant_for_segment_statements_only() -> None:
+    page = read("frontend/src/pages/DirectorStatementPage.tsx")
+    drawer = read("frontend/src/components/agent/AgentDrawer.tsx")
+    store = read("frontend/src/store/projectStore.ts")
+
+    assert "AI 帮我写分段阐述" in page
+    assert "整集导演总阐述（导演手写）" in page
+    assert "openDirectingAssistant" in page
+    assert "directingAssistantRequest" in store
+    assert 'setActiveMode("directing")' in drawer
+    assert "不会修改整集导演总阐述" in drawer

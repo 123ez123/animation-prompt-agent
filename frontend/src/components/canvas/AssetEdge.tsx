@@ -19,7 +19,6 @@ function AssetEdge({
   sourcePosition,
   targetPosition,
   selected,
-  markerEnd,
   data,
 }: EdgeProps) {
   const highlighted = Boolean(data?.highlighted);
@@ -41,14 +40,12 @@ function AssetEdge({
         id={id}
         path={edgePath}
         style={{
-          stroke: "#a78bfa",
-          strokeWidth: selected || highlighted ? 2.8 : 1.2,
-          strokeDasharray: "6 4",
-          opacity: dimmed ? 0.16 : selected || highlighted ? 1 : 0.55,
-          filter: highlighted ? "drop-shadow(0 0 5px rgba(196,181,253,0.85))" : undefined,
-          transition: "stroke-width 0.15s, opacity 0.15s",
+          stroke: selected || highlighted ? "#aab5c6" : "#596273",
+          strokeWidth: selected || highlighted ? 2 : 1.25,
+          strokeDasharray: "none",
+          animation: "none",
+          opacity: dimmed ? 0.16 : selected || highlighted ? 1 : 0.6,
         }}
-        markerEnd={markerEnd}
       />
       {showLabel && (
         <EdgeLabelRenderer>

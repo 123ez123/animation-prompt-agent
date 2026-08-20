@@ -13,6 +13,7 @@ from backend.app.routers.ai import (
     _build_directing_reference_message,
     _directing_asset_errors,
     _normalize_directing_discussion,
+    _run_director_statement_generation,
     _run_prompt_generation,
 )
 from backend.app.routers.settings import list_video_prompt_skills, load_video_prompt_skill
@@ -76,6 +77,14 @@ def test_video_prompt_stage_no_longer_applies_directing_skill() -> None:
     source = inspect.getsource(_run_prompt_generation)
     assert "compose_prompt_skill" not in source
     assert "导演方法只参与“导演讨论 → 导演阐述”阶段" in source
+
+
+def test_ai_directing_generation_only_writes_segment_statements() -> None:
+    source = inspect.getsource(_run_director_statement_generation)
+
+    assert 'segment["director_description"]' in source
+    assert 'segment["director_fields"]' in source
+    assert 'episode_data["episode"]["director_overview"]' not in source
 
 
 def test_directing_discussion_is_normalized_for_structured_display() -> None:

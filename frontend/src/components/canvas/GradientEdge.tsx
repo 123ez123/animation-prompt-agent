@@ -32,36 +32,18 @@ function GradientEdge({
     targetPosition,
   });
 
-  // Shifted paths for glow layers
   return (
     <>
-      {/* ── SVG defs ── */}
-      <defs>
-        <linearGradient
-          id={`edge-grad-${id}`}
-          gradientUnits="userSpaceOnUse"
-          x1={sourceX}
-          y1={sourceY}
-          x2={targetX}
-          y2={targetY}
-        >
-          <stop offset="0%" stopColor="#22d3ee" />
-          <stop offset="50%" stopColor="#a78bfa" />
-          <stop offset="100%" stopColor="#60a5fa" />
-        </linearGradient>
-      </defs>
-
-      {/* ── Outer glow ── */}
-      {/* ── Core edge ── */}
       <BaseEdge
         id={id}
         path={edgePath}
         style={{
           ...style,
-          stroke: `url(#edge-grad-${id})`,
-          strokeWidth: selected || highlighted ? 3 : 1.8,
+          stroke: selected || highlighted ? "#b9c6d8" : "#667084",
+          strokeWidth: selected || highlighted ? 2.2 : 1.5,
+          strokeDasharray: "none",
+          animation: "none",
           opacity: dimmed ? 0.16 : 1,
-          transition: "stroke-width 0.15s, opacity 0.15s",
         }}
         markerEnd={markerEnd}
       />

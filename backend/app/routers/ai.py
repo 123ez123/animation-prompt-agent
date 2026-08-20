@@ -1223,6 +1223,14 @@ async def start_directing_session(pid: str, body: dict, db: Session = Depends(ge
         raise HTTPException(400, {"message": "请先补齐关联视觉资产，再开始导演讨论", "missing_assets": errors})
 
     skill_id = str(body.get("style_skill_id", "")).strip()
+    if not skill_id:
+        raise HTTPException(400, "请先选择导演 Skill，再开始导演讨论")
+    from ..routers.settings import get_directing_skill
+    selected_skill = get_directing_skill(skill_id)
+    if not selected_skill:
+        raise HTTPException(400, "所选导演 Skill 不存在，请重新选择")
+    if not str(selected_skill.get("content", "")).strip():
+        raise HTTPException(400, "所选导演 Skill 内容为空，请先在设置中完善")
     user_note = str(body.get("message", "")).strip()[:2000]
     conversation = []
     if user_note:

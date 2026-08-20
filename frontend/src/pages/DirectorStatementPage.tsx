@@ -1,14 +1,17 @@
 import { useCallback, useEffect, useRef, useState } from "react";
 import { useParams } from "react-router-dom";
 import { App, Button, Card, Empty, Space, Spin, Tag, Typography } from "antd";
-import { CheckCircleOutlined, EditOutlined } from "@ant-design/icons";
+import { CheckCircleOutlined, EditOutlined, RobotOutlined } from "@ant-design/icons";
 import { getDocument, getProject, saveDocument } from "../api/client";
 import PageHeader from "../components/layout/PageHeader";
 import ExpandableTextArea from "../components/common/ExpandableTextArea";
+import { useProjectStore } from "../store/projectStore";
 
 export default function DirectorStatementPage() {
   const { pid } = useParams<{ pid: string }>();
   const { message } = App.useApp();
+  const openDirectingAssistant = useProjectStore((s) => s.openDirectingAssistant);
+  const setAgentOpen = useProjectStore((s) => s.setAgentOpen);
   const [project, setProject] = useState<any>(null);
   const [episodeData, setEpisodeData] = useState<any>(null);
   const [docVersion, setDocVersion] = useState(0);
@@ -53,7 +56,11 @@ export default function DirectorStatementPage() {
     }
   }, [message, pid]);
 
-  useEffect(() => { load(); }, [load]);
+  useEffect(() => {
+    // 页面切换不能继承上一个页面残留的助手打开状态；仅由“AI 帮我写”按钮主动唤起。
+    setAgentOpen(false);
+    load();
+  }, [load, setAgentOpen]);
 
   const handleSave = async (silent = false) => {
     if (!pid || !episodeData || saveInFlightRef.current) return;
@@ -122,7 +129,7 @@ export default function DirectorStatementPage() {
       />
 
       <Card
-        title="整集导演总阐述"
+        title="整集导演总阐述（导演手写）"
         style={{ marginBottom: 14, border: "1px solid var(--border-default)", background: "var(--bg-card)" }}
       >
         <ExpandableTextArea
@@ -139,12 +146,26 @@ export default function DirectorStatementPage() {
           placeholder="整集导演总阐述（可编辑，保存后 AI 会按最新执行）..."
           style={{ fontSize: 14, lineHeight: 1.8 }}
         />
+        <Typography.Text type="secondary" style={{ display: "block", marginTop: 8, fontSize: 12 }}>
+          整集总阐述由导演自行填写；AI 只会协助生成下方各分段的执行阐述，不会覆盖此处。
+        </Typography.Text>
       </Card>
 
       {segments.length === 0 ? (
         <Empty description="暂无分段数据，请先完成剧本分析" style={{ marginTop: 40 }} />
       ) : (
-        segments.map((segment: any) => (
+        <>
+          <Card
+            size="small"
+            title="分段导演阐述"
+            extra={<Button type="primary" icon={<RobotOutlined />} onClick={openDirectingAssistant}>AI 帮我写分段阐述</Button>}
+            style={{ marginBottom: 8, border: "1px solid var(--border-default)", background: "var(--bg-card)" }}
+          >
+            <Typography.Text type="secondary">
+              AI 会先在导演助手中阅读剧本和资产、与你确认创作方向；确认后只回填每个分段的四项执行阐述，已手动编辑的分段会保留。
+            </Typography.Text>
+          </Card>
+          {segments.map((segment: any) => (
           <Card
             key={segment.segment_id}
             size="small"
@@ -205,7 +226,8 @@ export default function DirectorStatementPage() {
               </div>
             </div>
           </Card>
-        ))
+          ))}
+        </>
       )}
     </div>
   );

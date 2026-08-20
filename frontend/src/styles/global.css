@@ -422,6 +422,15 @@ html, body, #root {
   padding: 12px !important;
 }
 
+.asset-card-essential {
+  display: block;
+  min-height: 20px;
+  margin-bottom: 8px;
+  color: var(--text-muted) !important;
+  font-size: 11px;
+  line-height: 20px;
+}
+
 .asset-card-primary-action {
   width: 100%;
   justify-content: center;
@@ -998,20 +1007,28 @@ html, body, #root {
 }
 
 .project-card-title {
-  display: block;
+  display: -webkit-box;
+  height: 36px;
   color: var(--text-primary);
   font-size: 13px;
+  font-weight: 600;
   line-height: 1.4;
-  min-height: 36px;
   margin-bottom: 3px;
+  overflow: hidden;
+  -webkit-box-orient: vertical;
+  -webkit-line-clamp: 2;
 }
 
 .project-card-description {
   display: block;
-  min-height: 20px;
+  height: 20px;
   margin-bottom: 10px;
   color: var(--text-secondary) !important;
   font-size: 11px;
+  line-height: 20px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
 }
 
 .project-card-meta {
@@ -1021,6 +1038,7 @@ html, body, #root {
   gap: 8px;
   color: var(--text-muted);
   font-size: 11px;
+  min-height: 34px;
 }
 
 @media (max-width: 720px) {
@@ -1357,7 +1375,7 @@ html, body, #root {
 }
 
 .react-flow__edge-path {
-  stroke: rgba(238, 238, 238, 0.78) !important;
+  stroke: #667084;
 }
 
 /* 复杂画布拖动时降级为普通细线：保留关系可见，同时避免渐变/滤镜带来的重绘压力。 */

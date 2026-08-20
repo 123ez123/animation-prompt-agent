@@ -304,16 +304,6 @@ function dagreLayout(
       },
     });
 
-    edges.push({
-      id: `ve-${f.segmentId}`,
-      source: f.segmentId,
-      target: `video-${f.segmentId}`,
-      type: "gradient",
-      animated: false,
-      style: { stroke: "#e8e8e8", strokeWidth: 2 },
-      markerEnd: { type: MarkerType.ArrowClosed, color: "#e8e8e8", width: 10, height: 10 },
-    });
-
     const assets = segAssets.get(f.segmentId) || [];
     assets.forEach((a) => {
       if (a.kind !== "sound") {
@@ -344,18 +334,6 @@ function dagreLayout(
           height: 14,
         },
       });
-    });
-  }
-
-  for (let i = 0; i < frames.length - 1; i++) {
-    edges.push({
-      id: `e-${frames[i].segmentId}-${frames[i + 1].segmentId}`,
-      source: frames[i].segmentId,
-      target: frames[i + 1].segmentId,
-      type: "gradient",
-      animated: false,
-      style: { stroke: "#1a2232", strokeWidth: 1, strokeDasharray: "4 6" },
-      markerEnd: { type: MarkerType.ArrowClosed, color: "#1a2232", width: 10, height: 10 },
     });
   }
 
@@ -523,38 +501,38 @@ function arrangeNodesInProductionColumns(nodes: Node[]): Node[] {
   });
 }
 
-function edgeReferenceLabel(edge: Edge, nodes: Node[], edges: Edge[]): string {
-  const source = nodes.find((n) => n.id === edge.source);
-  const target = nodes.find((n) => n.id === edge.target);
-  if (!source || !target) return "";
-
-  if (edge.type === "assetEdge") {
-    const incoming = edges
-      .filter((e) => e.target === edge.target && e.type === "assetEdge")
-      .map((e) => nodes.find((n) => n.id === e.source))
-      .filter(Boolean) as Node[];
-    const visualIncoming = incoming.filter((n) => !((n.data as any)?.kind === "sound"));
-    const audioIncoming = incoming.filter((n) => (n.data as any)?.kind === "sound");
-    if ((source.data as any)?.kind === "sound") {
-      const idx = Math.max(0, audioIncoming.findIndex((n) => n.id === source.id)) + 1;
-      return `@voice${idx}`;
-    }
-    const idx = Math.max(0, visualIncoming.findIndex((n) => n.id === source.id)) + 1;
-    return target.type === "videoNode" ? `@image${idx}` : `@图${idx}`;
-  }
-
-  if (source.type === "storyboardNode" && target.type === "videoNode") return "构图";
-  if (source.type === "storyboardNode" && target.type === "storyboardNode") return "下一段";
-  return "";
-}
-
 function enrichEdgesWithReferenceLabels(edges: Edge[], nodes: Node[]): Edge[] {
+  const nodeById = new Map(nodes.map((node) => [node.id, node]));
+  const incomingAssetSources = new Map<string, Node[]>();
+  for (const edge of edges) {
+    if (edge.type !== "assetEdge") continue;
+    const source = nodeById.get(edge.source);
+    if (!source) continue;
+    const incoming = incomingAssetSources.get(edge.target) || [];
+    incoming.push(source);
+    incomingAssetSources.set(edge.target, incoming);
+  }
   const selectedNodeIds = new Set(nodes.filter((node) => node.selected).map((node) => node.id));
   return edges.map((edge) => {
-    const label = edgeReferenceLabel(edge, nodes, edges);
+    const source = nodeById.get(edge.source);
+    const target = nodeById.get(edge.target);
+    let label = "";
+    if (source && target && edge.type === "assetEdge") {
+      const incoming = incomingAssetSources.get(edge.target) || [];
+      const sameKind = incoming.filter((node) => Boolean((node.data as any)?.kind === "sound") === Boolean((source.data as any)?.kind === "sound"));
+      const idx = Math.max(0, sameKind.findIndex((node) => node.id === source.id)) + 1;
+      label = (source.data as any)?.kind === "sound" ? `@voice${idx}` : target.type === "videoNode" ? `@image${idx}` : `@图${idx}`;
+    } else if (source?.type === "storyboardNode" && target?.type === "videoNode") {
+      label = "构图";
+    } else if (source?.type === "storyboardNode" && target?.type === "storyboardNode") {
+      label = "下一段";
+    }
     const highlighted = selectedNodeIds.has(edge.source) || selectedNodeIds.has(edge.target);
     return {
       ...edge,
+      // 旧画布里缺失 animated 字段的边会被 React Flow 视为动画边。
+      // 这里只影响绘制副本，不改动保存的原始关系数据。
+      animated: false,
       data: {
         ...(edge.data || {}),
         ...(label ? { label } : {}),
@@ -3011,6 +2989,7 @@ export default function StoryboardCanvasPage() {
 
       let nodesToSet: Node[];
       let edgesToSet: Edge[];
+      let removedNonDataFlowEdges = false;
 
       if (hasSavedPositions && sbData.nodes?.length) {
         const existingIds = new Set(sbData.nodes.map((n: any) => n.id));
@@ -3170,7 +3149,8 @@ export default function StoryboardCanvasPage() {
             }
           }
         }
-        // Restore saved edges, add missing segment + asset edges
+        // 图片节点之间、图片到视频的线只表达顺序，不传递生成数据。
+        // 加载旧画布时一并移除，并保持资产引用线不变。
         edgesToSet = (sbData.edges || [])
           .map((e: any) => ({
             id: e.id,
@@ -3187,31 +3167,13 @@ export default function StoryboardCanvasPage() {
           .filter((e: Edge) => {
             const source = nodesToSet.find((n) => n.id === e.source);
             const target = nodesToSet.find((n) => n.id === e.target);
+            const isNonDataFlowEdge = source?.type === "storyboardNode" &&
+              (target?.type === "storyboardNode" || target?.type === "videoNode");
+            if (isNonDataFlowEdge) removedNonDataFlowEdges = true;
+            if (isNonDataFlowEdge) return false;
             return canConnectNodes(source, target);
           });
         // Add missing segment→segment edges
-        const segNodes = nodesToSet.filter((n) => n.type === "storyboardNode");
-        if (segNodes.length > 1) {
-          const existingSegEdges = new Set(
-            edgesToSet
-              .filter((e) => e.type !== "assetEdge")
-              .map((e) => `${e.source}->${e.target}`),
-          );
-          for (let i = 0; i < segNodes.length - 1; i++) {
-            const key = `${segNodes[i].id}->${segNodes[i + 1].id}`;
-            if (!existingSegEdges.has(key)) {
-              edgesToSet.push({
-                id: `e-${segNodes[i].id}-${segNodes[i + 1].id}`,
-                source: segNodes[i].id,
-                target: segNodes[i + 1].id,
-                type: "gradient",
-                animated: false,
-                style: { stroke: "#1a2232", strokeWidth: 1, strokeDasharray: "4 6" },
-                markerEnd: { type: MarkerType.ArrowClosed, color: "#1a2232", width: 10, height: 10 },
-              });
-            }
-          }
-        }
         // Add missing asset→segment edges
         const existingAssetEdges = new Set(
           edgesToSet
@@ -3249,19 +3211,6 @@ export default function StoryboardCanvasPage() {
           );
           if (!segNode) continue;
           // segment → video
-          const segVideoKey = `${segNode.id}->${vn.id}`;
-          if (!existingEdgeKeys.has(segVideoKey)) {
-            existingEdgeKeys.add(segVideoKey);
-            edgesToSet.push({
-              id: `ve-${segNode.id}-${vn.id}`,
-              source: segNode.id,
-              target: vn.id,
-              type: "gradient",
-              animated: false,
-              style: { stroke: "#70a7ff", strokeWidth: 2 },
-              markerEnd: { type: MarkerType.ArrowClosed, color: "#70a7ff", width: 10, height: 10 },
-            });
-          }
           // asset → video
           const segAssetsList = segAssets.get(segNode.id) || segAssets.get(segId) || [];
           for (const a of segAssetsList) {
@@ -3300,6 +3249,9 @@ export default function StoryboardCanvasPage() {
       });
       setCanvasNodes(nodesToSet);
       setCanvasEdges(edgesToSet);
+      if (removedNonDataFlowEdges) {
+        void saveStoryboard(pid, { nodes: nodesToSet, edges: edgesToSet }, { silent: true });
+      }
       setNodesVersion((v) => v + 1); // sync InnerCanvas on initial load
 
       // ── Resume any in-progress render jobs ──

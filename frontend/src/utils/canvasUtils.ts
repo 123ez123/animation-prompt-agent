@@ -410,7 +410,8 @@ export function canConnectNodes(sourceNode: Node | undefined, targetNode: Node |
     return targetNode.type === "storyboardNode" || targetNode.type === "videoNode";
   }
   if (sourceNode.type === "storyboardNode") {
-    return targetNode.type === "storyboardNode" || targetNode.type === "videoNode";
+    // 图片节点之间、图片到视频的线只表达顺序，不是生成数据引用。
+    return false;
   }
   if (sourceNode.type === "exportImageNode") {
     return targetNode.type === "storyboardNode" || targetNode.type === "videoNode";

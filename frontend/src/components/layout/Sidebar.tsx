@@ -394,15 +394,18 @@ export default function Sidebar({ collapsed, setCollapsed }: SidebarProps) {
         <Space direction="vertical" size={6} style={{ width: "100%" }}>
           <Tooltip title="项目主页" placement="right">
             <Button
+              className="sidebar-home-primary"
               aria-label="项目主页"
               icon={<HomeOutlined />}
-              type={currentPage === "home" ? "primary" : "text"}
+              type="primary"
               onClick={() => navigate("/")}
               block
               style={{
-                width: collapsed ? 40 : "100%",
+                width: collapsed ? 44 : "100%",
+                height: collapsed ? 44 : 42,
                 justifyContent: collapsed ? "center" : "flex-start",
-                color: currentPage === "home" ? undefined : "var(--color-primary)",
+                fontSize: 14,
+                fontWeight: 650,
               }}
             >{collapsed ? null : "项目主页"}</Button>
           </Tooltip>
@@ -413,7 +416,7 @@ export default function Sidebar({ collapsed, setCollapsed }: SidebarProps) {
               icon={<PlusOutlined />}
               onClick={() => navigate("/projects/new")}
               block
-              style={{ width: collapsed ? 40 : "100%", justifyContent: collapsed ? "center" : "flex-start", color: "var(--color-primary)" }}
+              style={{ width: collapsed ? 40 : "100%", height: 34, justifyContent: collapsed ? "center" : "flex-start", color: "var(--text-primary)", fontWeight: 500 }}
             >{collapsed ? null : "新建项目"}</Button>
           </Tooltip>
         </Space>

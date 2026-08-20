@@ -17,6 +17,7 @@ import {
   Popconfirm,
   Divider,
   Select,
+  Switch,
 } from "antd";
 import { AppstoreOutlined, AudioOutlined, DeleteOutlined, DownloadOutlined, EditOutlined, FullscreenOutlined, HistoryOutlined, InboxOutlined, CheckCircleOutlined, CloseCircleOutlined, MoreOutlined, RobotOutlined, ArrowLeftOutlined, ArrowRightOutlined } from "@ant-design/icons";
 import type { MenuProps } from "antd";
@@ -38,6 +39,7 @@ import {
   createStateAsset,
   createAsset,
   batchGenerateAssets,
+  downloadFinalAssetVersions,
 } from "../api/client";
 import { resolveUrl } from "../api/utils";
 import PageHeader from "../components/layout/PageHeader";
@@ -161,8 +163,10 @@ export default function AssetManagementPage() {
   const [assets, setAssets] = useState<AssetItem[]>([]);
   const [assetTypeFilter, setAssetTypeFilter] = useState<string>("all");
   const [assetStateFilter, setAssetStateFilter] = useState<string>("all");
+  const [showAssetDetails, setShowAssetDetails] = useState(() => localStorage.getItem("asset-card-show-details") === "true");
   const [loading, setLoading] = useState(true);
   const [saving, setSaving] = useState(false);
+  const [downloadingFinalAssets, setDownloadingFinalAssets] = useState(false);
   const [isDirty, setIsDirty] = useState(false);
 
   const load = useCallback(async () => {
@@ -602,6 +606,27 @@ export default function AssetManagementPage() {
     }
   };
 
+  const handleDownloadFinalAssets = async () => {
+    if (!pid) return;
+    setDownloadingFinalAssets(true);
+    try {
+      const archive = await downloadFinalAssetVersions(pid);
+      const objectUrl = URL.createObjectURL(archive);
+      const link = document.createElement("a");
+      link.href = objectUrl;
+      link.download = `${project?.name || "资产"}-最终版本.zip`;
+      document.body.appendChild(link);
+      link.click();
+      link.remove();
+      URL.revokeObjectURL(objectUrl);
+      message.success("已开始下载资产最终版本压缩包");
+    } catch (e) {
+      message.error(getApiErrorMessage(e) || "资产最终版本下载失败");
+    } finally {
+      setDownloadingFinalAssets(false);
+    }
+  };
+
   const handleBatchGenerate = async () => {
     if (!pid) return;
     setBatchGenerating(true);
@@ -774,7 +799,7 @@ export default function AssetManagementPage() {
         <Card
           key={asset.id}
           size="small"
-          className={`asset-card card-lift card-accent ${asset.type}`}
+          className={`asset-card card-lift card-accent ${asset.type} ${showAssetDetails ? "asset-details-visible" : "asset-details-hidden"}`}
           title={
             <Space size={6}>
               <span className="status-dot" style={{
@@ -818,54 +843,45 @@ export default function AssetManagementPage() {
             size="small"
             style={{ marginBottom: 8 }}
           />
-          <Typography.Paragraph
-            style={{ color: "var(--text-muted)", marginBottom: 8, fontSize: 11 }}
-            ellipsis={{ rows: 3 }}
-          >
-            {isStateAsset ? (
-              <>
-                <span>基于 {asset.base_asset_id}{baseAsset?.name ? ` · ${baseAsset.name}` : ""}</span>
-                <br />
-                <span>{asset.state_changes || asset.notes || "暂无状态变化说明"}</span>
-              </>
-            ) : isSoundAsset ? (
-              <>
-                <span>绑定角色 {asset.character_asset_id || "未绑定"}{linkedCharacter?.name ? ` · ${linkedCharacter.name}` : ""}</span>
-                <br />
-                <span>{asset.voice_profile || asset.notes || "暂无音色描述"}</span>
-                {asset.sample_text && (
-                  <>
-                    <br />
-                    <span>试音句：{asset.sample_text}</span>
-                  </>
-                )}
-                {(asset.source_app || asset.provider) && (
-                  <>
-                    <br />
-                    <span>来源：{SOURCE_LABELS[asset.source_app || asset.provider || ""] || asset.source_app || asset.provider}</span>
-                  </>
-                )}
-                {asset.provider_voice_id && (
-                  <>
-                    <br />
-                    <span>voice_id：{asset.provider_voice_id}</span>
-                  </>
-                )}
-              </>
-            ) : (
-              <>
-                {isReusedAsset && (
-                  <>
-                    <span>
-                      复用来源 {asset.source_episode_id || "历史集"}{asset.reused_from_project_id ? ` · ${asset.reused_from_project_id}` : ""}
-                    </span>
-                    <br />
-                  </>
-                )}
-                <span>{asset.notes || "暂无备注"}</span>
-              </>
-            )}
-          </Typography.Paragraph>
+          {showAssetDetails ? (
+            <Typography.Paragraph
+              style={{ color: "var(--text-muted)", marginBottom: 8, fontSize: 11 }}
+              ellipsis={{ rows: 3 }}
+            >
+              {isStateAsset ? (
+                <>
+                  <span>基于 {asset.base_asset_id}{baseAsset?.name ? ` · ${baseAsset.name}` : ""}</span>
+                  <br />
+                  <span>{asset.state_changes || asset.notes || "暂无状态变化说明"}</span>
+                </>
+              ) : isSoundAsset ? (
+                <>
+                  <span>绑定角色 {asset.character_asset_id || "未绑定"}{linkedCharacter?.name ? ` · ${linkedCharacter.name}` : ""}</span>
+                  <br />
+                  <span>{asset.voice_profile || asset.notes || "暂无音色描述"}</span>
+                  {asset.sample_text && <><br /><span>试音句：{asset.sample_text}</span></>}
+                  {(asset.source_app || asset.provider) && <><br /><span>来源：{SOURCE_LABELS[asset.source_app || asset.provider || ""] || asset.source_app || asset.provider}</span></>}
+                  {asset.provider_voice_id && <><br /><span>voice_id：{asset.provider_voice_id}</span></>}
+                </>
+              ) : (
+                <>
+                  {isReusedAsset && <><span>复用来源 {asset.source_episode_id || "历史集"}{asset.reused_from_project_id ? ` · ${asset.reused_from_project_id}` : ""}</span><br /></>}
+                  <span>{asset.notes || "暂无备注"}</span>
+                </>
+              )}
+            </Typography.Paragraph>
+          ) : (isStateAsset || isSoundAsset) ? (
+            <Typography.Text
+              className="asset-card-essential"
+              ellipsis={{ tooltip: isStateAsset
+                ? `状态资产 · 基于 ${asset.base_asset_id || "未指定"}${baseAsset?.name ? ` · ${baseAsset.name}` : ""}`
+                : `绑定角色 ${asset.character_asset_id || "未绑定"}${linkedCharacter?.name ? ` · ${linkedCharacter.name}` : ""}` }}
+            >
+              {isStateAsset
+                ? `状态资产 · 基于 ${asset.base_asset_id || "未指定"}${baseAsset?.name ? ` · ${baseAsset.name}` : ""}`
+                : `绑定角色 ${asset.character_asset_id || "未绑定"}${linkedCharacter?.name ? ` · ${linkedCharacter.name}` : ""}`}
+            </Typography.Text>
+          ) : null}
 
           {/* Image / upload area */}
           <div style={{
@@ -1127,6 +1143,9 @@ export default function AssetManagementPage() {
         breadcrumb={[{ label: "项目列表", path: "/" }, { label: project?.name }]}
         extra={
           <Space>
+            <Button icon={<DownloadOutlined />} onClick={handleDownloadFinalAssets} loading={downloadingFinalAssets}>
+              下载最终版本
+            </Button>
             <Button icon={<RobotOutlined />} onClick={handleBatchGenerate} loading={batchGenerating}>
               批量生成
             </Button>
@@ -1148,6 +1167,18 @@ export default function AssetManagementPage() {
           { value: "pending", label: "待生成 / 生成中" }, { value: "variant", label: "仅看变体" },
         ]} />
         <Typography.Text type="secondary">显示 {displayAssets.length} 项</Typography.Text>
+        <Divider type="vertical" style={{ marginInline: 2 }} />
+        <Space size={7}>
+          <Switch
+            size="small"
+            checked={showAssetDetails}
+            onChange={(checked) => {
+              setShowAssetDetails(checked);
+              localStorage.setItem("asset-card-show-details", String(checked));
+            }}
+          />
+          <Typography.Text type="secondary">显示详情</Typography.Text>
+        </Space>
       </Space>}
 
       {assets.length === 0

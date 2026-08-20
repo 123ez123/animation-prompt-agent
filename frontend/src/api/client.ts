@@ -104,6 +104,8 @@ export const deletePromptCard = (pid: string, segmentId: string) =>
 // ── 资产 ──
 export const listAssets = (pid: string) =>
   api.get(`/projects/${pid}/assets`).then((r) => r.data);
+export const downloadFinalAssetVersions = (pid: string) =>
+  api.get(`/projects/${pid}/assets/download-final`, { responseType: "blob" }).then((r) => r.data as Blob);
 export const uploadAssetImage = (pid: string, aid: string, file: File) => {
   const fd = new FormData();
   fd.append("file", file);

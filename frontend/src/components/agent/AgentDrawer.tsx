@@ -10,6 +10,7 @@ import {
 } from "../../api/client";
 import { useQueryClient } from "@tanstack/react-query";
 import { useJobStore } from "../../store/jobStore";
+import { useProjectTaskStatus } from "../../hooks/useProjectTaskStatus";
 
 interface ChatMsg {
   role: string;
@@ -37,9 +38,9 @@ export default function AgentDrawer({ pid }: { pid: string }) {
   const handledDirectingRequestRef = useRef(0);
   const queryClient = useQueryClient();
   const navigate = useNavigate();
-  const activeJob = useJobStore((s) => s.active);
   const startTracking = useJobStore((s) => s.startTracking);
-  const directingRunning = activeJob.projectId === pid && activeJob.kind === "generate_director_statements" && activeJob.status === "running";
+  const directingTaskStatus = useProjectTaskStatus(pid, ["generate_director_statements"]);
+  const directingRunning = directingTaskStatus.isRunning;
 
   const loadDirectingData = useCallback(async () => {
     const [sessionResult, skills] = await Promise.all([getDirectingSession(pid), listDirectingSkills()]);
@@ -204,6 +205,7 @@ export default function AgentDrawer({ pid }: { pid: string }) {
       const res = await generateDirectorStatements(pid);
       setDirectingSession((current) => current ? { ...current, status: "generating" } : current);
       startTracking(res.job_id, "generate_director_statements", pid);
+      void directingTaskStatus.refresh();
       message.success("已确认方向，正在生成分段导演阐述");
     } catch (error: any) {
       message.error(directingError(error), 6);
@@ -332,8 +334,11 @@ export default function AgentDrawer({ pid }: { pid: string }) {
             {directingRunning && (
               <Alert type="info" showIcon icon={<LoadingOutlined />} message="正在把确认的方向写成分段导演阐述" description="生成完成后，可在“导演阐述”页面逐段修改。" />
             )}
-            {activeJob.projectId === pid && activeJob.kind === "generate_director_statements" && activeJob.status === "success" && (
+            {!directingRunning && directingTaskStatus.latestJob?.status === "success" && (
               <Alert type="success" showIcon icon={<CheckCircleOutlined />} message="分段导演阐述已生成" description="已写入导演阐述页面；手动编辑过的段落会保留。" />
+            )}
+            {!directingRunning && directingTaskStatus.latestJob?.status === "failed" && (
+              <Alert type="error" showIcon message="分段导演阐述生成失败" description={directingTaskStatus.latestJob.error || "未知错误"} />
             )}
           </div>
           {directingSession?.messages?.length ? (

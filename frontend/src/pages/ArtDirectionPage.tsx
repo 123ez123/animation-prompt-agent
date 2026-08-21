@@ -17,6 +17,8 @@ import { deleteArtDirectionCard, deleteArtDirectionVersion, generateArtDirection
 import { resolveUrl } from "../api/utils";
 import PageHeader from "../components/layout/PageHeader";
 import ExpandableTextArea from "../components/common/ExpandableTextArea";
+import { useProjectTaskStatus } from "../hooks/useProjectTaskStatus";
+import { PersistentOperationReceipt, usePersistentOperationReceipt } from "../components/common/PersistentOperationReceipt";
 
 const REF_ASSET_TYPES = ["location", "character", "prop", "vehicle"];
 
@@ -66,6 +68,8 @@ export default function ArtDirectionPage() {
   const [savingSkill, setSavingSkill] = useState(false);
   const [uploadModeScene, setUploadModeScene] = useState("");
   const [uploadingScene, setUploadingScene] = useState("");
+  const taskStatus = useProjectTaskStatus(pid, ["art_direction_image"]);
+  const operationReceipt = usePersistentOperationReceipt(pid, "art-direction");
 
   const pollTimers = useRef<Record<string, ReturnType<typeof setInterval>>>({});
 
@@ -152,12 +156,16 @@ export default function ArtDirectionPage() {
       const res = await saveDocument(pid, "art_direction", { anchors, deleted_scenes: deletedScenes }, docVersion);
       setDocVersion(res.version);
       setIsDirty(false);
-      if (!silent) message.success("已保存");
+      if (!silent) {
+        operationReceipt.recordSuccess("美术定调已保存", "场景设置和当前版本已经写入项目");
+        message.success("已保存");
+      }
     } catch (error: any) {
       if (error?.response?.status === 409) {
         message.warning("定调数据已被修改，请刷新后重试");
         load();
       } else {
+        operationReceipt.recordError("美术定调保存失败", error?.response?.data?.detail || "未知错误");
         message.error("保存失败");
       }
     } finally {
@@ -223,6 +231,7 @@ export default function ArtDirectionPage() {
     try {
       const res = await generateArtDirectionAnchor(pid, scene, prompt);
       pollScene(scene, res.job_id);
+      void taskStatus.refresh();
     } catch (error: any) {
       setGenerating((prev) => ({ ...prev, [scene]: false }));
       message.error(error?.message || "提交定调图生成失败");
@@ -238,9 +247,12 @@ export default function ArtDirectionPage() {
       setDocVersion(result.version);
       setIsDirty(false);
       setUploadModeScene("");
+      operationReceipt.recordSuccess(`场景《${scene}》定调图已上传`, "新版本已经设为最终定调图");
       message.success("已上传为新版本，并设为最终定调图");
     } catch (error: any) {
-      message.error(error?.response?.data?.detail || "上传定调图失败");
+      const detail = error?.response?.data?.detail || "上传定调图失败";
+      operationReceipt.recordError(`场景《${scene}》上传失败`, detail);
+      message.error(detail);
     } finally {
       setUploadingScene("");
     }
@@ -353,7 +365,7 @@ export default function ArtDirectionPage() {
         breadcrumb={[{ label: "项目列表", path: "/" }, { label: project?.name }]}
         extra={
           <Space>
-            <Tooltip title={artDirectionSkills.find((s) => s.id === artDirectionSkillId)?.description || "选择起草美术定调提示词的写法"}>
+            <Tooltip title={artDirectionSkills.find((s) => s.id === artDirectionSkillId)?.description || "选择如何执行具体场景光色与氛围；全片画风继承已发布的全局视觉定调"}>
               <Select
                 value={artDirectionSkillId}
                 onChange={handleArtDirectionSkillChange}
@@ -368,6 +380,26 @@ export default function ArtDirectionPage() {
           </Space>
         }
       />
+
+      <PersistentOperationReceipt receipt={operationReceipt.receipt} onClose={operationReceipt.clear} />
+
+      {taskStatus.isRunning && (
+        <Alert
+          type="info"
+          showIcon
+          style={{ marginBottom: 14 }}
+          message="美术定调图正在生成"
+          description={taskStatus.runningJob?.progress || "离开页面后任务仍会继续；返回时会自动恢复生成动画和结果。"}
+        />
+      )}
+
+      {!taskStatus.isRunning && taskStatus.latestJob?.status === "success" && (
+        <Alert type="success" showIcon style={{ marginBottom: 14 }} message="最近一次美术定调图生成已完成" description="结果已保存到对应场景卡片。" />
+      )}
+
+      {!taskStatus.isRunning && taskStatus.latestJob?.status === "failed" && (
+        <Alert type="error" showIcon style={{ marginBottom: 14 }} message="最近一次美术定调图生成失败" description={taskStatus.latestJob.error || "未知错误"} />
+      )}
 
       {!hasAnyAnchor && (
         <Alert

@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import json
 import re
+import httpx
 from pathlib import Path
 
 from fastapi import APIRouter, Depends, HTTPException
@@ -119,6 +120,9 @@ class AppSettings(BaseModel):
     qwen_api_key: str = ""
     qwen_api_base: str = "https://dashscope.aliyuncs.com/compatible-mode/v1"
     qwen_model: str = "qwen3.8-max"
+    # RunningHub LLM（API Key 复用 image_api_key）
+    runninghub_llm_api_base: str = "https://llm.runninghub.ai/v1"
+    runninghub_llm_model: str = "google/gemini-3.7-flash"
     # Runninghub 图片生成（默认 GPT Image 2.0 经济版）
     image_api_key: str = ""
     image_api_base: str = "https://www.runninghub.ai"
@@ -293,6 +297,7 @@ def _get_service_status() -> dict:
         "minimax_llm_ready": bool(settings.minimax_api_key),
         "vision_ready": vision_client.is_configured,
         "qwen_ready": bool(settings.qwen_api_key),
+        "runninghub_llm_ready": bool(settings.image_api_key),
         "image_ready": image_gen_client.is_configured,
         "voice_ready": voice_design_client.is_configured,
         "ark_video_ready": ark_video_client.is_configured,
@@ -316,6 +321,8 @@ def get_settings() -> AppSettings:
         qwen_api_key=_mask_key(saved.get("qwen_api_key", "") or settings.qwen_api_key),
         qwen_api_base=saved.get("qwen_api_base") or settings.qwen_api_base,
         qwen_model=saved.get("qwen_model") or settings.qwen_model,
+        runninghub_llm_api_base=saved.get("runninghub_llm_api_base") or settings.runninghub_llm_api_base,
+        runninghub_llm_model=saved.get("runninghub_llm_model") or settings.runninghub_llm_model,
         image_api_key=_mask_key(saved.get("image_api_key", "") or settings.image_api_key),
         image_api_base=saved.get("image_api_base") or settings.image_api_base,
         image_endpoint=saved.get("image_endpoint") or settings.image_endpoint,
@@ -341,6 +348,34 @@ def get_service_status():
     return _get_service_status()
 
 
+@router.get("/runninghub-models")
+async def get_runninghub_models():
+    """读取 RunningHub LLM 网关当前可用模型，失败时返回默认模型。"""
+    fallback = [settings.runninghub_llm_model]
+    if not settings.image_api_key:
+        return {"models": fallback, "live": False, "message": "请先配置 RunningHub Enterprise-Shared API Key"}
+
+    url = settings.runninghub_llm_api_base.rstrip("/") + "/models"
+    try:
+        async with httpx.AsyncClient(timeout=httpx.Timeout(20.0, connect=8.0)) as client:
+            response = await client.get(
+                url,
+                headers={"Authorization": f"Bearer {settings.image_api_key}"},
+            )
+            response.raise_for_status()
+            payload = response.json()
+        models = sorted({
+            str(item.get("id", "")).strip()
+            for item in payload.get("data", [])
+            if isinstance(item, dict) and item.get("id")
+        })
+        if settings.runninghub_llm_model not in models:
+            models.insert(0, settings.runninghub_llm_model)
+        return {"models": models or fallback, "live": bool(models), "message": ""}
+    except (httpx.HTTPError, ValueError, TypeError) as exc:
+        return {"models": fallback, "live": False, "message": f"模型列表读取失败：{type(exc).__name__}"}
+
+
 @router.put("")
 def update_settings(body: AppSettings) -> AppSettings:
     """保存设置。脱敏 Key 保留原值。"""
@@ -362,6 +397,8 @@ def update_settings(body: AppSettings) -> AppSettings:
         "qwen_api_key": resolve(body.qwen_api_key, "qwen_api_key", settings.qwen_api_key),
         "qwen_api_base": body.qwen_api_base,
         "qwen_model": body.qwen_model,
+        "runninghub_llm_api_base": body.runninghub_llm_api_base,
+        "runninghub_llm_model": body.runninghub_llm_model,
         "image_api_key": resolve(body.image_api_key, "image_api_key", settings.image_api_key),
         "image_api_base": body.image_api_base,
         "image_endpoint": body.image_endpoint,

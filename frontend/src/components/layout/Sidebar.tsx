@@ -1,6 +1,6 @@
 import { type Dispatch, type SetStateAction, useEffect, useState } from "react";
 import { useNavigate, useParams, useLocation } from "react-router-dom";
-import { Layout, Menu, Button, Typography, Space, Tooltip, Drawer, List, Tag, Spin, Empty, Tabs, Popconfirm, App } from "antd";
+import { Layout, Menu, Button, Typography, Space, Tooltip, Drawer, List, Tag, Spin, Empty, Tabs, Popconfirm, App, Badge } from "antd";
 import type { MenuProps } from "antd";
 import {
   PlusOutlined,
@@ -48,6 +48,7 @@ const KIND_LABELS: Record<string, string> = {
   asset_batch_generate: "批量生成",
   generate_director_statements: "导演阐述生成",
   art_direction_image: "美术定调图生成",
+  global_visual_direction_image: "全局视觉定调图生成",
   music_analyze: "音乐分析",
   music_compose_all: "全剧音乐提示词",
   music_generate: "音乐生成",
@@ -87,6 +88,7 @@ export default function Sidebar({ collapsed, setCollapsed }: SidebarProps) {
   const location = useLocation();
   const [centerOpen, setCenterOpen] = useState(false);
   const [centerTab, setCenterTab] = useState("tasks");
+  const [taskScope, setTaskScope] = useState<"current" | "all">("current");
   const setAgentOpen = useProjectStore((s) => s.setAgentOpen);
   const { message } = App.useApp();
   const { data: currentUser } = useQuery({ queryKey: ["me"], queryFn: getMe, retry: false });
@@ -119,11 +121,24 @@ export default function Sidebar({ collapsed, setCollapsed }: SidebarProps) {
     return () => window.removeEventListener("open-task-center", handler);
   }, []);
 
+  useEffect(() => {
+    setTaskScope(pid ? "current" : "all");
+  }, [pid]);
+
   const { data: projects = [] } = useQuery({
     queryKey: ["projects"],
     queryFn: listProjects,
   });
   const currentProject = pid ? projects.find((p) => p.id === pid) : null;
+
+  const { data: activeJobs = [] } = useQuery<JobItem[]>({
+    queryKey: ["active-jobs-indicator"],
+    queryFn: async () => {
+      const allJobs = await listJobs({ limit: 80 });
+      return allJobs.filter((job) => job.status === "pending" || job.status === "running");
+    },
+    refetchInterval: 2500,
+  });
 
   const { data: operationLogs = [], isLoading: logsLoading } = useQuery<OperationLogItem[]>({
     queryKey: ["operation-logs"],
@@ -140,8 +155,8 @@ export default function Sidebar({ collapsed, setCollapsed }: SidebarProps) {
     isLoading: jobsLoading,
     refetch: refetchJobs,
   } = useQuery<JobItem[]>({
-    queryKey: ["jobs"],
-    queryFn: () => listJobs({ limit: 80 }),
+    queryKey: ["jobs", taskScope, pid],
+    queryFn: () => listJobs({ project_id: taskScope === "current" ? pid : undefined, limit: 80 }),
     enabled: centerOpen,
     refetchInterval: (query) => {
       const list = query.state.data as JobItem[] | undefined;
@@ -184,33 +199,39 @@ export default function Sidebar({ collapsed, setCollapsed }: SidebarProps) {
         onClick: () => navigate(`/projects/${pid}/director`),
       },
       {
+        key: "global-visual-direction",
+        icon: <BgColorsOutlined style={{ color: currentPage === "global-visual-direction" ? undefined : "#c084fc" }} />,
+        label: <span className="workflow-nav-label"><b>03</b>全局视觉定调</span>,
+        onClick: () => navigate(`/projects/${pid}/global-visual-direction`),
+      },
+      {
         key: "assets",
         icon: <AppstoreOutlined style={{ color: currentPage === "assets" ? undefined : "var(--color-character)" }} />,
-        label: <span className="workflow-nav-label"><b>03</b>资产设定</span>,
+        label: <span className="workflow-nav-label"><b>04</b>资产设定</span>,
         onClick: () => navigate(`/projects/${pid}/assets`),
       },
       {
         key: "art-direction",
         icon: <BgColorsOutlined style={{ color: currentPage === "art-direction" ? undefined : "var(--color-warning)" }} />,
-        label: <span className="workflow-nav-label"><b>04</b>美术定调</span>,
+        label: <span className="workflow-nav-label"><b>05</b>美术定调</span>,
         onClick: () => navigate(`/projects/${pid}/art-direction`),
       },
       {
         key: "prompts",
         icon: <BulbOutlined style={{ color: currentPage === "prompts" ? undefined : "var(--color-warning)" }} />,
-        label: <span className="workflow-nav-label"><b>05</b>提示词生成</span>,
+        label: <span className="workflow-nav-label"><b>06</b>提示词生成</span>,
         onClick: () => navigate(`/projects/${pid}/prompts`),
       },
       {
         key: "storyboard",
         icon: <NodeIndexOutlined style={{ color: currentPage === "storyboard" ? undefined : "var(--color-prop)" }} />,
-        label: <span className="workflow-nav-label"><b>06</b>无限画布</span>,
+        label: <span className="workflow-nav-label"><b>07</b>无限画布</span>,
         onClick: () => navigate(`/projects/${pid}/storyboard`),
       },
       {
         key: "music",
         icon: <CustomerServiceOutlined style={{ color: currentPage === "music" ? undefined : "#c084fc" }} />,
-        label: <span className="workflow-nav-label"><b>07</b>AI 音乐</span>,
+        label: <span className="workflow-nav-label"><b>08</b>AI 音乐</span>,
         onClick: () => navigate(`/projects/${pid}/music`),
       },
     );
@@ -224,6 +245,10 @@ export default function Sidebar({ collapsed, setCollapsed }: SidebarProps) {
     <Empty description="暂无任务，去提交一个吧" />
   ) : (
     <>
+      <Space size={4} style={{ marginBottom: 8 }}>
+        {pid && <Button size="small" type={taskScope === "current" ? "primary" : "text"} onClick={() => setTaskScope("current")}>当前项目</Button>}
+        <Button size="small" type={taskScope === "all" ? "primary" : "text"} onClick={() => setTaskScope("all")}>全部项目</Button>
+      </Space>
       <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", margin: "4px 0 12px" }}>
         <Typography.Text type="secondary" style={{ fontSize: 12 }}>
           运行中 {runningCount} · 成功 {successCount} · 失败 {failedCount}
@@ -483,7 +508,7 @@ export default function Sidebar({ collapsed, setCollapsed }: SidebarProps) {
               type="text"
               block
               aria-label="任务中心"
-              icon={<UnorderedListOutlined />}
+              icon={<Badge count={activeJobs.length} size="small" offset={[6, -4]}><UnorderedListOutlined /></Badge>}
               onClick={() => { setCenterTab("tasks"); setCenterOpen(true); }}
               style={{
                 color: "var(--color-primary)",

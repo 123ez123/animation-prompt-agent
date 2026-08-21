@@ -1,6 +1,6 @@
 import { memo, useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { Handle, Position, useReactFlow, type NodeProps } from "@xyflow/react";
-import { Button, Modal, Space, Spin, Tag, Tooltip } from "antd";
+import { Button, Modal, Space, Tag, Tooltip } from "antd";
 import { PictureOutlined, CaretDownOutlined, CaretRightOutlined, DownloadOutlined, EditOutlined, FullscreenOutlined, HistoryOutlined, StarFilled } from "@ant-design/icons";
 import { collectInputImages, type InputImage } from "../../utils/canvasUtils";
 import { canvasPreviewUrl } from "../../api/utils";
@@ -348,13 +348,12 @@ function StoryboardNode({ data, selected, id }: NodeProps) {
         {minimal ? (
           <div style={{ color: "#93a0b2", fontSize: 10 }}>{segmentId}</div>
         ) : isRendering ? (
-          <div style={{ textAlign: "center", padding: 16 }}>
-            <Spin size="default" />
-            <div style={{ fontSize: 11, color: "#f4d59b", marginTop: 8 }}>
-              AI 生成中...
-            </div>
-            <div style={{ fontSize: 10, color: "#546072", marginTop: 4 }}>
-              约 30-90 秒
+          <div className="canvas-generation-stage">
+            {imageUrl && <img className="canvas-generation-backdrop" src={canvasPreviewUrl(imageUrl, 640)} alt="" loading="lazy" decoding="async" />}
+            <div className="canvas-generation-glass canvas-generation-glass-image">
+              <div className="canvas-generation-orbit"><PictureOutlined /></div>
+              <div className="canvas-generation-title">AI 图片生成中...</div>
+              <div className="canvas-generation-subtitle">约 30-90 秒 · 可切换页面</div>
             </div>
           </div>
         ) : imageUrl ? (

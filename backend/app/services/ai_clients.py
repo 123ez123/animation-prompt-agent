@@ -1,4 +1,4 @@
-"""AI 客户端封装 — MiniMax M3 LLM (primary) + Qwen/DeepSeek/Kimi (fallback) + Runninghub 图片生成。"""
+"""AI 客户端封装 — RunningHub LLM (primary) + MiniMax/Qwen/DeepSeek/Kimi (fallback)。"""
 
 from __future__ import annotations
 
@@ -20,7 +20,7 @@ logger = logging.getLogger(__name__)
 
 
 class LLMClient:
-    """MiniMax M3 LLM (primary) + Qwen/DeepSeek/Kimi (fallback) — OpenAI 兼容 API。
+    """RunningHub LLM (primary) + MiniMax/Qwen/DeepSeek/Kimi (fallback) — OpenAI 兼容 API。
 
     调用 chat() 时优先使用 MiniMax M3，若失败则自动降级到 Qwen/DeepSeek/Kimi。
     """
@@ -30,11 +30,13 @@ class LLMClient:
         self._fallback_client: AsyncOpenAI | None = None
         self._qwen_client: AsyncOpenAI | None = None
         self._minimax_client: AsyncOpenAI | None = None
+        self._runninghub_client: AsyncOpenAI | None = None
 
     @property
     def is_configured(self) -> bool:
         return bool(
             settings.minimax_api_key
+            or settings.image_api_key
             or settings.qwen_api_key
             or settings.llm_api_key
             or settings.llm_fallback_api_key
@@ -85,6 +87,18 @@ class LLMClient:
                 timeout=httpx.Timeout(1200.0, connect=10.0),
             )
         return self._minimax_client
+
+    def _get_runninghub_client(self) -> AsyncOpenAI | None:
+        """RunningHub LLM 网关，复用图片生成使用的 Enterprise-Shared Key。"""
+        if not settings.image_api_key:
+            return None
+        if self._runninghub_client is None:
+            self._runninghub_client = AsyncOpenAI(
+                base_url=settings.runninghub_llm_api_base,
+                api_key=settings.image_api_key,
+                timeout=httpx.Timeout(180.0, connect=10.0),
+            )
+        return self._runninghub_client
 
     @staticmethod
     def _is_kimi_model(model: str) -> bool:
@@ -179,16 +193,20 @@ class LLMClient:
     ) -> list[tuple[str, AsyncOpenAI, str]]:
         """按优先级返回 (标签, 客户端, 模型名) 候选列表，chat() 依次尝试。
 
-        - MiniMax M3 是默认主模型（多模态 + 1M 上下文），始终排最前。
-        - 含图片：MiniMax → Qwen → Kimi 兜底。DeepSeek 不支持看图，不参与。
-        - 纯文字：MiniMax → 夜间 DeepSeek、白天 Qwen 主；兜底 Kimi → 剩余那家。
+        - RunningHub 是默认主模型，使用设置页选择的模型。
+        - MiniMax M3 是第一兜底模型。
+        - 含图片：RunningHub → MiniMax → Qwen → Kimi。DeepSeek 不支持看图，不参与。
+        - 纯文字：RunningHub → MiniMax → 夜间 DeepSeek、白天 Qwen → Kimi → 剩余那家。
         """
         minimax = self._get_minimax_client()
         qwen = self._get_qwen_client()
         kimi = self._get_primary_client()
         deepseek = self._get_fallback_client()
+        runninghub = self._get_runninghub_client()
 
         cands: list[tuple[str, AsyncOpenAI, str]] = []
+        if runninghub is not None:
+            cands.append(("RunningHub", runninghub, model or settings.runninghub_llm_model))
         if minimax is not None:
             cands.append(("MiniMax", minimax, model or settings.minimax_llm_model))
 

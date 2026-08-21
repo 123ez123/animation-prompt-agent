@@ -29,9 +29,11 @@ import {
 } from "../api/client";
 import { useJobStore } from "../store/jobStore";
 import { usePromptRegenStore } from "../store/promptRegenStore";
+import { useProjectTaskStatus } from "../hooks/useProjectTaskStatus";
 import PageHeader from "../components/layout/PageHeader";
 import ExpandableTextArea from "../components/common/ExpandableTextArea";
 import { getApiErrorMessage, showApiErrorModal } from "../utils/apiErrorModal";
+import { PersistentOperationReceipt, usePersistentOperationReceipt } from "../components/common/PersistentOperationReceipt";
 
 interface PromptItem {
   segment_id: string;
@@ -99,14 +101,17 @@ export default function PromptGenerationPage() {
   const startTracking = useJobStore((s) => s.startTracking);
   const refreshStatus = useJobStore((s) => s.refreshStatus);
   const setActiveJob = useJobStore((s) => s.setActive);
+  const taskStatus = useProjectTaskStatus(pid, ["generate_prompts"]);
+  const operationReceipt = usePersistentOperationReceipt(pid, "prompts");
 
   const isCurrentProjectJob = activeJob.projectId === pid;
-  const jobRunning = isCurrentProjectJob && activeJob.status === "running" && activeJob.kind === "generate_prompts";
+  const legacyJobRunning = isCurrentProjectJob && activeJob.status === "running" && activeJob.kind === "generate_prompts";
+  const jobRunning = taskStatus.isRunning || legacyJobRunning;
   const progress = activeJob.result?.progress || 0;
   const total = activeJob.result?.total || 0;
   const currentSeg = activeJob.result?.current_segment || "";
   const jobStage = activeJob.result?.stage || "";
-  const jobMessage = activeJob.result?.message || "";
+  const jobMessage = activeJob.result?.message || taskStatus.runningJob?.progress || "";
   const promptStageText: Record<string, string> = {
     generating: "正在读取剧本、导演阐述和资产参考，生成视频提示词",
     done: "提示词生成完成",
@@ -174,6 +179,7 @@ export default function PromptGenerationPage() {
     try {
       const res = await generatePrompts(pid);
       startTracking(res.job_id, "generate_prompts", pid);
+      void taskStatus.refresh();
     } catch (e: any) {
       if (!showApiErrorModal(e, "llm", "启动生成失败")) {
         message.error(getApiErrorMessage(e) || "启动生成失败");
@@ -198,14 +204,16 @@ export default function PromptGenerationPage() {
   };
 
   const handleCancelGenerate = async () => {
-    if (!activeJob.jobId) return;
+    const jobId = taskStatus.runningJob?.id || activeJob.jobId;
+    if (!jobId) return;
     try {
-      await cancelJob(activeJob.jobId);
+      await cancelJob(jobId);
       setActiveJob({
         status: "canceled",
         result: { ...(activeJob.result || {}), stage: "canceled", message: "用户已取消任务" },
         error: "用户取消任务",
       });
+      void taskStatus.refresh();
       message.warning("已发送取消请求");
     } catch (e: any) {
       message.error(e?.response?.data?.detail || "取消失败");
@@ -259,8 +267,10 @@ export default function PromptGenerationPage() {
         setDocVersion(res.version);
       }
       setIsDirty(false);
+      operationReceipt.recordSuccess(`${segId} 提示词已重新生成`, "新提示词已经写入并保存");
       message.success(`${segId} 已重新生成`);
     } catch (e: any) {
+      operationReceipt.recordError(`${segId} 提示词重新生成失败`, getApiErrorMessage(e) || "未知错误");
       if (!showApiErrorModal(e, "llm", "重新生成失败")) {
         message.error(getApiErrorMessage(e) || "重新生成失败");
       }
@@ -285,10 +295,16 @@ export default function PromptGenerationPage() {
       setPrompts(normalizedPrompts);
       setDocVersion(res.version);
       setIsDirty(promptRevisionRef.current !== revisionAtStart);
-      if (!silent) message.success("已保存");
+      if (!silent) {
+        operationReceipt.recordSuccess("视频提示词已保存", "当前所有编辑内容已经写入项目");
+        message.success("已保存");
+      }
     } catch (e: any) {
       if (e?.response?.status === 409) message.warning("请刷新后重试");
-      else message.error("保存失败");
+      else {
+        operationReceipt.recordError("视频提示词保存失败", e?.response?.data?.detail || "未知错误");
+        message.error("保存失败");
+      }
     }
     saveInFlightRef.current = false;
     setSaving(false);
@@ -344,6 +360,8 @@ export default function PromptGenerationPage() {
         }
       />
 
+      <PersistentOperationReceipt receipt={operationReceipt.receipt} onClose={operationReceipt.clear} />
+
       {/* AI running banner */}
       {jobRunning && (
         <div className="status-banner running">
@@ -380,6 +398,19 @@ export default function PromptGenerationPage() {
         <div className="status-banner success">
           <CheckCircleOutlined />
           <span>提示词已全部生成完成（{prompts.length} 段）</span>
+        </div>
+      )}
+
+      {!jobRunning && taskStatus.latestJob?.status === "success" && !isCurrentProjectJob && prompts.length > 0 && (
+        <div className="status-banner success">
+          <CheckCircleOutlined />
+          <span>最近一次提示词生成已完成，{prompts.length} 个分段的结果已保存。</span>
+        </div>
+      )}
+
+      {!jobRunning && taskStatus.latestJob?.status === "failed" && !isCurrentProjectJob && (
+        <div className="status-banner failed">
+          <span>最近一次提示词生成失败：{taskStatus.latestJob.error || "未知错误"}</span>
         </div>
       )}
 

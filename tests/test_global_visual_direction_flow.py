@@ -1,0 +1,130 @@
+import json
+
+import pytest
+from sqlalchemy import create_engine
+from sqlalchemy.orm import sessionmaker
+
+from backend.app.models import Base, Document, Job, Project
+from backend.app.routers import global_visual_direction as gvd
+from backend.app.routers.art_direction import _draft_art_prompt
+from backend.app.routers.assets import _generate_asset_image_now
+
+
+class FakeLLM:
+    def __init__(self):
+        self.calls = []
+
+    async def chat(self, messages, **kwargs):
+        self.calls.append(messages)
+        if "只返回 JSON" in messages[0]["content"]:
+            return json.dumps({item["id"]: f"{item['title']}初稿" for item in gvd.DEFAULT_CARDS}, ensure_ascii=False)
+        return "客户修改后的电影级统一风格"
+
+
+class FakeImageClient:
+    def __init__(self):
+        self.calls = []
+
+    async def generate_image(self, **kwargs):
+        self.calls.append(("text", kwargs))
+        return {"status": "SUCCESS", "results": [{"url": "https://fake.test/generated.jpg"}]}
+
+    async def generate_image_to_image(self, **kwargs):
+        self.calls.append(("image", kwargs))
+        callback = kwargs.get("on_task_submitted")
+        if callback:
+            callback("fake-provider-task")
+        return {"status": "SUCCESS", "results": [{"url": "https://fake.test/generated.jpg"}]}
+
+
+class FakeStorage:
+    async def save(self, project_id, relative_path, content):
+        return f"/files/{project_id}/{relative_path}"
+
+    async def save_from_url(self, project_id, relative_path, source_url):
+        return f"/files/{project_id}/{relative_path}"
+
+
+@pytest.mark.anyio
+async def test_full_global_visual_to_asset_flow(tmp_path, monkeypatch):
+    engine = create_engine(f"sqlite:///{tmp_path / 'flow.db'}", connect_args={"check_same_thread": False})
+    Base.metadata.create_all(engine)
+    Session = sessionmaker(bind=engine)
+    db = Session()
+    pid = "p_flow"
+    db.add(Project(id=pid, owner_id="", name="链路测试项目"))
+    db.add(Document(project_id=pid, kind="episode", version=1, data=json.dumps({
+        "segments": [{"segment_id": "S1", "scene": "森林", "original_script_text": "角色走进清晨森林。", "asset_ids": ["C01"]}],
+        "assets": [{"id": "C01", "type": "character", "name": "主角", "notes": "少年探险家", "gen_prompt": "", "status": "pending", "path": "", "versions": []}],
+    }, ensure_ascii=False)))
+    db.commit()
+
+    fake_images = FakeImageClient()
+    fake_storage = FakeStorage()
+    fake_llm = FakeLLM()
+    monkeypatch.setattr(gvd, "llm_client", fake_llm)
+    monkeypatch.setattr(gvd, "image_gen_client", fake_images)
+    monkeypatch.setattr(gvd, "SessionLocal", Session)
+    monkeypatch.setattr("backend.app.services.storage_backend.get_storage", lambda: fake_storage)
+
+    # 1. AI 根据剧本起草五张全局视觉提示词。
+    drafted = await gvd.draft_prompts(pid, db)
+    assert len(drafted["data"]["cards"]) == 5
+    assert all(card["prompt_versions"] for card in drafted["data"]["cards"])
+    selected_skill = gvd.select_visual_skill(pid, {"skill_id": "cinematic-stylized-3d"}, db)
+    assert selected_skill["data"]["visual_skill_id"] == "cinematic-stylized-3d"
+
+    # 2. 客户意见生成新版提示词并保留历史。
+    rewritten = await gvd.rewrite_prompt(pid, {
+        "card_id": "master", "prompt": "全片主视觉初稿", "feedback": "更明快，但不要幼稚",
+    }, db)
+    master = next(card for card in rewritten["data"]["cards"] if card["id"] == "master")
+    assert master["prompt"] == "客户修改后的电影级统一风格"
+    assert len(master["prompt_versions"]) == 2
+
+    # 3. 生成候选图。生成完成后不会自动成为最终版本。
+    job_id = "job_flow_global"
+    db.add(Job(id=job_id, project_id=pid, kind="global_visual_direction_image", status="running"))
+    db.commit()
+    await gvd._run_generate(pid, job_id, "master", master["prompt"])
+    db.expire_all()
+    _, candidate_state = gvd._read(db, pid)
+    master = gvd._card(candidate_state, "master")
+    assert len(master["versions"]) == 1
+    assert master["final_version_id"] == ""
+    assert gvd.published_visual_direction(db, pid) is None
+
+    # 4. 选择最终版本并发布冻结快照。
+    version_id = master["versions"][0]["id"]
+    selected = gvd.select_version(pid, {"card_id": "master", "version_id": version_id}, db)
+    assert selected["data"]["status"] == "draft"
+    published = gvd.publish(pid, db)
+    assert published["data"]["published_revision"] == 1
+    snapshot = gvd.published_visual_direction(db, pid)
+    assert snapshot["cards"][0]["version_id"] == version_id
+    assert snapshot["visual_skill_id"] == "cinematic-stylized-3d"
+    assert snapshot["visual_skill"]
+
+    # 场景美术起草必须读发布版全局定调，但只负责场景光色执行。
+    monkeypatch.setattr("backend.app.routers.art_direction.llm_client", fake_llm)
+    await _draft_art_prompt("森林", [{"scene": "森林", "segment_id": "S1", "original_script_text": "清晨森林"}], [], "default", snapshot)
+    art_user_prompt = fake_llm.calls[-1][1]["content"]
+    assert "已发布的全局视觉定调" in art_user_prompt
+    assert "客户修改后的电影级统一风格" in art_user_prompt
+    assert "请只给出该场景的光位" in art_user_prompt
+
+    # 5. 新客户意见只形成草稿，下游继续读取第 1 版发布快照。
+    await gvd.rewrite_prompt(pid, {
+        "card_id": "master", "prompt": master["prompt"], "feedback": "再做一个冷色备选",
+    }, db)
+    assert gvd.published_visual_direction(db, pid) == snapshot
+
+    # 6. 资产生成读取发布提示词和参考图，并走图生图链路。
+    monkeypatch.setattr("backend.app.services.ai_clients.image_gen_client", fake_images)
+    monkeypatch.setattr("backend.app.routers.ai._asset_to_data_uri", lambda project_id, asset: "data:image/jpeg;base64,ZmFrZQ==" if asset.get("path") else None)
+    await _generate_asset_image_now(pid, "C01", {"prompt": "角色三视图"}, db)
+    asset_call = fake_images.calls[-1]
+    assert asset_call[0] == "image"
+    assert asset_call[1]["image_urls"] == ["data:image/jpeg;base64,ZmFrZQ=="]
+    assert "已发布的全局视觉母版约束" in asset_call[1]["prompt"]
+    assert "客户修改后的电影级统一风格" in asset_call[1]["prompt"]

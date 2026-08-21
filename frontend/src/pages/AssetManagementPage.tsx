@@ -18,8 +18,9 @@ import {
   Divider,
   Select,
   Switch,
+  Progress,
 } from "antd";
-import { AppstoreOutlined, AudioOutlined, DeleteOutlined, DownloadOutlined, EditOutlined, FullscreenOutlined, HistoryOutlined, InboxOutlined, CheckCircleOutlined, CloseCircleOutlined, MoreOutlined, RobotOutlined, ArrowLeftOutlined, ArrowRightOutlined } from "@ant-design/icons";
+import { AppstoreOutlined, AudioOutlined, DeleteOutlined, DownloadOutlined, EditOutlined, FullscreenOutlined, HistoryOutlined, InboxOutlined, CheckCircleOutlined, CloseCircleOutlined, MoreOutlined, RobotOutlined, ArrowLeftOutlined, ArrowRightOutlined, LoadingOutlined } from "@ant-design/icons";
 import type { MenuProps } from "antd";
 import {
   getProject,
@@ -41,13 +42,16 @@ import {
   createAsset,
   batchGenerateAssets,
   downloadFinalAssetVersions,
+  getGlobalVisualDirection,
   listAssetStyleSkills,
   type AssetStyleSkill,
 } from "../api/client";
-import { resolveUrl } from "../api/utils";
+import { canvasPreviewUrl, resolveUrl } from "../api/utils";
 import PageHeader from "../components/layout/PageHeader";
 import ExpandableTextArea from "../components/common/ExpandableTextArea";
 import { getApiErrorMessage, showApiErrorModal } from "../utils/apiErrorModal";
+import { useProjectTaskStatus } from "../hooks/useProjectTaskStatus";
+import { PersistentOperationReceipt, usePersistentOperationReceipt } from "../components/common/PersistentOperationReceipt";
 
 const { Dragger } = Upload;
 
@@ -148,11 +152,6 @@ const SOURCE_LABELS: Record<string, string> = {
   manual: "手动上传",
 };
 
-function formatResolution(dim?: { width: number; height: number }) {
-  if (!dim?.width || !dim?.height) return "读取中";
-  return `${dim.width}×${dim.height}`;
-}
-
 function isAssetGenerating(asset?: AssetItem | null) {
   return !!asset && asset.generation_status === "generating" && !!asset.renderJobId;
 }
@@ -165,6 +164,7 @@ export default function AssetManagementPage() {
   const [docVersion, setDocVersion] = useState(0);
   const [assets, setAssets] = useState<AssetItem[]>([]);
   const [assetStyleSkills, setAssetStyleSkills] = useState<AssetStyleSkill[]>([]);
+  const [globalVisual, setGlobalVisual] = useState<any>(null);
   const [assetTypeFilter, setAssetTypeFilter] = useState<string>("all");
   const [assetStateFilter, setAssetStateFilter] = useState<string>("all");
   const [showAssetDetails, setShowAssetDetails] = useState(() => localStorage.getItem("asset-card-show-details") === "true");
@@ -177,11 +177,12 @@ export default function AssetManagementPage() {
     if (!pid) return;
     setLoading(true);
     try {
-      const [proj, doc, asts, styles] = await Promise.all([
+      const [proj, doc, asts, styles, visual] = await Promise.all([
         getProject(pid),
         getDocument(pid, "episode"),
         listAssets(pid),
         listAssetStyleSkills(),
+        getGlobalVisualDirection(pid),
       ]);
       setProject(proj);
       const epData = doc.data || {};
@@ -189,6 +190,7 @@ export default function AssetManagementPage() {
       setDocVersion(doc.version || 0);
       setAssets(asts);
       setAssetStyleSkills(styles);
+      setGlobalVisual(visual.data || null);
       setIsDirty(false);
     } catch {}
     setLoading(false);
@@ -216,9 +218,12 @@ export default function AssetManagementPage() {
       setAssets((prev) =>
         prev.map((a) => (a.id === aid ? { ...a, ...res.asset } : a))
       );
+      operationReceipt.recordSuccess(`${aid} ${asset?.type === "sound" ? "音频" : "图片"}已上传`, "新文件已经保存为当前资产版本");
       message.success(`${aid} ${asset?.type === "sound" ? "音频" : "图片"}已上传`);
     } catch (e: any) {
-      message.error(`上传失败: ${e?.response?.data?.detail || e.message}`);
+      const detail = e?.response?.data?.detail || e.message;
+      operationReceipt.recordError(`${aid} 上传失败`, String(detail || "未知错误"));
+      message.error(`上传失败: ${detail}`);
     }
   };
 
@@ -261,7 +266,6 @@ export default function AssetManagementPage() {
   const [previewList, setPreviewList] = useState<AssetItem[]>([]);
   const [previewPath, setPreviewPath] = useState("");
   const [versionAsset, setVersionAsset] = useState<AssetItem | null>(null);
-  const [imageDims, setImageDims] = useState<Record<string, { width: number; height: number }>>({});
   const [hoveredImageId, setHoveredImageId] = useState("");
   const [dropTargetId, setDropTargetId] = useState("");
   const [editPrompt, setEditPrompt] = useState("");
@@ -280,6 +284,9 @@ export default function AssetManagementPage() {
   const [createSampleText, setCreateSampleText] = useState("");
   const [createSegmentIds, setCreateSegmentIds] = useState<string[]>([]);
   const [batchGenerating, setBatchGenerating] = useState(false);
+  const batchTaskStatus = useProjectTaskStatus(pid, ["asset_batch_generate"]);
+  const batchRunning = batchGenerating || batchTaskStatus.isRunning;
+  const operationReceipt = usePersistentOperationReceipt(pid, "assets");
 
   const openEditor = (asset: AssetItem) => {
     setViewAsset(asset);
@@ -323,17 +330,6 @@ export default function AssetManagementPage() {
     return () => window.removeEventListener("keydown", handler);
   }, [previewAsset, previewList, movePreview]);
 
-  const rememberImageSize = (assetId: string, img: HTMLImageElement) => {
-    const width = img.naturalWidth || 0;
-    const height = img.naturalHeight || 0;
-    if (!width || !height) return;
-    setImageDims((prev) => {
-      const old = prev[assetId];
-      if (old?.width === width && old?.height === height) return prev;
-      return { ...prev, [assetId]: { width, height } };
-    });
-  };
-
   const openVersionManager = (asset: AssetItem) => {
     setVersionAsset(asset);
   };
@@ -359,17 +355,15 @@ export default function AssetManagementPage() {
     try {
       const result = await rewriteAssetPromptByStyle(pid, viewAsset.id);
       handleAssetPromptChange(result.prompt);
-      message.success("已按当前资产风格改写提示词；请确认后再生成图片");
+      operationReceipt.recordSuccess(`${viewAsset.id} 提示词已按风格改写`, "改写结果已填入编辑框，确认后再生成图片");
+      message.success("已按发布的全局视觉定调改写提示词；请确认后再生成图片");
     } catch (error: any) {
-      message.error(error?.response?.data?.detail || "按风格改写提示词失败");
+      const detail = error?.response?.data?.detail || "按风格改写提示词失败";
+      operationReceipt.recordError(`${viewAsset.id} 提示词改写失败`, detail);
+      message.error(detail);
     } finally {
       setRewritingPromptId("");
     }
-  };
-
-  const handleAssetStyleChange = (assetStyleSkillId: string) => {
-    setEpisodeData((current: any) => ({ ...current, asset_style_skill_id: assetStyleSkillId }));
-    setIsDirty(true);
   };
 
   const handleDeleteAssetVersion = async (asset: AssetItem, path: string) => {
@@ -654,10 +648,11 @@ export default function AssetManagementPage() {
   };
 
   const handleBatchGenerate = async () => {
-    if (!pid) return;
+    if (!pid || batchRunning) return;
     setBatchGenerating(true);
     try {
       const res = await batchGenerateAssets(pid);
+      void batchTaskStatus.refresh();
       batchJobIdRef.current = res.job_id || "";
       // 本地标记待生成资产为 generating，卡片立即显示毛玻璃动画。
       // 增量刷新由下方 pollBatch 的 listAssets 完成（生成一个显示一个，不触发整页 load）；
@@ -682,6 +677,7 @@ export default function AssetManagementPage() {
           if (job.status === "success" || job.status === "failed") {
             clearInterval(pollBatch);
             setBatchGenerating(false);
+            void batchTaskStatus.refresh();
             batchJobIdRef.current = "";
             if (job.status === "success") {
               const r = typeof job.result === "string" ? JSON.parse(job.result || "{}") : (job.result || {});
@@ -755,10 +751,16 @@ export default function AssetManagementPage() {
       const res = await saveDocument(pid, "episode", data, docVersion);
       setDocVersion(res.version);
       setIsDirty(false);
-      if (!silent) message.success("已保存");
+      if (!silent) {
+        operationReceipt.recordSuccess("资产设定已保存", "名称、说明和提示词修改已经写入项目");
+        message.success("已保存");
+      }
     } catch (e: any) {
       if (e?.response?.status === 409) message.warning("数据已被他人修改，请刷新");
-      else message.error("保存失败");
+      else {
+        operationReceipt.recordError("资产设定保存失败", e?.response?.data?.detail || "未知错误");
+        message.error("保存失败");
+      }
     }
     setSaving(false);
   };
@@ -776,9 +778,9 @@ export default function AssetManagementPage() {
   const readyCount = assets.filter((a) => a.status === "ready").length;
   const noneCount = assets.filter((a) => a.status === "none").length;
   const reusedCount = assets.filter((a) => a.reuse_status === "reused" || a.reused_from_project_id).length;
-  const selectedAssetStyleId = assetStyleSkills.some((skill) => skill.id === episodeData?.asset_style_skill_id)
-    ? episodeData.asset_style_skill_id
-    : "cinematic-stylized-3d";
+  const publishedVisual = globalVisual?.published_snapshot;
+  const selectedAssetStyleId = publishedVisual?.visual_skill_id || episodeData?.asset_style_skill_id || "cinematic-stylized-3d";
+  const inheritedStyleName = assetStyleSkills.find((skill) => skill.id === selectedAssetStyleId)?.name || selectedAssetStyleId;
   const displayAssets = sortAssetsForDisplay(assets).filter((asset) => {
     if (assetTypeFilter !== "all" && asset.type !== assetTypeFilter) return false;
     if (assetStateFilter === "ready") return asset.status === "ready";
@@ -947,7 +949,7 @@ export default function AssetManagementPage() {
                 onDrop={(event) => handleImageDrop(asset.id, event)}
               >
                 <img
-                  src={resolveUrl(asset.path, pid!)}
+                  src={canvasPreviewUrl(resolveUrl(asset.path, pid!), 512)}
                   alt={asset.name}
                   style={{
                     width: "100%",
@@ -959,7 +961,6 @@ export default function AssetManagementPage() {
                     cursor: "pointer",
                   }}
                   onClick={(e) => { e.stopPropagation(); openImagePreview(asset); }}
-                  onLoad={(e) => rememberImageSize(asset.id, e.currentTarget)}
                   onMouseEnter={(e) => { e.currentTarget.style.transform = "scale(1.03)"; }}
                   onMouseLeave={(e) => { e.currentTarget.style.transform = "scale(1)"; }}
                   onError={(e) => {
@@ -986,7 +987,7 @@ export default function AssetManagementPage() {
                     backdropFilter: "blur(4px)",
                   }}
                 >
-                  {formatResolution(imageDims[asset.id])}
+                  缩略图 · 点击查看原图
                 </div>
                 <Space size={6} style={{ position: "absolute", top: 6, right: 6, zIndex: 2 }}>
                   <Tooltip title="查看版本">
@@ -1172,20 +1173,17 @@ export default function AssetManagementPage() {
         breadcrumb={[{ label: "项目列表", path: "/" }, { label: project?.name }]}
         extra={
           <Space>
-            <Tooltip title="此项目的资产生图与手动重生成都会自动使用该风格 Skill">
-              <Select
-                value={selectedAssetStyleId}
-                onChange={handleAssetStyleChange}
-                style={{ width: 196 }}
-                options={assetStyleSkills.map((skill) => ({ value: skill.id, label: skill.name }))}
-                placeholder="选择资产风格"
-              />
+            <Tooltip title={publishedVisual ? "资产只读继承已发布的全局视觉模板；如需更换，请返回全局视觉定调修改并重新发布" : "尚未发布全局视觉定调，暂时沿用旧项目资产风格作为兼容模式"}>
+              <Space size={4}>
+                <Tag color={publishedVisual ? "purple" : "orange"}>{publishedVisual ? `继承全局定调 v${publishedVisual.revision}` : "兼容模式"}</Tag>
+                <Typography.Text type="secondary">{inheritedStyleName}</Typography.Text>
+              </Space>
             </Tooltip>
             <Button icon={<DownloadOutlined />} onClick={handleDownloadFinalAssets} loading={downloadingFinalAssets}>
               下载最终版本
             </Button>
-            <Button icon={<RobotOutlined />} onClick={handleBatchGenerate} loading={batchGenerating}>
-              批量生成
+            <Button icon={<RobotOutlined />} onClick={handleBatchGenerate} loading={batchRunning} disabled={batchRunning}>
+              {batchRunning ? "批量生成中…" : "批量生成"}
             </Button>
             <Button type="primary" icon={<CheckCircleOutlined />} onClick={() => handleSave()} loading={saving}>
               {saving ? "保存中…" : isDirty ? "立即保存 *" : "已保存"}
@@ -1193,6 +1191,32 @@ export default function AssetManagementPage() {
           </Space>
         }
       />
+
+      <PersistentOperationReceipt receipt={operationReceipt.receipt} onClose={operationReceipt.clear} />
+
+      {batchRunning && (
+        <div className="status-banner running" style={{ marginBottom: 16 }}>
+          <LoadingOutlined />
+          <div style={{ flex: 1 }}>
+            <strong>资产批量生成正在进行</strong>
+            <span> · {batchTaskStatus.runningJob?.progress || "离开此页面后仍会继续，返回时会自动恢复进度"}</span>
+            <Progress percent={35} status="active" strokeColor="var(--color-primary)" style={{ marginTop: 6 }} />
+          </div>
+        </div>
+      )}
+
+      {!batchRunning && batchTaskStatus.latestJob?.status === "success" && (
+        <div className="status-banner success" style={{ marginBottom: 16 }}>
+          <CheckCircleOutlined />
+          <span>最近一次资产批量生成已完成；结果已同步到各资产卡片。</span>
+        </div>
+      )}
+
+      {!batchRunning && batchTaskStatus.latestJob?.status === "failed" && (
+        <div className="status-banner failed" style={{ marginBottom: 16 }}>
+          <span>最近一次资产批量生成失败：{batchTaskStatus.latestJob.error || "未知错误"}</span>
+        </div>
+      )}
 
       {assets.length > 0 && <Space wrap style={{ marginBottom: 16 }}>
         <Typography.Text type="secondary">快速筛选</Typography.Text>
@@ -1315,7 +1339,7 @@ export default function AssetManagementPage() {
                 style={{ fontSize: 12, lineHeight: 1.7 }}
               />
               <Space>
-	                <Tooltip title="保留当前资产身份和既有构图，只按项目当前资产风格改写提示词；不会直接生成图片">
+	                <Tooltip title="保留当前资产身份和既有构图，只按已发布的全局视觉定调改写提示词；不会直接生成图片">
 	                  <Button
 	                    icon={<RobotOutlined />}
 	                    loading={rewritingPromptId === viewAsset.id}
@@ -1457,7 +1481,7 @@ export default function AssetManagementPage() {
                 >
                   {item.path ? (
                     <img
-                      src={resolveUrl(item.path, pid!)}
+                      src={canvasPreviewUrl(resolveUrl(item.path, pid!), 256)}
                       alt={`版本 ${index + 1}`}
                       className="asset-version-thumb"
                     />

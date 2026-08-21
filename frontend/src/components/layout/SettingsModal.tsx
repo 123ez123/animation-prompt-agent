@@ -16,7 +16,7 @@ import {
   VideoCameraOutlined,
 } from "@ant-design/icons";
 import { useNavigate } from "react-router-dom";
-import { getSettings, updateSettings, getServiceStatus, AppSettings } from "../../api/client";
+import { getSettings, updateSettings, getServiceStatus, getRunningHubModels, AppSettings } from "../../api/client";
 import DirectingSkillManager from "../settings/DirectingSkillManager";
 import VideoPromptSkillManager from "../settings/VideoPromptSkillManager";
 import ArtDirectionSkillManager from "../settings/ArtDirectionSkillManager";
@@ -90,10 +90,13 @@ export default function SettingsModal({ open, onClose, initialTab = "basic", pag
     minimax_llm_ready: boolean;
     vision_ready: boolean;
     qwen_ready: boolean;
+    runninghub_llm_ready: boolean;
     image_ready: boolean;
     voice_ready: boolean;
     ark_video_ready: boolean;
   } | null>(null);
+  const [runningHubModels, setRunningHubModels] = useState<string[]>(["google/gemini-3.7-flash"]);
+  const [runningHubModelsLoading, setRunningHubModelsLoading] = useState(false);
   const [largeEditor, setLargeEditor] = useState<{
     field: SettingKey;
     title: string;
@@ -111,6 +114,9 @@ export default function SettingsModal({ open, onClose, initialTab = "basic", pag
       Promise.all([
         getSettings().then((s) => form.setFieldsValue(s)),
         getServiceStatus().then(setStatus).catch(() => {}),
+        getRunningHubModels().then((result) => {
+          if (result.models?.length) setRunningHubModels(result.models);
+        }).catch(() => {}),
       ])
         .catch(() => message.error("读取设置失败"))
         .finally(() => setFetching(false));
@@ -225,10 +231,60 @@ export default function SettingsModal({ open, onClose, initialTab = "basic", pag
     <>
       <div style={PANEL_STYLE}>
         {sectionTitle(
+          <RobotOutlined />,
+          "RunningHub LLM（Gemini 与多模型）",
+          status && statusBadge(status.runninghub_llm_ready, "默认主模型"),
+          "默认主模型，复用图片生成中的 RunningHub Enterprise-Shared API Key；默认 Gemini 3.7 Flash，也可选择网关当前开放的其他模型。",
+        )}
+        <Form.Item label="API 地址" name="runninghub_llm_api_base">
+          <Input placeholder="https://llm.runninghub.ai/v1" />
+        </Form.Item>
+        <Form.Item
+          label="模型"
+          name="runninghub_llm_model"
+          rules={[{ required: true, message: "必填" }]}
+        >
+          <Select
+            showSearch
+            allowClear={false}
+            loading={runningHubModelsLoading}
+            placeholder="google/gemini-3.7-flash"
+            options={runningHubModels.map((model) => ({ value: model, label: model }))}
+            dropdownRender={(menu) => (
+              <>
+                {menu}
+                <Button
+                  type="text"
+                  block
+                  loading={runningHubModelsLoading}
+                  onClick={async () => {
+                    setRunningHubModelsLoading(true);
+                    try {
+                      const result = await getRunningHubModels();
+                      if (result.models?.length) setRunningHubModels(result.models);
+                      result.live ? message.success("RunningHub 模型列表已更新") : message.warning(result.message || "暂时无法读取实时模型列表");
+                    } finally {
+                      setRunningHubModelsLoading(false);
+                    }
+                  }}
+                >
+                  刷新模型列表
+                </Button>
+              </>
+            )}
+          />
+        </Form.Item>
+        <div style={{ fontSize: 11, color: "#546072", marginTop: -8 }}>
+          Key 复用“图片生成 → RunningHub”的 image_api_key；普通会员 Key 和企业独占 Key不能调用 LLM API。
+        </div>
+      </div>
+
+      <div style={PANEL_STYLE}>
+        {sectionTitle(
           <ThunderboltOutlined />,
           "MiniMax M3（多模态主模型）",
-          status && statusBadge(status.minimax_llm_ready, "默认主模型"),
-          "多模态默认主模型：剧本分析、视频提示词生成、看图理解都优先走 M3；API Key 复用下方「声音设计 → MiniMax」的 minimax_api_key。",
+          status && statusBadge(status.minimax_llm_ready, "第一兜底"),
+          "RunningHub 调用失败时首先降级到 MiniMax M3；API Key 复用下方「声音设计 → MiniMax」的 minimax_api_key。",
         )}
         <Form.Item label="API 地址" name="minimax_llm_api_base">
           <Input placeholder="https://api.minimaxi.com/v1" />

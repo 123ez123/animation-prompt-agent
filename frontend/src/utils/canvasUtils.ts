@@ -20,6 +20,7 @@ export interface InputImage {
 
 export interface InputMedia extends InputImage {
   mediaType: "image" | "audio" | "video";
+  assetId?: string;
 }
 
 export type NodeKind = "storyboard" | "asset" | "video" | "text" | "exportImage";
@@ -115,6 +116,7 @@ export function collectInputMedia(
         name,
         role: roleForNode(n),
         mediaType: "audio",
+        assetId: String(d?.assetId || n.id.replace(/^asset-/, "")),
       });
       continue;
     }
@@ -126,6 +128,7 @@ export function collectInputMedia(
         name,
         role: roleForNode(n),
         mediaType: "image",
+        assetId: n.type === "assetNode" ? String(d?.assetId || n.id.replace(/^asset-/, "")) : undefined,
       });
     }
   }

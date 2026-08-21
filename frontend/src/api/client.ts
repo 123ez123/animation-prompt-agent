@@ -251,6 +251,29 @@ export const deleteArtDirectionVersion = (pid: string, scene: string, versionId:
 export const deleteArtDirectionCard = (pid: string, scene: string) =>
   api.delete(`/projects/${pid}/art-direction/card`, { data: { scene } })
     .then((r) => r.data as { ok: boolean; scene: string; version: number; deleted_scenes: string[] });
+
+// ── 全局视觉定调 ──
+export const getGlobalVisualDirection = (pid: string) =>
+  api.get(`/projects/${pid}/global-visual-direction`).then((r) => r.data);
+export const draftGlobalVisualPrompts = (pid: string) =>
+  api.post(`/projects/${pid}/global-visual-direction/draft`).then((r) => r.data);
+export const selectGlobalVisualSkill = (pid: string, skillId: string) =>
+  api.post(`/projects/${pid}/global-visual-direction/select-skill`, { skill_id: skillId }).then((r) => r.data);
+export const rewriteGlobalVisualPrompt = (pid: string, cardId: string, prompt: string, feedback: string) =>
+  api.post(`/projects/${pid}/global-visual-direction/rewrite`, { card_id: cardId, prompt, feedback }).then((r) => r.data);
+export const generateGlobalVisualImage = (pid: string, cardId: string, prompt: string) =>
+  api.post(`/projects/${pid}/global-visual-direction/generate`, { card_id: cardId, prompt }).then((r) => r.data as { job_id: string });
+export const uploadGlobalVisualImage = (pid: string, cardId: string, prompt: string, file: File) => {
+  const fd = new FormData();
+  fd.append("card_id", cardId);
+  fd.append("prompt", prompt);
+  fd.append("file", file);
+  return api.post(`/projects/${pid}/global-visual-direction/upload`, fd).then((r) => r.data);
+};
+export const selectGlobalVisualVersion = (pid: string, cardId: string, versionId: string) =>
+  api.post(`/projects/${pid}/global-visual-direction/select-version`, { card_id: cardId, version_id: versionId }).then((r) => r.data);
+export const publishGlobalVisualDirection = (pid: string) =>
+  api.post(`/projects/${pid}/global-visual-direction/publish`).then((r) => r.data);
 export interface JobItem {
   id: string;
   project_id: string;
@@ -258,6 +281,7 @@ export interface JobItem {
   status: "pending" | "running" | "success" | "failed" | "canceled" | string;
   error?: string | null;
   progress?: string | null;
+  result?: any;
   created_at: string;
 }
 export const listJobs = (params?: { project_id?: string; limit?: number }) =>
@@ -346,6 +370,8 @@ export interface AppSettings {
   qwen_api_key: string;
   qwen_api_base: string;
   qwen_model: string;
+  runninghub_llm_api_base: string;
+  runninghub_llm_model: string;
   image_api_key: string;
   image_api_base: string;
   image_endpoint: string;
@@ -367,6 +393,12 @@ export const getSettings = () =>
   api.get("/settings").then((r) => r.data as Promise<AppSettings>);
 export const updateSettings = (body: AppSettings) =>
   api.put("/settings", body).then((r) => r.data);
+export const getRunningHubModels = () =>
+  api.get("/settings/runninghub-models").then((r) => r.data as Promise<{
+    models: string[];
+    live: boolean;
+    message: string;
+  }>);
 export const getSkill = () =>
   api.get("/settings/skill").then((r) => r.data);
 export const updateSkill = (content: string) =>
@@ -429,6 +461,7 @@ export const getServiceStatus = () =>
     minimax_llm_ready: boolean;
     vision_ready: boolean;
     qwen_ready: boolean;
+    runninghub_llm_ready: boolean;
     image_ready: boolean;
     voice_ready: boolean;
     ark_video_ready: boolean;

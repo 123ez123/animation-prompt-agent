@@ -12,7 +12,7 @@ import {
   Spin,
   Collapse,
 } from "antd";
-import { RobotOutlined, LoadingOutlined, FileTextOutlined, StopOutlined } from "@ant-design/icons";
+import { RobotOutlined, LoadingOutlined, FileTextOutlined, StopOutlined, CheckCircleOutlined } from "@ant-design/icons";
 import {
   getProject,
   getDocument,
@@ -20,6 +20,7 @@ import {
   cancelJob,
 } from "../api/client";
 import { useJobStore } from "../store/jobStore";
+import { useProjectTaskStatus } from "../hooks/useProjectTaskStatus";
 import PageHeader from "../components/layout/PageHeader";
 import { getApiErrorMessage, showApiErrorModal } from "../utils/apiErrorModal";
 
@@ -36,10 +37,12 @@ export default function ScriptAnalysisPage() {
   const startTracking = useJobStore((s) => s.startTracking);
   const refreshStatus = useJobStore((s) => s.refreshStatus);
   const setActiveJob = useJobStore((s) => s.setActive);
+  const taskStatus = useProjectTaskStatus(pid, ["analyze"]);
 
   const isCurrentProjectJob = activeJob.projectId === pid;
-  const jobRunning = isCurrentProjectJob && activeJob.status === "running" && activeJob.kind === "analyze";
-  const jobMessage = activeJob.result?.message || "";
+  const legacyJobRunning = isCurrentProjectJob && activeJob.status === "running" && activeJob.kind === "analyze";
+  const jobRunning = taskStatus.isRunning || legacyJobRunning;
+  const jobMessage = activeJob.result?.message || taskStatus.runningJob?.progress || "";
   const jobStage = activeJob.result?.stage || "";
   const analysisStageText: Record<string, string> = {
     analyzing: "正在读取剧本、估算节拍、拆分镜头段落",
@@ -95,6 +98,7 @@ export default function ScriptAnalysisPage() {
     try {
       const res = await analyzeScript(pid);
       startTracking(res.job_id, "analyze", pid);
+      void taskStatus.refresh();
     } catch (e: any) {
       if (!showApiErrorModal(e, "llm", "启动分析失败")) {
         message.error(getApiErrorMessage(e) || "启动分析失败");
@@ -103,14 +107,16 @@ export default function ScriptAnalysisPage() {
   };
 
   const handleCancelAnalyze = async () => {
-    if (!activeJob.jobId) return;
+    const jobId = taskStatus.runningJob?.id || activeJob.jobId;
+    if (!jobId) return;
     try {
-      await cancelJob(activeJob.jobId);
+      await cancelJob(jobId);
       setActiveJob({
         status: "canceled",
         result: { ...(activeJob.result || {}), stage: "canceled", message: "用户已取消任务" },
         error: "用户取消任务",
       });
+      void taskStatus.refresh();
       message.warning("已发送取消请求");
     } catch (e: any) {
       message.error(e?.response?.data?.detail || "取消失败");
@@ -207,6 +213,19 @@ export default function ScriptAnalysisPage() {
               剧本分析是一次较大的模型调用，取消后会停止写入结果，但已发出的模型请求可能仍会在后台返回。
             </Typography.Text>
           </div>
+        </div>
+      )}
+
+      {!jobRunning && taskStatus.latestJob?.status === "success" && (
+        <div className="status-banner success">
+          <CheckCircleOutlined />
+          <span>最近一次剧本分析已完成，结果已保存到当前项目。</span>
+        </div>
+      )}
+
+      {!jobRunning && taskStatus.latestJob?.status === "failed" && (
+        <div className="status-banner failed">
+          <span>最近一次剧本分析失败：{taskStatus.latestJob.error || "未知错误"}</span>
         </div>
       )}
 

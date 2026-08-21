@@ -30,6 +30,9 @@ import {
   VideoCameraOutlined,
   FileImageOutlined,
   DragOutlined,
+  PlayCircleOutlined,
+  StepBackwardOutlined,
+  StepForwardOutlined,
 } from "@ant-design/icons";
 import {
   ReactFlow,
@@ -97,6 +100,7 @@ import GradientEdge from "../components/canvas/GradientEdge";
 import AssetEdge from "../components/canvas/AssetEdge";
 import ImageViewer from "../components/canvas/ImageViewer";
 import { getApiErrorMessage, showApiErrorModal } from "../utils/apiErrorModal";
+import { useProjectTaskStatus } from "../hooks/useProjectTaskStatus";
 
 // ── Types ──────────────────────────────────────────────
 
@@ -110,6 +114,7 @@ interface FrameData {
   versions?: CanvasMediaVersion[];
   currentVersionId?: string;
   approvedVersionId?: string;
+  scriptText?: string;
   order: number;
 }
 
@@ -124,6 +129,7 @@ type CanvasMediaVersion = {
   arkTaskId?: string;
   duration?: number;
   resolution?: string;
+  thumbnailUrl?: string;
   createdAt: number;
   status: "ready";
   usage?: Record<string, number>;
@@ -148,6 +154,7 @@ function appendCanvasVersion(
   if (makeCurrent) {
     next[currentField] = version.url;
     next.currentVersionId = version.id;
+    if (version.kind === "video") next.videoPosterUrl = version.thumbnailUrl || "";
   }
   return next;
 }
@@ -214,6 +221,38 @@ interface AssetInfo {
   name: string;
   kind?: string;
   imageUrl?: string;
+  characterAssetId?: string;
+}
+
+const AUTO_VIDEO_EDGE_PREFIX = "ave-";
+
+function soundAssetIsUsed(asset: AssetInfo, prompt: string, scriptText = "") {
+  const baseName = asset.name.replace(/\s*(?:角色)?音色(?:参考)?\s*$/u, "").trim();
+  if (!baseName) return false;
+  const escapedName = baseName.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+  const relevantLines = String(prompt || "").split(/\r?\n/).filter((line) =>
+    new RegExp(escapedName, "i").test(line),
+  );
+
+  // 结构化提示词中的“角色：『台词』”，或明确的可听表演，都需要音色参考。
+  const silentPattern = /无台词|不发声|不得发声|保持沉默|不开口|嘴巴闭合/;
+  const audibleLines = relevantLines.filter((line) => !silentPattern.test(line));
+  const promptHasSpeech = audibleLines.some((line) =>
+    /[：:]\s*[“「\"]/.test(line) || /对白|说话|喊叫|尖叫|哭声|笑声|喘息|气喘|呼吸声|呻吟/.test(line),
+  );
+  if (promptHasSpeech) return true;
+
+  // 明确写明不发声时，以本段执行要求为准；人物即使出镜也不需要上传音色。
+  if (relevantLines.some((line) => silentPattern.test(line))) return false;
+
+  // 兼容早期提示词：它们可能只有资产目录，没有声音执行段；回退到本段剧本说话人判断。
+  const scriptSpeaker = new RegExp(`${escapedName}(?:（[^）]*）|\([^)]*\))?\s*[：:]`);
+  return scriptSpeaker.test(String(scriptText || ""));
+}
+
+function shouldAutoLinkVideoAsset(asset: AssetInfo, frame: FrameData) {
+  if (asset.kind !== "sound") return true;
+  return soundAssetIsUsed(asset, frame.preview, frame.scriptText);
 }
 
 function dagreLayout(
@@ -300,6 +339,7 @@ function dagreLayout(
         duration: f.duration,
         prompt: f.preview,
         videoUrl: "",
+        videoPosterUrl: "",
         status: "none",
       },
     });
@@ -321,6 +361,7 @@ function dagreLayout(
           },
         });
       }
+      if (!shouldAutoLinkVideoAsset(a, f)) return;
       edges.push({
         id: `ave-${a.id}-video-${f.segmentId}`,
         source: `asset-${a.id}`,
@@ -363,7 +404,7 @@ function serializeCanvasPayload(nodes: Node[], edges: Edge[], viewport?: CanvasV
           id: n.id, type: nodeType, position: n.position,
           data: {
             segmentId: n.data?.segmentId, scene: n.data?.scene, duration: n.data?.duration,
-            prompt: n.data?.prompt, videoUrl: n.data?.videoUrl, status: n.data?.status,
+            prompt: n.data?.prompt, videoUrl: n.data?.videoUrl, videoPosterUrl: n.data?.videoPosterUrl, status: n.data?.status,
             renderJobId: n.data?.renderJobId, arkTaskId: n.data?.arkTaskId,
             versions: n.data?.versions, currentVersionId: n.data?.currentVersionId,
             approvedVersionId: n.data?.approvedVersionId,
@@ -839,6 +880,47 @@ function InnerCanvas({
   const [draggingNodeId, setDraggingNodeId] = useState<string | null>(null);
   const [visibleNodeIds, setVisibleNodeIds] = useState<Set<string>>(new Set());
   const [viewportRevision, setViewportRevision] = useState(0);
+  const [playlistOpen, setPlaylistOpen] = useState(false);
+  const [playlistIndex, setPlaylistIndex] = useState(0);
+  const playlistVideoRef = useRef<HTMLVideoElement>(null);
+
+  // 连续看片只读取画布中已经确认可用的视频，不生成、也不合成新文件。
+  // 排序以剧本分段顺序为准，避免用户自由拖动画布后影响成片观看顺序。
+  const videoPlaylist = useMemo(() => {
+    const frameOrder = new Map(frames.map((frame, index) => [frame.segmentId, index]));
+    return nodes
+      .filter((node) => node.type === "videoNode")
+      .map((node) => {
+        const data = node.data as Record<string, any>;
+        const segmentId = String(data.segmentId || node.id.replace(/^video-/, ""));
+        return {
+          id: node.id,
+          segmentId,
+          scene: String(data.scene || ""),
+          duration: Number(data.duration || 0),
+          url: String(data.videoUrl || ""),
+          status: String(data.status || ""),
+          order: frameOrder.get(segmentId) ?? Number.MAX_SAFE_INTEGER,
+        };
+      })
+      .filter((item) => item.status === "ready" && Boolean(item.url))
+      .sort((a, b) => a.order - b.order || a.segmentId.localeCompare(b.segmentId));
+  }, [frames, nodes]);
+
+  const currentPlaylistItem = videoPlaylist[playlistIndex];
+  const selectPlaylistItem = useCallback((nextIndex: number) => {
+    if (nextIndex < 0 || nextIndex >= videoPlaylist.length) return;
+    setPlaylistIndex(nextIndex);
+    window.requestAnimationFrame(() => {
+      void playlistVideoRef.current?.play().catch(() => {
+        // 浏览器可能因策略拒绝自动播放；此时保留原生播放按钮供用户继续。
+      });
+    });
+  }, [videoPlaylist.length]);
+
+  useEffect(() => {
+    if (playlistIndex >= videoPlaylist.length) setPlaylistIndex(Math.max(0, videoPlaylist.length - 1));
+  }, [playlistIndex, videoPlaylist.length]);
 
   // ── Clipboard for copy/paste ──
   const clipboardRef = useRef<Node[]>([]);
@@ -1250,6 +1332,7 @@ function InnerCanvas({
       const currentField = version.kind === "video" ? "videoUrl" : "imageUrl";
       updateNodeDataStable(detail.nodeId, {
         [currentField]: version.url,
+        ...(version.kind === "video" ? { videoPosterUrl: version.thumbnailUrl || "" } : {}),
         currentVersionId: version.id,
         status: "ready",
       });
@@ -2616,6 +2699,35 @@ function InnerCanvas({
           </button>
         </Tooltip>
 
+        <Tooltip title={videoPlaylist.length ? `按剧本顺序连续观看 ${videoPlaylist.length} 个已完成视频` : "暂无已完成的视频可连续观看"}>
+          <button
+            onClick={() => {
+              if (!videoPlaylist.length) {
+                message.info("暂无已完成的视频可连续观看");
+                return;
+              }
+              setPlaylistIndex(0);
+              setPlaylistOpen(true);
+            }}
+            style={{
+              height: 28,
+              borderRadius: 6,
+              border: "1px solid rgba(96,165,250,0.38)",
+              background: videoPlaylist.length ? "rgba(96,165,250,0.10)" : "transparent",
+              color: videoPlaylist.length ? "#93c5fd" : "#3a4557",
+              cursor: "pointer",
+              display: "flex",
+              alignItems: "center",
+              fontSize: 11,
+              fontWeight: 600,
+              padding: "0 8px",
+              whiteSpace: "nowrap",
+            }}
+          >
+            <PlayCircleOutlined style={{ marginRight: 4 }} /> 连续观看
+          </button>
+        </Tooltip>
+
         {/* History indicator */}
         <div
           style={{
@@ -2628,6 +2740,42 @@ function InnerCanvas({
           {history.length > 0 ? `${historyIndex + 1}/${history.length}` : ""}
         </div>
       </div>
+
+      <Modal
+        open={playlistOpen}
+        onCancel={() => setPlaylistOpen(false)}
+        footer={null}
+        width={980}
+        destroyOnClose
+        title={<Space size={8}><PlayCircleOutlined style={{ color: "#93c5fd" }} /><span>连续观看</span><span style={{ color: "#7b8797", fontSize: 12, fontWeight: 400 }}>按剧本镜头顺序播放，自动跳过未完成视频</span></Space>}
+        styles={{ body: { paddingTop: 12 } }}
+      >
+        {currentPlaylistItem ? (
+          <div style={{ display: "grid", gridTemplateColumns: "minmax(0, 1fr) 190px", gap: 16 }}>
+            <div>
+              <div style={{ borderRadius: 10, overflow: "hidden", background: "#050712", border: "1px solid #27344a" }}>
+                <video key={currentPlaylistItem.id} ref={playlistVideoRef} src={currentPlaylistItem.url} controls autoPlay playsInline style={{ width: "100%", maxHeight: "68vh", display: "block", background: "#050712" }} onEnded={() => { if (playlistIndex < videoPlaylist.length - 1) selectPlaylistItem(playlistIndex + 1); }} />
+              </div>
+              <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", marginTop: 10, gap: 12 }}>
+                <div style={{ minWidth: 0 }}>
+                  <div style={{ color: "#e2e8f0", fontWeight: 600 }}>{currentPlaylistItem.segmentId} · {currentPlaylistItem.scene || "未命名镜头"}</div>
+                  <div style={{ color: "#7b8797", fontSize: 12, marginTop: 3 }}>第 {playlistIndex + 1} / {videoPlaylist.length} 个已完成视频{currentPlaylistItem.duration ? ` · ${currentPlaylistItem.duration} 秒` : ""}</div>
+                </div>
+                <Space size={6}>
+                  <Button size="small" icon={<StepBackwardOutlined />} disabled={playlistIndex === 0} onClick={() => selectPlaylistItem(playlistIndex - 1)}>上一个</Button>
+                  <Button size="small" type="primary" icon={<StepForwardOutlined />} disabled={playlistIndex >= videoPlaylist.length - 1} onClick={() => selectPlaylistItem(playlistIndex + 1)}>下一个</Button>
+                </Space>
+              </div>
+            </div>
+            <div style={{ maxHeight: "calc(68vh + 62px)", overflowY: "auto", paddingRight: 2 }}>
+              {videoPlaylist.map((item, index) => {
+                const active = index === playlistIndex;
+                return <button key={item.id} onClick={() => selectPlaylistItem(index)} style={{ width: "100%", textAlign: "left", borderRadius: 8, padding: "9px 10px", marginBottom: 6, cursor: "pointer", border: active ? "1px solid #60a5fa" : "1px solid #27344a", background: active ? "rgba(59,130,246,0.16)" : "rgba(15,23,42,0.58)", color: "#dbeafe" }}><div style={{ fontSize: 12, fontWeight: 700 }}>{String(index + 1).padStart(2, "0")} · {item.segmentId}</div><div style={{ fontSize: 11, color: "#94a3b8", marginTop: 3, overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }}>{item.scene || "未命名镜头"}</div></button>;
+              })}
+            </div>
+          </div>
+        ) : <Empty description="暂无已完成的视频可连续观看" />}
+      </Modal>
 
       {/* ── Fullscreen image viewer ── */}
       {viewerOpen && (
@@ -2838,6 +2986,8 @@ export default function StoryboardCanvasPage() {
   const [batchVideoRendering, setBatchVideoRendering] = useState(false);
   const [batchVideoTotal, setBatchVideoTotal] = useState(0);
   const [batchVideoDone, setBatchVideoDone] = useState(0);
+  const storyboardTaskStatus = useProjectTaskStatus(pid, ["render_storyboard"]);
+  const videoTaskStatus = useProjectTaskStatus(pid, ["render_video"]);
 
   const [canvasNodes, setCanvasNodes] = useState<Node[]>([]);
   const [canvasEdges, setCanvasEdges] = useState<Edge[]>([]);
@@ -2952,6 +3102,7 @@ export default function StoryboardCanvasPage() {
         versions: savedNodeMap[seg.segment_id]?.data?.versions,
         currentVersionId: savedNodeMap[seg.segment_id]?.data?.currentVersionId,
         approvedVersionId: savedNodeMap[seg.segment_id]?.data?.approvedVersionId,
+        scriptText: seg.original_script_text || "",
         order: i,
       }));
 
@@ -2976,6 +3127,7 @@ export default function StoryboardCanvasPage() {
               name: a.name || a.id,
               kind: a.type,  // 后端资产数据使用 type 字段
               imageUrl: a.path ? resolveUrl(a.path, pid) : undefined,
+              characterAssetId: a.character_asset_id || "",
             });
           }
         }
@@ -3051,6 +3203,7 @@ export default function StoryboardCanvasPage() {
                 duration: n.data?.duration || matchedFrame?.duration || 0,
                 prompt: n.data?.prompt || matchedFrame?.preview || "",
                 videoUrl: n.data?.videoUrl || "",
+                videoPosterUrl: n.data?.videoPosterUrl || "",
                 status: n.data?.status || "none",
                 renderJobId: n.data?.renderJobId || null,
                 arkTaskId: n.data?.arkTaskId || "",
@@ -3171,6 +3324,25 @@ export default function StoryboardCanvasPage() {
               (target?.type === "storyboardNode" || target?.type === "videoNode");
             if (isNonDataFlowEdge) removedNonDataFlowEdges = true;
             if (isNonDataFlowEdge) return false;
+            const isOldAutoVideoAssetEdge = e.id.startsWith(AUTO_VIDEO_EDGE_PREFIX) &&
+              source?.type === "assetNode" && target?.type === "videoNode";
+            if (isOldAutoVideoAssetEdge) {
+              const segmentId = String((target.data as any)?.segmentId || target.id.replace(/^video-/, ""));
+              const frame = frameList.find((item) => item.segmentId === segmentId);
+              const asset = assetMap.get((source.data as any)?.assetId || source.id.replace(/^asset-/, ""));
+              if (frame && asset?.type === "sound") {
+                const latestPrompt = String((target.data as any)?.prompt || frame.preview || "");
+                const shouldKeep = soundAssetIsUsed(
+                  { id: asset.id, name: asset.name || asset.id, kind: asset.type, characterAssetId: asset.character_asset_id },
+                  latestPrompt,
+                  frame.scriptText,
+                );
+                if (!shouldKeep) {
+                  removedNonDataFlowEdges = true;
+                  return false;
+                }
+              }
+            }
             return canConnectNodes(source, target);
           });
         // Add missing segment→segment edges
@@ -3213,7 +3385,12 @@ export default function StoryboardCanvasPage() {
           // segment → video
           // asset → video
           const segAssetsList = segAssets.get(segNode.id) || segAssets.get(segId) || [];
+          const frame = frameList.find((item) => item.segmentId === segId);
           for (const a of segAssetsList) {
+            if (frame && !shouldAutoLinkVideoAsset(a, {
+              ...frame,
+              preview: String((vn.data as any)?.prompt || frame.preview || ""),
+            })) continue;
             const assetVideoKey = `asset-${a.id}->${vn.id}`;
             if (!existingEdgeKeys.has(assetVideoKey)) {
               existingEdgeKeys.add(assetVideoKey);
@@ -3298,6 +3475,7 @@ export default function StoryboardCanvasPage() {
                               data: {
                                 ...n.data,
                                 videoUrl: nodeData.data.videoUrl,
+                                videoPosterUrl: nodeData.data.videoPosterUrl || "",
                                 status: "ready",
                                 isGenerating: false,
                                 renderJobId: null,
@@ -3411,6 +3589,7 @@ export default function StoryboardCanvasPage() {
             patch = {
               ...(patch || {}),
               videoUrl: remoteData.videoUrl,
+              videoPosterUrl: remoteData.videoPosterUrl || "",
               status: remoteData.status || "ready",
               renderJobId: remoteData.renderJobId || null,
               arkTaskId: remoteData.arkTaskId || "",
@@ -3674,6 +3853,7 @@ export default function StoryboardCanvasPage() {
             role: item.role,
             name: item.name,
             media_type: item.mediaType,
+            asset_id: item.assetId,
           })),
           { duration, resolution: "480p" },
         );
@@ -3703,6 +3883,7 @@ export default function StoryboardCanvasPage() {
             if (job.status === "success") {
               const result = typeof job.result === "string" ? JSON.parse(job.result || "{}") : (job.result || {});
               const videoUrl = result.video_url || "";
+              const thumbnailUrl = result.thumbnail_url || "";
               const usage = result.usage || {};
               const cost = result.estimated_cost || null;
               setCanvasNodes((nds) => {
@@ -3716,7 +3897,8 @@ export default function StoryboardCanvasPage() {
                             {
                               id: `${jobId}-video`,
                               kind: "video",
-                              url: videoUrl,
+                        url: videoUrl,
+                        thumbnailUrl,
                               prompt: finalPrompt,
                               jobId,
                               provider: "volcengine",
@@ -4019,6 +4201,7 @@ export default function StoryboardCanvasPage() {
               role: mediaItem.role,
               name: mediaItem.name,
               media_type: mediaItem.mediaType,
+              asset_id: mediaItem.assetId,
             })),
             { duration, resolution: "480p" },
           );
@@ -4059,6 +4242,7 @@ export default function StoryboardCanvasPage() {
                   if (job.status === "success") {
                     const result = typeof job.result === "string" ? JSON.parse(job.result || "{}") : (job.result || {});
                     const videoUrl = result.video_url || "";
+                    const thumbnailUrl = result.thumbnail_url || "";
                     setCanvasNodes((nds) => {
                       const updated = nds.map((n: any) =>
                         n.id === item.nodeId
@@ -4071,6 +4255,7 @@ export default function StoryboardCanvasPage() {
                                     id: `${item.jobId}-video`,
                                     kind: "video",
                                     url: videoUrl,
+                                    thumbnailUrl,
                                     prompt: item.finalPrompt,
                                     jobId: item.jobId,
                                     provider: "volcengine",
@@ -4211,7 +4396,7 @@ export default function StoryboardCanvasPage() {
         }
         if (nodeType === "videoNode") {
           return { id: n.id, type: nodeType, position: n.position,
-            data: { segmentId: n.data?.segmentId, scene: n.data?.scene, duration: n.data?.duration, prompt: n.data?.prompt, videoUrl: n.data?.videoUrl, status: n.data?.status, renderJobId: n.data?.renderJobId, arkTaskId: n.data?.arkTaskId, versions: n.data?.versions, currentVersionId: n.data?.currentVersionId, approvedVersionId: n.data?.approvedVersionId } };
+            data: { segmentId: n.data?.segmentId, scene: n.data?.scene, duration: n.data?.duration, prompt: n.data?.prompt, videoUrl: n.data?.videoUrl, videoPosterUrl: n.data?.videoPosterUrl, status: n.data?.status, renderJobId: n.data?.renderJobId, arkTaskId: n.data?.arkTaskId, versions: n.data?.versions, currentVersionId: n.data?.currentVersionId, approvedVersionId: n.data?.approvedVersionId } };
         }
         if (nodeType === "exportImageNode") {
           return { id: n.id, type: nodeType, position: n.position,
@@ -4306,12 +4491,12 @@ export default function StoryboardCanvasPage() {
                 canUndo={canUndo}
                 canRedo={canRedo}
                 onBatchRender={handleBatchRender}
-                batchRendering={batchRendering}
-                batchTotal={batchTotal}
+                batchRendering={batchRendering || storyboardTaskStatus.isRunning}
+                batchTotal={batchTotal || storyboardTaskStatus.jobs.filter((job) => job.status === "pending" || job.status === "running").length}
                 batchDone={batchDone}
                 onBatchVideoRender={handleBatchVideoRender}
-                batchVideoRendering={batchVideoRendering}
-                batchVideoTotal={batchVideoTotal}
+                batchVideoRendering={batchVideoRendering || videoTaskStatus.isRunning}
+                batchVideoTotal={batchVideoTotal || videoTaskStatus.jobs.filter((job) => job.status === "pending" || job.status === "running").length}
                 batchVideoDone={batchVideoDone}
                 saveTimerRef={saveTimerRef}
                 nodesVersion={nodesVersion}

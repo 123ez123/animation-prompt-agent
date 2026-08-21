@@ -1,11 +1,12 @@
 import { useCallback, useEffect, useRef, useState } from "react";
 import { useParams } from "react-router-dom";
-import { App, Button, Card, Empty, Space, Spin, Tag, Typography } from "antd";
-import { CheckCircleOutlined, EditOutlined, RobotOutlined } from "@ant-design/icons";
+import { Alert, App, Button, Card, Empty, Space, Spin, Tag, Typography } from "antd";
+import { CheckCircleOutlined, EditOutlined, LoadingOutlined, RobotOutlined } from "@ant-design/icons";
 import { getDocument, getProject, saveDocument } from "../api/client";
 import PageHeader from "../components/layout/PageHeader";
 import ExpandableTextArea from "../components/common/ExpandableTextArea";
 import { useProjectStore } from "../store/projectStore";
+import { useProjectTaskStatus } from "../hooks/useProjectTaskStatus";
 
 export default function DirectorStatementPage() {
   const { pid } = useParams<{ pid: string }>();
@@ -25,6 +26,8 @@ export default function DirectorStatementPage() {
   const segDirectorMapRef = useRef<Record<string, string>>({});
   const editRevisionRef = useRef(0);
   const saveInFlightRef = useRef(false);
+  const directorTaskStatus = useProjectTaskStatus(pid, ["generate_director_statements"]);
+  const lastSyncedDirectorJobRef = useRef("");
 
   const load = useCallback(async () => {
     if (!pid) return;
@@ -61,6 +64,13 @@ export default function DirectorStatementPage() {
     setAgentOpen(false);
     load();
   }, [load, setAgentOpen]);
+
+  useEffect(() => {
+    const job = directorTaskStatus.latestJob;
+    if (!job || job.status !== "success" || lastSyncedDirectorJobRef.current === job.id) return;
+    lastSyncedDirectorJobRef.current = job.id;
+    void load();
+  }, [directorTaskStatus.latestJob?.id, directorTaskStatus.latestJob?.status, load]);
 
   const handleSave = async (silent = false) => {
     if (!pid || !episodeData || saveInFlightRef.current) return;
@@ -128,6 +138,23 @@ export default function DirectorStatementPage() {
         }
       />
 
+      {directorTaskStatus.isRunning && (
+        <Alert
+          type="info"
+          showIcon
+          icon={<LoadingOutlined spin />}
+          message="正在生成分段导演阐述"
+          description={directorTaskStatus.runningJob?.progress || "离开页面后任务仍会继续，返回时会自动恢复进度。"}
+          style={{ marginBottom: 14 }}
+        />
+      )}
+      {!directorTaskStatus.isRunning && directorTaskStatus.latestJob?.status === "success" && (
+        <Alert type="success" showIcon message="最近一次分段导演阐述已生成" description="最新结果已自动载入下方各分段。" style={{ marginBottom: 14 }} />
+      )}
+      {!directorTaskStatus.isRunning && directorTaskStatus.latestJob?.status === "failed" && (
+        <Alert type="error" showIcon message="最近一次分段导演阐述生成失败" description={directorTaskStatus.latestJob.error || "未知错误"} style={{ marginBottom: 14 }} />
+      )}
+
       <Card
         title="整集导演总阐述（导演手写）"
         style={{ marginBottom: 14, border: "1px solid var(--border-default)", background: "var(--bg-card)" }}
@@ -158,7 +185,7 @@ export default function DirectorStatementPage() {
           <Card
             size="small"
             title="分段导演阐述"
-            extra={<Button type="primary" icon={<RobotOutlined />} onClick={openDirectingAssistant}>AI 帮我写分段阐述</Button>}
+            extra={<Button type="primary" icon={directorTaskStatus.isRunning ? <LoadingOutlined spin /> : <RobotOutlined />} onClick={openDirectingAssistant}>{directorTaskStatus.isRunning ? "查看生成进度" : "AI 帮我写分段阐述"}</Button>}
             style={{ marginBottom: 8, border: "1px solid var(--border-default)", background: "var(--bg-card)" }}
           >
             <Typography.Text type="secondary">

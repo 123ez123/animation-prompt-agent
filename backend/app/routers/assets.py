@@ -974,8 +974,15 @@ async def rewrite_asset_prompt_by_style(pid: str, aid: str, db: Session = Depend
     from ..routers.settings import load_asset_style_skill
     from ..services.ai_clients import llm_client
 
-    style_id = str(data.get("asset_style_skill_id") or "cinematic-stylized-3d")
+    from ..routers.global_visual_direction import published_visual_direction
+    global_visual = published_visual_direction(db, pid)
+    style_id = str((global_visual or {}).get("visual_skill_id") or data.get("asset_style_skill_id") or "cinematic-stylized-3d")
     style_skill = load_asset_style_skill(style_id)
+    global_prompt = "\n".join(
+        str(item.get("prompt") or "").strip()
+        for item in (global_visual or {}).get("cards", [])[:3]
+        if item.get("prompt")
+    )
     current_prompt = str(asset.get("gen_prompt") or "").strip()
     asset_type = {"character": "角色", "location": "场景", "prop": "道具", "vehicle": "载具"}.get(asset.get("type"), "资产")
     story_context = _asset_story_context(data, aid)
@@ -990,6 +997,9 @@ async def rewrite_asset_prompt_by_style(pid: str, aid: str, db: Session = Depend
 
 当前项目的资产风格 Skill（只控制风格，不改构图）：
 {style_skill}
+
+已发布的全局视觉定调（如有，优先级高于通用模板）：
+{global_prompt or "暂无；沿用兼容模式"}
 """
     instruction = """你是资产提示词编辑器。只输出一条可直接生图的中文提示词，不要解释。
 任务是把当前提示词的视觉风格改写为项目资产风格 Skill；绝不是重新分析剧本或重新设计资产。
@@ -1059,7 +1069,9 @@ async def _generate_asset_image_now(pid: str, aid: str, body: dict, db: Session,
     print(f"[资产生成] {aid} body.prompt={custom_prompt[:60]!r}", flush=True)
     # 每个项目可选择一套资产风格 Skill；旧项目没有保存选择时回退截图反推的默认风格。
     from ..routers.settings import load_asset_style_skill
-    asset_style_skill_id = str(data.get("asset_style_skill_id") or "cinematic-stylized-3d")
+    from ..routers.global_visual_direction import published_visual_direction
+    published_global_visual = published_visual_direction(db, pid)
+    asset_style_skill_id = str((published_global_visual or {}).get("visual_skill_id") or data.get("asset_style_skill_id") or "cinematic-stylized-3d")
     asset_style_skill = load_asset_style_skill(asset_style_skill_id)
 
     if custom_prompt:
@@ -1280,7 +1292,30 @@ async def _generate_asset_image_now(pid: str, aid: str, body: dict, db: Session,
     if "固定硬约束" not in image_prompt:
         image_prompt = f"{image_prompt.strip()}{fixed_negative_rules}"
 
+    # 全局视觉定调只读取显式发布的冻结快照；候选图和未发布改动不会影响资产。
+    from ..routers.global_visual_direction import published_visual_direction
+    global_visual = published_visual_direction(db, pid)
+    if global_visual:
+        global_cards = global_visual.get("cards", [])
+        global_prompts = [str(item.get("prompt") or "").strip() for item in global_cards if item.get("prompt")]
+        if global_prompts:
+            image_prompt = (
+                f"{image_prompt.strip()}\n\n"
+                "【已发布的全局视觉母版约束】以下内容只统一画风、材质、色彩与摄影气质，"
+                "不得改变本资产身份、结构、服装、状态与既定版式：\n"
+                + "\n".join(f"- {text}" for text in global_prompts[:3])
+            )
+
     reference_images: list[str] = []
+    # 普通主资产可读取最多两张全局母版；状态派生仍严格只读直属母资产。
+    if global_visual and not is_state_variant:
+        from ..routers.ai import _asset_to_data_uri
+        for visual in global_visual.get("cards", []):
+            uri = _asset_to_data_uri(pid, {"path": visual.get("image_path", "")})
+            if uri:
+                reference_images.append(uri)
+            if len(reference_images) >= 2:
+                break
     if is_state_variant:
         if not base_asset:
             raise HTTPException(400, f"状态资产 {aid} 缺少有效 base_asset_id，无法从主资产派生")

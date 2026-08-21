@@ -286,7 +286,7 @@ def delete_anchor_card(pid: str, body: dict, db: Session = Depends(get_db)):
     return {"ok": True, "scene": scene, "version": ad_doc.version, "deleted_scenes": data["deleted_scenes"]}
 
 
-async def _draft_art_prompt(scene: str, segments: list[dict], assets: list[dict], skill_id: str = "default") -> str:
+async def _draft_art_prompt(scene: str, segments: list[dict], assets: list[dict], skill_id: str = "default", global_visual: dict | None = None) -> str:
     """LLM 美术指导读剧本 + 资产，起草该场景的光/色/氛围定调提示词。失败回退默认模板。"""
     scene_segs = [s for s in segments if s.get("scene") == scene]
     asset_lines = []
@@ -304,11 +304,17 @@ async def _draft_art_prompt(scene: str, segments: list[dict], assets: list[dict]
     )
 
     system = load_art_direction_skill(skill_id)
+    global_lines = "\n".join(
+        f"- {item.get('title', item.get('card_id', ''))}: {item.get('prompt', '')}"
+        for item in (global_visual or {}).get("cards", [])
+        if item.get("prompt")
+    )
     user = (
         f"场景：{scene}\n\n"
         f"该场景剧本片段：\n{script_snippet or '（无）'}\n\n"
         f"该场景关联资产：\n" + ("\n".join(asset_lines) if asset_lines else "（无）") +
-        "\n\n请给出该场景的美术定调提示词。"
+        f"\n\n已发布的全局视觉定调（必须继承媒介、材质和总体色彩科学，不得重新定义全片画风）：\n{global_lines or '暂无；使用旧流程兼容模式'}"
+        "\n\n请只给出该场景的光位、主色调、色温、对比度、空气感和氛围执行提示词。"
     )
     try:
         reply = await llm_client.chat(
@@ -391,12 +397,21 @@ async def _run_art_direction_generate(pid: str, job_id: str, scene: str, prompt:
         segments = episode_data.get("segments", [])
         assets = episode_data.get("assets", [])
 
+        from ..routers.global_visual_direction import published_visual_direction
+        global_visual = published_visual_direction(db, pid)
+        global_ref_uris = [
+            uri for uri in (
+                _asset_to_data_uri(pid, {"path": item.get("image_path", "")})
+                for item in (global_visual or {}).get("cards", [])[:2]
+            ) if uri
+        ]
         ref_assets = _scene_assets(scene, segments, assets)
-        ref_uris = [u for u in (_asset_to_data_uri(pid, a) for a in ref_assets) if u]
+        asset_ref_uris = [u for u in (_asset_to_data_uri(pid, a) for a in ref_assets) if u]
+        ref_uris = [*global_ref_uris, *asset_ref_uris]
 
         # 定调提示词：用户手写 > LLM 起草 > 默认模板；起草用项目选中的美术指导 Skill。
         skill_id = _project_art_direction_skill_id(db, pid)
-        draft = prompt or await _draft_art_prompt(scene, segments, assets, skill_id)
+        draft = prompt or await _draft_art_prompt(scene, segments, assets, skill_id, global_visual)
         image_prompt = f"{draft.strip()}\n\n{_ART_ANCHOR_SUFFIX}"
 
         job = db.query(Job).filter_by(id=job_id).first()

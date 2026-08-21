@@ -6,8 +6,11 @@ import base64
 import json
 import re
 import secrets
+import shutil
+import tempfile
 import threading
 import time
+import wave
 from io import BytesIO
 from pathlib import Path
 
@@ -33,6 +36,7 @@ VIDEO_REFERENCE_JPEG_QUALITY = 92
 # Keep a margin below the provider's undocumented HTTP body ceiling. We reject
 # visibly rather than silently dropping a character or scene reference.
 VIDEO_REQUEST_SAFE_BYTES = 18 * 1024 * 1024
+VIDEO_REFERENCE_AUDIO_SAFE_SECONDS = 15.0
 # 批量构图图不能把几十个任务同时推给上游。这个限制覆盖所有批次，避免多个
 # 浏览器页面同时点击“批量生成”时又形成一次突发流量。
 _batch_render_semaphore = asyncio.Semaphore(3)
@@ -294,6 +298,22 @@ def _remove_legacy_edges_to_freeform_nodes(storyboard: dict) -> dict:
     return storyboard
 
 
+def _storyboard_text_quality(payload: dict) -> tuple[int, int, int]:
+    """Return CJK, Latin-1 supplement, and replacement-character counts.
+
+    A stale page can occasionally submit text that was decoded with the wrong
+    Windows code page.  That payload is dramatically different from a healthy
+    Chinese storyboard (almost all CJK disappears and thousands of Latin-1
+    characters appear), so reject it before it can overwrite the last good
+    document.
+    """
+    text = json.dumps(payload, ensure_ascii=False)
+    cjk = sum("\u4e00" <= char <= "\u9fff" for char in text)
+    latin1 = sum("\u00c0" <= char <= "\u00ff" for char in text)
+    replacement = text.count("\ufffd")
+    return cjk, latin1, replacement
+
+
 @router.put("")
 def save_storyboard(pid: str, body: dict, silent: bool = Query(False), db: Session = Depends(get_db)):
     doc = db.query(Document).filter_by(project_id=pid, kind="storyboard").first()
@@ -302,6 +322,21 @@ def save_storyboard(pid: str, body: dict, silent: bool = Query(False), db: Sessi
             current = json.loads(doc.data)
         except (TypeError, json.JSONDecodeError):
             current = {"nodes": [], "edges": []}
+        current_cjk, current_latin1, _ = _storyboard_text_quality(current)
+        incoming_cjk, incoming_latin1, incoming_replacement = _storyboard_text_quality(body)
+        encoding_regression = (
+            current_cjk > 500
+            and incoming_cjk < current_cjk * 0.25
+            and (
+                incoming_latin1 > max(1000, current_latin1 * 20)
+                or incoming_replacement > 100
+            )
+        )
+        if encoding_regression:
+            raise HTTPException(
+                status_code=409,
+                detail="检测到画布文本编码异常，已阻止覆盖正常数据。请刷新页面后重试。",
+            )
         body = _preserve_completed_media(current, body)
     body = _remove_legacy_edges_to_freeform_nodes(body)
     data_str = json.dumps(body, ensure_ascii=False)
@@ -741,6 +776,155 @@ def _local_file_to_data_uri(pid: str, url: str, allowed_prefix: str = "") -> str
     return f"data:{mime};base64,{base64.b64encode(raw).decode()}"
 
 
+def _local_media_path(pid: str, url: str) -> Path | None:
+    """Resolve a local /files URL without ever allowing path traversal."""
+    if not url.startswith("/files/"):
+        return None
+    parts = url[len("/files/"):].split("/", 1)
+    if len(parts) != 2:
+        return None
+    source_pid, relative = parts
+    try:
+        root = project_data_dir(source_pid or pid).resolve()
+        full = (root / relative).resolve()
+        full.relative_to(root)
+    except (ValueError, OSError):
+        return None
+    return full if full.is_file() else None
+
+
+async def _create_video_thumbnail(
+    pid: str,
+    video_url: str,
+    node_id: str,
+    job_id: str,
+    storage,
+) -> str:
+    """Extract one small static poster without keeping a browser video decoder alive."""
+    ffmpeg = shutil.which("ffmpeg")
+    if not ffmpeg or not video_url:
+        return ""
+    local_video = _local_media_path(pid, video_url)
+    source = str(local_video) if local_video else video_url
+    try:
+        with tempfile.TemporaryDirectory(prefix="canvas-video-poster-") as temp_dir:
+            output = Path(temp_dir) / "poster.jpg"
+            for seek_seconds in ("0.5", "0"):
+                process = await asyncio.create_subprocess_exec(
+                    ffmpeg,
+                    "-hide_banner", "-loglevel", "error",
+                    "-ss", seek_seconds,
+                    "-i", source,
+                    "-frames:v", "1",
+                    "-vf", "scale=480:270:force_original_aspect_ratio=decrease,pad=480:270:(ow-iw)/2:(oh-ih)/2",
+                    "-q:v", "5",
+                    "-y", str(output),
+                    stdout=asyncio.subprocess.DEVNULL,
+                    stderr=asyncio.subprocess.DEVNULL,
+                )
+                try:
+                    await asyncio.wait_for(process.wait(), timeout=30)
+                except asyncio.TimeoutError:
+                    process.kill()
+                    await process.wait()
+                    continue
+                if process.returncode == 0 and output.is_file() and output.stat().st_size:
+                    relative = f"videos/thumbnails/{node_id}-{job_id}.jpg"
+                    return await storage.save(pid, relative, output.read_bytes())
+    except (OSError, ValueError):
+        pass
+    # Poster failure must never turn an otherwise successful paid video task into a failure.
+    return ""
+
+
+def _trim_mp3_bytes(raw: bytes, max_seconds: float) -> tuple[bytes, float, float]:
+    """Keep complete MP3 frames up to max_seconds; never rewrite the source file."""
+    start = 0
+    if raw.startswith(b"ID3") and len(raw) >= 10:
+        size = ((raw[6] & 0x7F) << 21) | ((raw[7] & 0x7F) << 14) | ((raw[8] & 0x7F) << 7) | (raw[9] & 0x7F)
+        start = min(len(raw), 10 + size)
+    prefix = raw[:start]
+    frames: list[bytes] = []
+    offset = start
+    total_duration = 0.0
+    sent_duration = 0.0
+    bitrate_v1_l3 = [0, 32, 40, 48, 56, 64, 80, 96, 112, 128, 160, 192, 224, 256, 320, 0]
+    bitrate_v2_l3 = [0, 8, 16, 24, 32, 40, 48, 56, 64, 80, 96, 112, 128, 144, 160, 0]
+    sample_rates = [44100, 48000, 32000]
+    while offset + 4 <= len(raw):
+        header = int.from_bytes(raw[offset:offset + 4], "big")
+        if (header & 0xFFE00000) != 0xFFE00000:
+            offset += 1
+            continue
+        version_bits = (header >> 19) & 0x3
+        layer_bits = (header >> 17) & 0x3
+        bitrate_index = (header >> 12) & 0xF
+        sample_index = (header >> 10) & 0x3
+        padding = (header >> 9) & 0x1
+        if version_bits == 1 or layer_bits != 1 or bitrate_index in (0, 15) or sample_index == 3:
+            offset += 1
+            continue
+        mpeg1 = version_bits == 3
+        bitrate = (bitrate_v1_l3 if mpeg1 else bitrate_v2_l3)[bitrate_index]
+        sample_rate = sample_rates[sample_index]
+        if version_bits == 2:
+            sample_rate //= 2
+        elif version_bits == 0:
+            sample_rate //= 4
+        frame_size = int((144000 if mpeg1 else 72000) * bitrate / sample_rate + padding)
+        if frame_size <= 4 or offset + frame_size > len(raw):
+            break
+        frame_duration = (1152 if mpeg1 else 576) / sample_rate
+        total_duration += frame_duration
+        if sent_duration + frame_duration <= max_seconds + 0.001:
+            frames.append(raw[offset:offset + frame_size])
+            sent_duration += frame_duration
+        offset += frame_size
+    if not frames:
+        return raw, 0.0, 0.0
+    return prefix + b"".join(frames), total_duration, sent_duration
+
+
+def _trim_wav_bytes(raw: bytes, max_seconds: float) -> tuple[bytes, float, float]:
+    source = BytesIO(raw)
+    output = BytesIO()
+    with wave.open(source, "rb") as reader:
+        rate = reader.getframerate()
+        total_frames = reader.getnframes()
+        keep_frames = min(total_frames, max(1, int(rate * max_seconds)))
+        with wave.open(output, "wb") as writer:
+            writer.setparams(reader.getparams())
+            writer.writeframes(reader.readframes(keep_frames))
+    return output.getvalue(), total_frames / rate, keep_frames / rate
+
+
+def _video_reference_audio_to_data_uri(pid: str, url: str, max_seconds: float) -> tuple[str | None, dict]:
+    """Trim local MP3/WAV references in memory so the provider's 15.2s total limit is respected."""
+    stats = {"source_seconds": 0.0, "sent_seconds": 0.0, "trimmed": False}
+    full = _local_media_path(pid, url)
+    if not full:
+        # Remote/data URLs cannot be safely rewritten here; keep compatibility and let the provider fetch them.
+        return _local_file_to_data_uri(pid, url), stats
+    raw = full.read_bytes()
+    suffix = full.suffix.lower()
+    try:
+        if suffix == ".mp3":
+            encoded, source_seconds, sent_seconds = _trim_mp3_bytes(raw, max_seconds)
+        elif suffix == ".wav":
+            encoded, source_seconds, sent_seconds = _trim_wav_bytes(raw, max_seconds)
+        else:
+            encoded, source_seconds, sent_seconds = raw, 0.0, 0.0
+    except (OSError, ValueError, wave.Error):
+        encoded, source_seconds, sent_seconds = raw, 0.0, 0.0
+    stats.update({
+        "source_seconds": round(source_seconds, 3),
+        "sent_seconds": round(sent_seconds, 3),
+        "trimmed": bool(source_seconds and sent_seconds and sent_seconds + 0.01 < source_seconds),
+    })
+    mime = _MIME_MAP.get(suffix, "application/octet-stream")
+    return f"data:{mime};base64,{base64.b64encode(encoded).decode()}", stats
+
+
 def _video_reference_image_to_data_uri(pid: str, url: str) -> tuple[str | None, int, int]:
     """Create an in-memory 2048px high-quality JPEG for a video reference.
 
@@ -841,30 +1025,45 @@ def _build_video_content(pid: str, prompt: str, reference_media: list[dict]) -> 
     voice_count = 0
     content: list[dict] = []
     image_ref_lines: list[str] = []
-    voice_refs: list[tuple[int, str]] = []
+    voice_refs: list[tuple[int, str, str]] = []
     stats = {
         "images": 0, "audio": 0, "skipped": 0,
         "image_source_bytes": 0, "image_compressed_bytes": 0,
         "reference_max_edge": VIDEO_REFERENCE_MAX_EDGE,
         "reference_jpeg_quality": VIDEO_REFERENCE_JPEG_QUALITY,
+        "audio_source_seconds": 0.0,
+        "audio_sent_seconds": 0.0,
+        "audio_trimmed": 0,
     }
+
+    audio_ref_count = sum(
+        1 for ref in reference_media[:12]
+        if str(ref.get("media_type") or ref.get("mediaType") or "image") == "audio"
+        or "音色" in str(ref.get("role") or "")
+        or "声音" in str(ref.get("role") or "")
+    )
+    per_audio_limit = VIDEO_REFERENCE_AUDIO_SAFE_SECONDS / max(1, audio_ref_count)
 
     for ref in reference_media[:12]:
         url = str(ref.get("url") or "").strip()
         media_type = str(ref.get("media_type") or ref.get("mediaType") or "image")
         name = str(ref.get("name") or "参考素材")
         role = str(ref.get("role") or "")
+        asset_id = str(ref.get("asset_id") or ref.get("assetId") or "")
         if not url:
             continue
         if media_type == "audio" or "音色" in role or "声音" in role:
-            uri = _local_file_to_data_uri(pid, url)
+            uri, audio_stats = _video_reference_audio_to_data_uri(pid, url, per_audio_limit)
             if not uri:
                 stats["skipped"] += 1
                 continue
             voice_count += 1
-            voice_refs.append((voice_count, _voice_reference_name(name)))
+            voice_refs.append((voice_count, _voice_reference_name(name), asset_id))
             content.append({"type": "audio_url", "audio_url": {"url": uri}, "role": "reference_audio"})
             stats["audio"] += 1
+            stats["audio_source_seconds"] += float(audio_stats["source_seconds"])
+            stats["audio_sent_seconds"] += float(audio_stats["sent_seconds"])
+            stats["audio_trimmed"] += int(bool(audio_stats["trimmed"]))
         else:
             uri, source_bytes, compressed_bytes = _video_reference_image_to_data_uri(pid, url)
             if not uri:
@@ -878,11 +1077,27 @@ def _build_video_content(pid: str, prompt: str, reference_media: list[dict]) -> 
             stats["image_compressed_bytes"] += compressed_bytes
 
     cleaned = _dedupe_generation_spec(_strip_auto_reference_text(prompt))
+    # Rebind old @voiceN tokens by asset name before assigning the compact @AudioN list.
+    # This prevents removing one silent voice from shifting every later speaker to the wrong sample.
+    replacements: list[tuple[int, int]] = []
+    for new_number, voice_name, _asset_id in voice_refs:
+        escaped_name = re.escape(voice_name).replace(r"\ ", r"\s*")
+        match = re.search(rf"@(?:voice|audio)(\d+)[^\n]*{escaped_name}", prompt, flags=re.IGNORECASE)
+        if match:
+            replacements.append((int(match.group(1)), new_number))
+    for old_number, new_number in replacements:
+        cleaned = re.sub(
+            rf"@(?:voice|audio){old_number}\b",
+            f"__VOICE_REF_{new_number}__",
+            cleaned,
+            flags=re.IGNORECASE,
+        )
+    cleaned = re.sub(r"__VOICE_REF_(\d+)__", lambda match: f"@Audio{match.group(1)}", cleaned)
     reference_parts: list[str] = []
     if voice_refs:
         # 音频参考是整条视频的全局输入，而不是逐帧附件。放在最前面并固定编号、角色、
         # 执行顺序，避免模型在冗长的镜头描述后把多个音色混成泛化的“人声参考”。
-        voice_map = "；".join(f"@Audio{number}=「{name}」" for number, name in voice_refs)
+        voice_map = "；".join(f"@Audio{number}=「{name}」" for number, name, _asset_id in voice_refs)
         reference_parts.append(
             "【全局音色参考｜最高优先级】\n"
             f"本视频已直接上传角色音色样本，顺序不可互换：{voice_map}。\n"
@@ -907,6 +1122,8 @@ def _build_video_content(pid: str, prompt: str, reference_media: list[dict]) -> 
 
     content.insert(0, {"type": "text", "text": final_prompt})
     stats["content_bytes"] = len(json.dumps(content, ensure_ascii=False, separators=(",", ":")).encode("utf-8"))
+    stats["audio_source_seconds"] = round(stats["audio_source_seconds"], 3)
+    stats["audio_sent_seconds"] = round(stats["audio_sent_seconds"], 3)
     return content, stats
 
 
@@ -1370,6 +1587,7 @@ async def _render_video(
         from ..services.storage_backend import get_storage
         storage = get_storage()
         saved_url = await storage.save_from_url(pid, relative_url, video_url)
+        thumbnail_url = await _create_video_thumbnail(pid, saved_url, node_id, job_id, storage)
 
         lock = _get_storyboard_lock(pid)
         with lock:
@@ -1383,6 +1601,7 @@ async def _render_video(
                         "id": f"{job_id}-video",
                         "kind": "video",
                         "url": saved_url,
+                        "thumbnailUrl": thumbnail_url,
                         "prompt": prompt,
                         "jobId": job_id,
                         "provider": "volcengine",
@@ -1392,6 +1611,7 @@ async def _render_video(
                         "createdAt": int(time.time()),
                         "status": "ready",
                     }, "videoUrl", saved_url)
+                    data["videoPosterUrl"] = thumbnail_url
                     data["status"] = "ready"
                     data["renderJobId"] = None
                     data["arkTaskId"] = ark_task_id
@@ -1415,6 +1635,7 @@ async def _render_video(
                         "duration": duration,
                         "prompt": prompt,
                         "videoUrl": saved_url,
+                        "videoPosterUrl": thumbnail_url,
                         "status": "ready",
                         "arkTaskId": ark_task_id,
                         "currentVersionId": f"{job_id}-video",
@@ -1422,6 +1643,7 @@ async def _render_video(
                             "id": f"{job_id}-video",
                             "kind": "video",
                             "url": saved_url,
+                            "thumbnailUrl": thumbnail_url,
                             "prompt": prompt,
                             "jobId": job_id,
                             "provider": "volcengine",
@@ -1447,6 +1669,7 @@ async def _render_video(
                 "node_id": node_id,
                 "ark_task_id": ark_task_id,
                 "video_url": saved_url,
+                "thumbnail_url": thumbnail_url,
                 "usage": usage,
                 "estimated_cost": _estimate_video_cost(usage),
                 "reference_media": reference_stats,
@@ -1464,6 +1687,7 @@ async def _render_video(
                 "resolution": resolution,
                 "reference_media": reference_stats,
                 "video_url": saved_url,
+                "thumbnail_url": thumbnail_url,
             },
         )
         db.commit()

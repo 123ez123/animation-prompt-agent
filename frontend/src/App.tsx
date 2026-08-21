@@ -8,6 +8,7 @@ const ProjectListPage = lazy(() => import("./pages/ProjectListPage"));
 const NewProjectPage = lazy(() => import("./pages/NewProjectPage"));
 const ScriptAnalysisPage = lazy(() => import("./pages/ScriptAnalysisPage"));
 const DirectorStatementPage = lazy(() => import("./pages/DirectorStatementPage"));
+const GlobalVisualDirectionPage = lazy(() => import("./pages/GlobalVisualDirectionPage"));
 const AssetManagementPage = lazy(() => import("./pages/AssetManagementPage"));
 const ArtDirectionPage = lazy(() => import("./pages/ArtDirectionPage"));
 const PromptGenerationPage = lazy(() => import("./pages/PromptGenerationPage"));
@@ -29,6 +30,7 @@ export default function App() {
             <Route path="/projects/new" element={<NewProjectPage />} />
             <Route path="/projects/:pid/analyze" element={<ScriptAnalysisPage />} />
             <Route path="/projects/:pid/director" element={<DirectorStatementPage />} />
+            <Route path="/projects/:pid/global-visual-direction" element={<GlobalVisualDirectionPage />} />
             <Route path="/projects/:pid/assets" element={<AssetManagementPage />} />
             <Route path="/projects/:pid/art-direction" element={<ArtDirectionPage />} />
             <Route path="/projects/:pid/prompts" element={<PromptGenerationPage />} />

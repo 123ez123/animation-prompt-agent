@@ -10,6 +10,7 @@ interface VideoNodeData {
   duration?: number;
   prompt?: string;
   videoUrl?: string;
+  videoPosterUrl?: string;
   status?: "none" | "generating" | "ready" | "failed";
   /** Callbacks injected by parent canvas */
   onGenerateVideo?: (nodeId: string, prompt: string) => void;
@@ -30,6 +31,7 @@ interface CanvasMediaVersion {
   duration?: number;
   resolution?: string;
   status?: string;
+  thumbnailUrl?: string;
 }
 
 const NODE_W = 300;
@@ -42,6 +44,7 @@ function VideoNode({ data, selected, id }: NodeProps) {
     duration = 0,
     prompt: savedPrompt = "",
     videoUrl,
+    videoPosterUrl,
     status = "none",
     onGenerateVideo,
     isGenerating = false,
@@ -319,20 +322,12 @@ function VideoNode({ data, selected, id }: NodeProps) {
         {minimal ? (
           <PlayCircleOutlined style={{ fontSize: 20, color: "#a78bfa" }} />
         ) : isGen ? (
-          <div style={{ textAlign: "center", padding: 16 }}>
-            <div
-              style={{
-                width: 36,
-                height: 36,
-                borderRadius: "50%",
-                border: "3px solid rgba(167,139,250,0.2)",
-                borderTopColor: "#a78bfa",
-                animation: "spin 1s linear infinite",
-                margin: "0 auto",
-              }}
-            />
-            <div style={{ fontSize: 11, color: "#c4b5fd", marginTop: 8 }}>
-              AI 视频生成中...
+          <div className="canvas-generation-stage">
+            {videoPosterUrl && <img className="canvas-generation-backdrop" src={videoPosterUrl} alt="" loading="lazy" decoding="async" />}
+            <div className="canvas-generation-glass canvas-generation-glass-video">
+              <div className="canvas-generation-orbit"><VideoCameraOutlined /></div>
+              <div className="canvas-generation-title">AI 视频生成中...</div>
+              <div className="canvas-generation-subtitle">任务将在后台持续运行</div>
             </div>
           </div>
         ) : hasVideo && videoPlayerOpen ? (
@@ -350,6 +345,19 @@ function VideoNode({ data, selected, id }: NodeProps) {
               });
             }}
           />
+        ) : hasVideo && videoPosterUrl ? (
+          <button
+            type="button"
+            className="canvas-video-poster"
+            onClick={(event) => {
+              event.stopPropagation();
+              setVideoPlayerOpen(true);
+            }}
+            title="点击播放视频"
+          >
+            <img src={videoPosterUrl} alt={`${segmentId} 视频封面`} loading="lazy" decoding="async" />
+            <span className="canvas-video-poster-play"><PlayCircleOutlined /></span>
+          </button>
         ) : hasVideo ? (
           <button
             type="button"
@@ -648,7 +656,11 @@ function VideoNode({ data, selected, id }: NodeProps) {
                   background: version.id === currentVersionId ? "rgba(167,139,250,0.08)" : "#111827",
                 }}
               >
-                <video src={version.url} controls style={{ width: 220, aspectRatio: "16 / 9", objectFit: "cover", borderRadius: 6, background: "#050712" }} />
+                {version.thumbnailUrl ? (
+                  <img src={version.thumbnailUrl} alt="视频版本封面" loading="lazy" decoding="async" style={{ width: 220, aspectRatio: "16 / 9", objectFit: "cover", borderRadius: 6, background: "#050712" }} />
+                ) : (
+                  <video src={version.url} preload="metadata" controls style={{ width: 220, aspectRatio: "16 / 9", objectFit: "cover", borderRadius: 6, background: "#050712" }} />
+                )}
                 <div style={{ minWidth: 0 }}>
                   <div style={{ color: "#ede9fe", fontWeight: 600, marginBottom: 4 }}>
                     版本 {videoVersions.length - index}

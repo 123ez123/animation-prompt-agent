@@ -14,7 +14,7 @@ from .config import settings as app_settings
 from .database import engine, ensure_schema_migrations, SessionLocal
 from .models import Base, Document, Job, Project, ProjectFolder, User, UserSession
 from .services.auth import can_access_project, migrate_legacy_users
-from .routers import admin_system, ai, art_direction, assets, auth, chat, documents, logs, music, projects, settings, storyboard
+from .routers import admin_system, ai, art_direction, assets, auth, chat, documents, global_visual_direction, logs, music, projects, settings, storyboard
 from .services.document_backups import register_document_backup_events
 
 # 创建数据库表
@@ -150,6 +150,7 @@ app.include_router(documents.router)
 app.include_router(assets.router)
 app.include_router(ai.router)
 app.include_router(art_direction.router)
+app.include_router(global_visual_direction.router)
 app.include_router(storyboard.router)
 app.include_router(music.router)
 app.include_router(chat.router)

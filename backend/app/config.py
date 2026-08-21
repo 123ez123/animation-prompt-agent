@@ -70,6 +70,10 @@ class Settings:
     qwen_api_base: str = _env("QWEN_API_BASE", "https://dashscope.aliyuncs.com/compatible-mode/v1")
     qwen_model: str = _env("QWEN_MODEL", "qwen3.8-max")
 
+    # ── RunningHub LLM（复用 RunningHub 图片 API Key）──
+    runninghub_llm_api_base: str = _env("RUNNINGHUB_LLM_API_BASE", "https://llm.runninghub.ai/v1")
+    runninghub_llm_model: str = _env("RUNNINGHUB_LLM_MODEL", "google/gemini-3.7-flash")
+
     # ── Runninghub 图片生成 ──
     image_api_key: str = _env("IMAGE_API_KEY", "")
     image_api_base: str = _env("IMAGE_API_BASE", "https://www.runninghub.ai")
@@ -120,6 +124,7 @@ _field_names = [
     "llm_fallback_api_key", "llm_fallback_api_base", "llm_fallback_model",
     "vision_api_key", "vision_api_base", "vision_model",
     "qwen_api_key", "qwen_api_base", "qwen_model",
+    "runninghub_llm_api_base", "runninghub_llm_model",
     "image_api_key", "image_api_base",
     "image_endpoint", "image_to_image_endpoint", "image_to_image_alt_endpoint",
     "minimax_api_key", "minimax_api_base",

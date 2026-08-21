@@ -260,7 +260,7 @@ export const draftGlobalVisualPrompts = (pid: string) =>
 export const selectGlobalVisualSkill = (pid: string, skillId: string) =>
   api.post(`/projects/${pid}/global-visual-direction/select-skill`, { skill_id: skillId }).then((r) => r.data);
 export const rewriteGlobalVisualPrompt = (pid: string, cardId: string, prompt: string, feedback: string) =>
-  api.post(`/projects/${pid}/global-visual-direction/rewrite`, { card_id: cardId, prompt, feedback }).then((r) => r.data);
+  api.post(`/projects/${pid}/global-visual-direction/rewrite`, { card_id: cardId, prompt, feedback }).then((r) => r.data as { job_id: string; resumed?: boolean });
 export const generateGlobalVisualImage = (pid: string, cardId: string, prompt: string) =>
   api.post(`/projects/${pid}/global-visual-direction/generate`, { card_id: cardId, prompt }).then((r) => r.data as { job_id: string });
 export const uploadGlobalVisualImage = (pid: string, cardId: string, prompt: string, file: File) => {
@@ -272,6 +272,8 @@ export const uploadGlobalVisualImage = (pid: string, cardId: string, prompt: str
 };
 export const selectGlobalVisualVersion = (pid: string, cardId: string, versionId: string) =>
   api.post(`/projects/${pid}/global-visual-direction/select-version`, { card_id: cardId, version_id: versionId }).then((r) => r.data);
+export const deleteGlobalVisualVersion = (pid: string, cardId: string, versionId: string) =>
+  api.delete(`/projects/${pid}/global-visual-direction/version`, { data: { card_id: cardId, version_id: versionId } }).then((r) => r.data);
 export const publishGlobalVisualDirection = (pid: string) =>
   api.post(`/projects/${pid}/global-visual-direction/publish`).then((r) => r.data);
 export interface JobItem {
@@ -313,6 +315,7 @@ export const renderStoryboard = (
   referenceImages?: RenderReference[],
   mode?: string,
   freeform?: boolean,
+  ratio?: string,
 ) =>
   api.post(`/projects/${pid}/storyboard/render`, {
     segment_id: segmentId,
@@ -321,6 +324,7 @@ export const renderStoryboard = (
     reference_images: referenceImages,
     mode,
     freeform,
+    ratio,
   }).then((r) => r.data);
 
 export const batchRenderStoryboard = (
@@ -340,7 +344,7 @@ export const renderVideo = (
   nodeId: string,
   prompt: string,
   referenceMedia?: RenderReference[],
-  options?: { model?: string; duration?: number; resolution?: string; ratio?: string }
+  options?: { model?: string; duration?: number; resolution?: string; ratio?: string; segment_id?: string }
 ) =>
   api.post(`/projects/${pid}/storyboard/video-render`, {
     node_id: nodeId,
@@ -348,6 +352,17 @@ export const renderVideo = (
     reference_media: referenceMedia || [],
     ...options,
   }).then((r) => r.data);
+
+export const previewVideoManifest = (
+  pid: string,
+  nodeId: string,
+  segmentId: string,
+  referenceMedia?: RenderReference[],
+) => api.post(`/projects/${pid}/storyboard/video-manifest-preview`, {
+  node_id: nodeId,
+  segment_id: segmentId,
+  reference_media: referenceMedia || [],
+}).then((r) => r.data);
 
 // ── 画布图片上传 ──
 export const uploadCanvasImage = (pid: string, file: File) => {

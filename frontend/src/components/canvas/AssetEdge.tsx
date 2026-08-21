@@ -19,6 +19,7 @@ function AssetEdge({
   sourcePosition,
   targetPosition,
   selected,
+  markerEnd,
   data,
 }: EdgeProps) {
   const highlighted = Boolean(data?.highlighted);
@@ -46,6 +47,7 @@ function AssetEdge({
           animation: "none",
           opacity: dimmed ? 0.16 : selected || highlighted ? 1 : 0.6,
         }}
+        markerEnd={markerEnd}
       />
       {showLabel && (
         <EdgeLabelRenderer>

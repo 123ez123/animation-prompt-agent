@@ -26,6 +26,7 @@ from ..routers.ai import _asset_to_data_uri
 from ..routers.settings import load_art_direction_skill
 from ..services.ai_clients import image_gen_client, llm_client
 from ..services.operation_logs import add_operation_log
+from ..services.project_context import get_project_visual_style
 
 logger = logging.getLogger(__name__)
 
@@ -286,7 +287,7 @@ def delete_anchor_card(pid: str, body: dict, db: Session = Depends(get_db)):
     return {"ok": True, "scene": scene, "version": ad_doc.version, "deleted_scenes": data["deleted_scenes"]}
 
 
-async def _draft_art_prompt(scene: str, segments: list[dict], assets: list[dict], skill_id: str = "default", global_visual: dict | None = None) -> str:
+async def _draft_art_prompt(scene: str, segments: list[dict], assets: list[dict], skill_id: str = "default", global_visual: dict | None = None, project_visual_style: str = "") -> str:
     """LLM 美术指导读剧本 + 资产，起草该场景的光/色/氛围定调提示词。失败回退默认模板。"""
     scene_segs = [s for s in segments if s.get("scene") == scene]
     asset_lines = []
@@ -311,6 +312,7 @@ async def _draft_art_prompt(scene: str, segments: list[dict], assets: list[dict]
     )
     user = (
         f"场景：{scene}\n\n"
+        f"项目视觉风格（项目级创作要求）：\n{project_visual_style or '未填写'}\n\n"
         f"该场景剧本片段：\n{script_snippet or '（无）'}\n\n"
         f"该场景关联资产：\n" + ("\n".join(asset_lines) if asset_lines else "（无）") +
         f"\n\n已发布的全局视觉定调（必须继承媒介、材质和总体色彩科学，不得重新定义全片画风）：\n{global_lines or '暂无；使用旧流程兼容模式'}"
@@ -411,7 +413,10 @@ async def _run_art_direction_generate(pid: str, job_id: str, scene: str, prompt:
 
         # 定调提示词：用户手写 > LLM 起草 > 默认模板；起草用项目选中的美术指导 Skill。
         skill_id = _project_art_direction_skill_id(db, pid)
-        draft = prompt or await _draft_art_prompt(scene, segments, assets, skill_id, global_visual)
+        project_visual_style = get_project_visual_style(db, pid)
+        draft = prompt or await _draft_art_prompt(
+            scene, segments, assets, skill_id, global_visual, project_visual_style
+        )
         image_prompt = f"{draft.strip()}\n\n{_ART_ANCHOR_SUFFIX}"
 
         job = db.query(Job).filter_by(id=job_id).first()

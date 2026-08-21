@@ -47,6 +47,8 @@ import {
   applyEdgeChanges,
   getBezierPath,
   MarkerType,
+  ConnectionMode,
+  Position,
   type Node,
   type Edge,
   type NodeChange,
@@ -63,6 +65,7 @@ import {
   saveStoryboard,
   renderStoryboard,
   renderVideo,
+  previewVideoManifest,
   batchRenderStoryboard,
   getJob,
   uploadCanvasImage,
@@ -101,6 +104,7 @@ import AssetEdge from "../components/canvas/AssetEdge";
 import ImageViewer from "../components/canvas/ImageViewer";
 import { getApiErrorMessage, showApiErrorModal } from "../utils/apiErrorModal";
 import { useProjectTaskStatus } from "../hooks/useProjectTaskStatus";
+import type { QuickConnectGestureDetail } from "../utils/quickConnectGesture";
 
 // ── Types ──────────────────────────────────────────────
 
@@ -564,7 +568,7 @@ function enrichEdgesWithReferenceLabels(edges: Edge[], nodes: Node[]): Edge[] {
       const idx = Math.max(0, sameKind.findIndex((node) => node.id === source.id)) + 1;
       label = (source.data as any)?.kind === "sound" ? `@voice${idx}` : target.type === "videoNode" ? `@image${idx}` : `@图${idx}`;
     } else if (source?.type === "storyboardNode" && target?.type === "videoNode") {
-      label = "构图";
+      label = "流程确认·不上传";
     } else if (source?.type === "storyboardNode" && target?.type === "storyboardNode") {
       label = "下一段";
     }
@@ -577,6 +581,7 @@ function enrichEdgesWithReferenceLabels(edges: Edge[], nodes: Node[]): Edge[] {
       data: {
         ...(edge.data || {}),
         ...(label ? { label } : {}),
+        workflowOnly: source?.type === "storyboardNode" && target?.type === "videoNode",
         highlighted,
         dimmed: selectedNodeIds.size > 0 && !highlighted,
       },
@@ -691,9 +696,9 @@ function InsertMenuPopover({
 // ── Connect-menu popover (drag handle to empty) ──
 
 function ConnectMenuPopover({
-  screenX, screenY, flowX, flowY, sourceNodeId, pid, nodes, edges, setNodes, setEdges, onLayoutChange, saveTimerRef, onClose,
+  screenX, screenY, flowX, flowY, sourceNodeId, side = "right", pid, nodes, edges, setNodes, setEdges, onLayoutChange, saveTimerRef, onClose,
 }: {
-  screenX: number; screenY: number; flowX: number; flowY: number; sourceNodeId: string; pid: string; nodes: Node[]; edges: Edge[];
+  screenX: number; screenY: number; flowX: number; flowY: number; sourceNodeId: string; side?: "left" | "right"; pid: string; nodes: Node[]; edges: Edge[];
   setNodes: React.Dispatch<React.SetStateAction<Node[]>>;
   setEdges: React.Dispatch<React.SetStateAction<Edge[]>>;
   onLayoutChange: (nodes: Node[], edges: Edge[]) => void;
@@ -709,16 +714,29 @@ function ConnectMenuPopover({
 
   const addOne = (kind: NodeKind) => {
     if (!sourceNode) return;
-    // 从连接点拖到空白处只负责“在此处新建”，不默认把两者连起来。
-    // 真正需要数据流时，用户再明确拖到目标节点的连接点，避免误连线污染提示词引用。
-    const newNode = createCanvasNode(kind, { x: flowX, y: flowY });
-
-    setNodes((nds) => {
-      const updated = [...nds, newNode];
-      onLayoutChange(updated, edges);
-      if (pid) debouncedSave(pid, updated, edges, saveTimerRef);
-      return updated;
-    });
+    // A node created downstream from an existing image must inherit that image
+    // and enter reference-image mode; otherwise the saved edge exists but
+    // generation incorrectly behaves as text-only freeform generation.
+    const newNode = createCanvasNode(kind, { x: flowX, y: flowY }, side === "right" ? sourceNode : undefined);
+    const edgeSource = side === "right" ? sourceNode : newNode;
+    const edgeTarget = side === "right" ? newNode : sourceNode;
+    const canAutoConnect = canConnectNodes(edgeSource, edgeTarget);
+    const edgeType = canAutoConnect ? inferEdgeType(edgeSource, edgeTarget) : "gradient";
+    const newEdge: Edge | null = canAutoConnect ? {
+      id: `${edgeSource.id}->${edgeTarget.id}`,
+      source: edgeSource.id,
+      target: edgeTarget.id,
+      type: edgeType,
+      animated: false,
+      markerEnd: getMarkerEnd(edgeType),
+    } : null;
+    const updatedNodes = [...nodes, newNode];
+    const updatedEdges = newEdge ? [...edges, newEdge] : edges;
+    setNodes(updatedNodes);
+    if (newEdge) setEdges(updatedEdges);
+    onLayoutChange(updatedNodes, updatedEdges);
+    if (pid) debouncedSave(pid, updatedNodes, updatedEdges, saveTimerRef);
+    if (!canAutoConnect) message.info("节点已创建；该类型不支持自动连接");
     onClose();
   };
 
@@ -733,7 +751,7 @@ function ConnectMenuPopover({
         display: "flex", flexDirection: "column", gap: 2, minWidth: 200,
       }}>
         <div style={{ fontSize: 10, color: "#546072", padding: "2px 8px 4px", fontWeight: 600, letterSpacing: "0.03em" }}>
-          在此处新建独立节点
+          {side === "right" ? "新建下游节点并连接" : "新建上游节点并连接"}
         </div>
         {kinds.map((kind) => {
           const meta = getConnectMenuMeta(kind);
@@ -761,7 +779,7 @@ function ConnectMenuPopover({
 // ── Inner canvas component (needs ReactFlowProvider context) ──
 
 const nodeTypes = { storyboardNode: StoryboardNode, assetNode: AssetNode, textAnnotationNode: TextAnnotationNode, videoNode: VideoNode, exportImageNode: ExportImageNode };
-const edgeTypes = { gradient: GradientEdge, assetEdge: AssetEdge };
+const edgeTypes = { gradient: GradientEdge, assetEdge: AssetEdge, workflowEdge: GradientEdge };
 
 const defaultEdgeOptions = {
   type: "gradient",
@@ -975,8 +993,41 @@ function InnerCanvas({
     screenX: number; screenY: number;   // popup position (screen coords)
     flowX: number; flowY: number;       // new node position (canvas coords)
     sourceNodeId: string;
+    side?: "left" | "right";
   } | null>(null);
+  const [quickConnectPreview, setQuickConnectPreview] = useState<QuickConnectGestureDetail | null>(null);
+  const connectStartRef = useRef<{ nodeId: string; handleId: string } | null>(null);
   const closeConnectMenu = useCallback(() => setConnectMenu(null), []);
+
+  useEffect(() => {
+    const handler = (event: Event) => {
+      const detail = (event as CustomEvent<{
+        nodeId?: string;
+        side?: "left" | "right";
+        clientX?: number;
+        clientY?: number;
+      }>).detail;
+      if (!detail?.nodeId) return;
+      const source = nodes.find((node) => node.id === detail.nodeId);
+      if (!source) return;
+      const side = detail.side === "left" ? "left" : "right";
+      const clientX = Number(detail.clientX || 0);
+      const clientY = Number(detail.clientY || 0);
+      const anchor = clientX || clientY
+        ? screenToFlowPosition({ x: clientX, y: clientY })
+        : source.position;
+      setConnectMenu({
+        screenX: clientX,
+        screenY: clientY,
+        flowX: anchor.x + (side === "right" ? 40 : -340),
+        flowY: anchor.y - 80,
+        sourceNodeId: detail.nodeId,
+        side,
+      });
+    };
+    window.addEventListener("canvas-quick-add", handler);
+    return () => window.removeEventListener("canvas-quick-add", handler);
+  }, [nodes, screenToFlowPosition]);
 
   // ── Shortcuts panel ──
   const [shortcutsOpen, setShortcutsOpen] = useState(false);
@@ -1082,15 +1133,39 @@ function InnerCanvas({
 
   // ── Connection handler (create edges between nodes) ──
   // Multi-connect: if multiple source nodes are selected, connect ALL of them to the target.
+  const onConnectStart = useCallback((_event: unknown, params: { nodeId?: string | null; handleId?: string | null }) => {
+    connectStartRef.current = params.nodeId
+      ? { nodeId: params.nodeId, handleId: params.handleId || "" }
+      : null;
+  }, []);
+
   const onConnect = useCallback(
     (connection: any) => {
-      const targetNode = nodes.find((n) => n.id === connection.target);
+      // Loose mode may swap source/target when both endpoints are source handles.
+      // Always derive direction from the endpoint the user actually pressed.
+      const start = connectStartRef.current;
+      connectStartRef.current = null;
+      const startNodeId = start?.nodeId && [connection.source, connection.target].includes(start.nodeId)
+        ? start.nodeId
+        : null;
+      const startedFromLeft = (start?.handleId || connection.sourceHandle) === "quick-left";
+      const otherNodeId = startNodeId
+        ? (connection.source === startNodeId ? connection.target : connection.source)
+        : null;
+      const normalizedSource = startNodeId
+        ? (startedFromLeft ? otherNodeId : startNodeId)
+        : (startedFromLeft ? connection.target : connection.source);
+      const normalizedTarget = startNodeId
+        ? (startedFromLeft ? startNodeId : otherNodeId)
+        : (startedFromLeft ? connection.source : connection.target);
+      if (!normalizedSource || !normalizedTarget) return;
+      const targetNode = nodes.find((n) => n.id === normalizedTarget);
       if (!targetNode) return;
 
       // Collect source nodes: the dragged one + any other selected nodes with source handles
-      const draggedSource = connection.source;
+      const draggedSource = normalizedSource;
       const selectedSources = nodes.filter(
-        (n) => n.selected && n.id !== draggedSource,
+        (n) => !startedFromLeft && n.selected && n.id !== draggedSource,
       );
       // Get unique source IDs (dragged source first)
       const allSourceIds = [draggedSource, ...selectedSources.map((n) => n.id)]
@@ -1101,7 +1176,7 @@ function InnerCanvas({
       const newEdges: Edge[] = [];
 
       for (const sourceId of allSourceIds) {
-        const key = `${sourceId}->${connection.target}`;
+        const key = `${sourceId}->${normalizedTarget}`;
         if (existingEdges.has(key)) continue;
         const srcNode = nodes.find((n) => n.id === sourceId);
         if (!srcNode) continue;
@@ -1114,7 +1189,7 @@ function InnerCanvas({
         newEdges.push({
           id: key,
           source: sourceId,
-          target: connection.target,
+          target: normalizedTarget,
           type: edgeType,
           animated: false,
           markerEnd: marker,
@@ -1145,11 +1220,22 @@ function InnerCanvas({
   // ── Connection end handler (drag handle to empty canvas → create node popup) ──
   const onConnectEnd = useCallback(
     (event: any, connectionState: any) => {
-      // Only show menu when dropped on empty canvas (not connected to a handle)
-      if (connectionState.isValid === true) return;
+      // Only skip the menu when the gesture actually ended on another node.
+      // In loose connection mode a left-side source handle can report
+      // `isValid=true` while it is still hovering empty canvas.
+      if (
+        connectionState.isValid === true
+        && connectionState.toNode
+        && connectionState.toNode.id !== connectionState.fromNode?.id
+      ) return;
       if (!connectionState.fromNode) return;
 
       const sourceId = connectionState.fromNode.id;
+      const side = connectionState.fromHandle?.id === "quick-left"
+        || connectionState.fromHandle?.position === Position.Left
+        ? "left"
+        : "right";
+      connectStartRef.current = null;
       const clientX = event instanceof MouseEvent ? event.clientX : event?.touches?.[0]?.clientX ?? 0;
       const clientY = event instanceof MouseEvent ? event.clientY : event?.touches?.[0]?.clientY ?? 0;
 
@@ -1160,10 +1246,62 @@ function InnerCanvas({
         flowX: flowPos.x,
         flowY: flowPos.y,
         sourceNodeId: sourceId,
+        side,
       });
     },
     [screenToFlowPosition],
   );
+
+  useEffect(() => {
+    const handleGesture = (event: Event) => {
+      const detail = (event as CustomEvent<QuickConnectGestureDetail>).detail;
+      if (!detail?.nodeId) return;
+      if (detail.phase === "start" || detail.phase === "move") {
+        setQuickConnectPreview(detail);
+        return;
+      }
+
+      setQuickConnectPreview(null);
+      const targetElement = document
+        .elementFromPoint(detail.clientX, detail.clientY)
+        ?.closest(".react-flow__node") as HTMLElement | null;
+      const targetNodeId = targetElement?.dataset.id;
+      if (targetNodeId && targetNodeId !== detail.nodeId) {
+        connectStartRef.current = null;
+        onConnect({
+          source: detail.nodeId,
+          target: targetNodeId,
+          sourceHandle: `quick-${detail.side}`,
+        });
+        return;
+      }
+
+      const sourceNode = nodes.find((node) => node.id === detail.nodeId);
+      if (!sourceNode) return;
+      const moved = Math.hypot(detail.clientX - detail.startX, detail.clientY - detail.startY) > 6;
+      const flowPosition = moved
+        ? screenToFlowPosition({ x: detail.clientX, y: detail.clientY })
+        : {
+            x: sourceNode.position.x + (detail.side === "right" ? 380 : -340),
+            y: sourceNode.position.y,
+          };
+      setConnectMenu({
+        screenX: Math.max(12, Math.min(detail.clientX, window.innerWidth - 224)),
+        screenY: Math.max(12, Math.min(detail.clientY, window.innerHeight - 250)),
+        flowX: flowPosition.x,
+        flowY: flowPosition.y,
+        sourceNodeId: detail.nodeId,
+        side: detail.side,
+      });
+    };
+    const cancelGesture = () => setQuickConnectPreview(null);
+    window.addEventListener("canvas-quick-connect-gesture", handleGesture);
+    window.addEventListener("canvas-quick-connect-cancel", cancelGesture);
+    return () => {
+      window.removeEventListener("canvas-quick-connect-gesture", handleGesture);
+      window.removeEventListener("canvas-quick-connect-cancel", cancelGesture);
+    };
+  }, [nodes, onConnect, screenToFlowPosition]);
 
   // ── Delete handler (clean up edges too) ──
   const handleNodesDelete = useCallback(
@@ -1306,6 +1444,17 @@ function InnerCanvas({
     };
     window.addEventListener("storyboard-prompt-change", handler);
     return () => window.removeEventListener("storyboard-prompt-change", handler);
+  }, [updateNodeDataStable]);
+
+  useEffect(() => {
+    const handler = (event: Event) => {
+      const detail = (event as CustomEvent).detail || {};
+      if (detail.nodeId && detail.patch && typeof detail.patch === "object") {
+        updateNodeDataStable(detail.nodeId, detail.patch);
+      }
+    };
+    window.addEventListener("canvas-node-data-change", handler);
+    return () => window.removeEventListener("canvas-node-data-change", handler);
   }, [updateNodeDataStable]);
 
   // 外部页面（提示词页/后台任务）同步到画布时，只更新变更的节点；不能通过
@@ -1879,7 +2028,9 @@ function InnerCanvas({
         onEdgesChange={onEdgesChange}
         onNodesDelete={handleNodesDelete}
         onConnect={onConnect}
+        onConnectStart={onConnectStart}
         onConnectEnd={onConnectEnd}
+        connectionMode={ConnectionMode.Loose}
         connectionLineComponent={CanvasConnectionLine}
         nodeTypes={nodeTypes}
         edgeTypes={edgeTypes}
@@ -1894,6 +2045,7 @@ function InnerCanvas({
         selectionOnDrag={!isLocked && !panMode}
         panOnScroll={false}
         zoomOnScroll
+        zoomOnDoubleClick={false}
         panOnDrag={panMode ? true : [1]}  // 手形模式可左键拖动画布；编辑模式保留中键平移。
         minZoom={0.08}
         maxZoom={3}
@@ -1916,6 +2068,8 @@ function InnerCanvas({
         // 当前画布规模优先保证稳定；节点数量明显增大后再以阈值方式启用该优化。
         onDoubleClick={(event: React.MouseEvent) => {
           if (panMode) return;
+          const target = event.target as HTMLElement;
+          if (target.closest(".react-flow__node, .react-flow__controls, .react-flow__minimap, button, input, textarea, select")) return;
           const flowPos = screenToFlowPosition({
             x: (event as unknown as MouseEvent).clientX,
             y: (event as unknown as MouseEvent).clientY,
@@ -1959,6 +2113,35 @@ function InnerCanvas({
         />
 
       </ReactFlow>
+
+      {quickConnectPreview && (() => {
+        const { startX, startY, clientX, clientY, side } = quickConnectPreview;
+        const direction = side === "right" ? 1 : -1;
+        const bend = Math.max(70, Math.abs(clientX - startX) * 0.48);
+        const path = `M ${startX} ${startY} C ${startX + direction * bend} ${startY}, ${clientX - direction * bend} ${clientY}, ${clientX} ${clientY}`;
+        return (
+          <svg
+            aria-hidden="true"
+            style={{ position: "fixed", inset: 0, width: "100vw", height: "100vh", zIndex: 998, pointerEvents: "none" }}
+          >
+            <defs>
+              <marker id="quick-connect-arrow" markerWidth="8" markerHeight="8" refX="6" refY="3" orient="auto-start-reverse" markerUnits="strokeWidth">
+                <path d="M0,0 L0,6 L7,3 z" fill="#c5f955" />
+              </marker>
+            </defs>
+            <path
+              d={path}
+              fill="none"
+              stroke="rgba(232,232,232,.82)"
+              strokeWidth="2.2"
+              strokeLinecap="round"
+              markerStart={side === "left" ? "url(#quick-connect-arrow)" : undefined}
+              markerEnd={side === "right" ? "url(#quick-connect-arrow)" : undefined}
+            />
+            <circle cx={clientX} cy={clientY} r="5" fill="#c5f955" stroke="#11161d" strokeWidth="2" />
+          </svg>
+        );
+      })()}
 
       {/* ── Save status ── */}
       <div
@@ -2845,6 +3028,7 @@ function InnerCanvas({
           flowX={connectMenu.flowX}
           flowY={connectMenu.flowY}
           sourceNodeId={connectMenu.sourceNodeId}
+          side={connectMenu.side}
           pid={pid!}
           nodes={nodes}
           edges={edges}
@@ -3210,6 +3394,8 @@ export default function StoryboardCanvasPage() {
                 versions: n.data?.versions,
                 currentVersionId: n.data?.currentVersionId,
                 approvedVersionId: n.data?.approvedVersionId,
+                inputOutdated: n.data?.inputOutdated,
+                inputChangeReasons: n.data?.inputChangeReasons,
               },
             };
           }
@@ -3302,8 +3488,8 @@ export default function StoryboardCanvasPage() {
             }
           }
         }
-        // 图片节点之间、图片到视频的线只表达顺序，不传递生成数据。
-        // 加载旧画布时一并移除，并保持资产引用线不变。
+        // 构图到视频的线只表达“已确认构图”的流程关系，不传递生成数据。
+        // 保留可视关系，并由 collectInputMedia 明确排除构图图。
         edgesToSet = (sbData.edges || [])
           .map((e: any) => ({
             id: e.id,
@@ -3320,10 +3506,6 @@ export default function StoryboardCanvasPage() {
           .filter((e: Edge) => {
             const source = nodesToSet.find((n) => n.id === e.source);
             const target = nodesToSet.find((n) => n.id === e.target);
-            const isNonDataFlowEdge = source?.type === "storyboardNode" &&
-              (target?.type === "storyboardNode" || target?.type === "videoNode");
-            if (isNonDataFlowEdge) removedNonDataFlowEdges = true;
-            if (isNonDataFlowEdge) return false;
             const isOldAutoVideoAssetEdge = e.id.startsWith(AUTO_VIDEO_EDGE_PREFIX) &&
               source?.type === "assetNode" && target?.type === "videoNode";
             if (isOldAutoVideoAssetEdge) {
@@ -3599,6 +3781,13 @@ export default function StoryboardCanvasPage() {
               isGenerating: false,
             };
           }
+          if (node.type === "videoNode" && remoteData.inputOutdated !== node.data?.inputOutdated) {
+            patch = {
+              ...(patch || {}),
+              inputOutdated: Boolean(remoteData.inputOutdated),
+              inputChangeReasons: remoteData.inputChangeReasons || [],
+            };
+          }
 
           if (!patch) return node;
           changed = true;
@@ -3673,6 +3862,7 @@ export default function StoryboardCanvasPage() {
         const sourceData = (sourceNode?.data || {}) as Record<string, any>;
         // 兼容旧节点：手动添加、无时长的 shot 节点也按自由生图处理。
         const isFreeform = sourceData.generationMode === "freeform" || (
+          !sourceData.generationMode &&
           String(segmentId).startsWith("shot-") &&
           sourceData.scene === "手动添加" &&
           Number(sourceData.duration || 0) === 0
@@ -3703,6 +3893,7 @@ export default function StoryboardCanvasPage() {
           refs,
           undefined,
           isFreeform,
+          String(sourceData.ratio || "16:9"),
         );
         const jobId: string = res.job_id;
 
@@ -3820,19 +4011,48 @@ export default function StoryboardCanvasPage() {
       const currentEdges = canvasEdgesRef.current;
       const sourceNode = currentNodes.find((n) => n.id === nodeId);
       const media = collectInputMedia(nodeId, currentNodes, currentEdges);
-      const hasVisualRef = media.some((item) => item.mediaType === "image");
-      if (media.length === 0) {
-        message.warning("请先把构图图或资产节点连到视频节点，再生成视频");
-        return;
-      }
-      if (!hasVisualRef) {
-        message.warning("视频节点缺少视觉参考；请至少连接一个构图图、角色、场景或道具资产");
-        return;
-      }
       const finalPrompt = prepareVideoPromptForRender(prompt, media);
       const segmentId = String((sourceNode?.data as any)?.segmentId || "");
       const matchedFrame = frames.find((f) => f.segmentId === segmentId || f.segmentId === nodeId);
       const duration = Number((sourceNode?.data as any)?.duration || matchedFrame?.duration || 5) || 5;
+
+      const requestMedia = media.map((item) => ({
+        url: item.url,
+        role: item.role,
+        name: item.name,
+        media_type: item.mediaType,
+        asset_id: item.assetId,
+      }));
+      try {
+        const manifest = await previewVideoManifest(pid, nodeId, segmentId, requestMedia);
+        if (manifest.missing?.length) {
+          message.error(`缺少必需资产：${manifest.missing.map((item: any) => item.name).join("、")}`);
+          return;
+        }
+        const confirmed = await new Promise<boolean>((resolve) => {
+          Modal.confirm({
+            title: "确认本次视频输入",
+            content: (
+              <div style={{ maxHeight: 360, overflow: "auto", lineHeight: 1.7 }}>
+                <div style={{ marginBottom: 8, color: "#8d99aa" }}>构图图和美术定调图片不会上传；分段资产会自动继承。</div>
+                {(manifest.items || []).map((item: any) => (
+                  <div key={`${item.reference_tag}-${item.asset_id}-${item.url}`}>
+                    <b>{item.reference_tag}</b> · {item.name} · {item.source === "segment_asset" ? "分段自动继承" : item.source === "canvas_override" ? "画布覆盖" : "画布补充"}
+                  </div>
+                ))}
+              </div>
+            ),
+            okText: "确认生成",
+            cancelText: "返回检查",
+            onOk: () => resolve(true),
+            onCancel: () => resolve(false),
+          });
+        });
+        if (!confirmed) return;
+      } catch (error: any) {
+        message.error(getApiErrorMessage(error) || "无法核对视频参考清单");
+        return;
+      }
 
       setRenderingJobs((prev) => new Set(prev).add(nodeId));
       setCanvasNodes((nds) =>
@@ -3848,14 +4068,14 @@ export default function StoryboardCanvasPage() {
           pid,
           nodeId,
           finalPrompt,
-          media.map((item) => ({
-            url: item.url,
-            role: item.role,
-            name: item.name,
-            media_type: item.mediaType,
-            asset_id: item.assetId,
-          })),
-          { duration, resolution: "480p" },
+          requestMedia,
+          {
+            model: String((sourceNode?.data as any)?.model || "") || undefined,
+            duration,
+            resolution: "480p",
+            ratio: String((sourceNode?.data as any)?.ratio || "16:9"),
+            segment_id: segmentId,
+          },
         );
         const jobId: string = res.job_id;
 
@@ -4162,13 +4382,12 @@ export default function StoryboardCanvasPage() {
         const data = (node.data || {}) as any;
         const prompt = String(data.prompt || "").trim();
         const media = collectInputMedia(node.id, currentNodes, currentEdges);
-        const hasVisualRef = media.some((item) => item.mediaType === "image");
-        return { node, data, prompt, media, hasVisualRef };
+        return { node, data, prompt, media };
       })
-      .filter((item) => item.prompt && item.media.length > 0 && item.hasVisualRef);
+      .filter((item) => item.prompt);
 
     if (candidates.length === 0) {
-      message.warning("没有可批量生成的视频节点：需要提示词，并且至少连接一张构图图或视觉资产");
+      message.warning("没有可批量生成的视频节点：请先填写视频提示词");
       return;
     }
 
@@ -4203,7 +4422,7 @@ export default function StoryboardCanvasPage() {
               media_type: mediaItem.mediaType,
               asset_id: mediaItem.assetId,
             })),
-            { duration, resolution: "480p" },
+            { duration, resolution: "480p", segment_id: segmentId },
           );
           return { nodeId: item.node.id, jobId: String(res.job_id), finalPrompt };
         }),
@@ -4326,12 +4545,11 @@ export default function StoryboardCanvasPage() {
       .filter((node) => node.type === "videoNode")
       .filter((node) => {
         const data = (node.data || {}) as any;
-        const media = collectInputMedia(node.id, currentNodes, currentEdges);
-        return String(data.prompt || "").trim() && media.some((item) => item.mediaType === "image");
+        return Boolean(String(data.prompt || "").trim());
       });
 
     if (candidates.length === 0) {
-      message.warning("没有可批量生成的视频节点：需要提示词，并且至少连接一张构图图或视觉资产");
+      message.warning("没有可批量生成的视频节点：请先填写视频提示词");
       return;
     }
 
@@ -4396,7 +4614,7 @@ export default function StoryboardCanvasPage() {
         }
         if (nodeType === "videoNode") {
           return { id: n.id, type: nodeType, position: n.position,
-            data: { segmentId: n.data?.segmentId, scene: n.data?.scene, duration: n.data?.duration, prompt: n.data?.prompt, videoUrl: n.data?.videoUrl, videoPosterUrl: n.data?.videoPosterUrl, status: n.data?.status, renderJobId: n.data?.renderJobId, arkTaskId: n.data?.arkTaskId, versions: n.data?.versions, currentVersionId: n.data?.currentVersionId, approvedVersionId: n.data?.approvedVersionId } };
+            data: { segmentId: n.data?.segmentId, scene: n.data?.scene, duration: n.data?.duration, prompt: n.data?.prompt, videoUrl: n.data?.videoUrl, videoPosterUrl: n.data?.videoPosterUrl, status: n.data?.status, renderJobId: n.data?.renderJobId, arkTaskId: n.data?.arkTaskId, versions: n.data?.versions, currentVersionId: n.data?.currentVersionId, approvedVersionId: n.data?.approvedVersionId, model: n.data?.model, ratio: n.data?.ratio } };
         }
         if (nodeType === "exportImageNode") {
           return { id: n.id, type: nodeType, position: n.position,
@@ -4407,7 +4625,7 @@ export default function StoryboardCanvasPage() {
           n.data?.preview || "", n.data?.imagePool || [],
         );
         return { id: n.id, type: nodeType, position: n.position,
-          data: { segmentId: n.data?.segmentId, scene: n.data?.scene, duration: n.data?.duration, preview: serializedPreview, prompt: serializedPreview, promptUpdatedAt: n.data?.promptUpdatedAt, imageUrl: n.data?.imageUrl, status: n.data?.status, assetChips: n.data?.assetChips, renderJobId: n.data?.renderJobId, imagePool: updatedPool, generationMode: n.data?.generationMode, versions: n.data?.versions, currentVersionId: n.data?.currentVersionId, approvedVersionId: n.data?.approvedVersionId } };
+          data: { segmentId: n.data?.segmentId, scene: n.data?.scene, duration: n.data?.duration, preview: serializedPreview, prompt: serializedPreview, promptUpdatedAt: n.data?.promptUpdatedAt, imageUrl: n.data?.imageUrl, status: n.data?.status, assetChips: n.data?.assetChips, renderJobId: n.data?.renderJobId, imagePool: updatedPool, generationMode: n.data?.generationMode, versions: n.data?.versions, currentVersionId: n.data?.currentVersionId, approvedVersionId: n.data?.approvedVersionId, model: n.data?.model, ratio: n.data?.ratio } };
       };
       const payload = {
         nodes: canvasNodes.map(saveMapper),

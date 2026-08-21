@@ -17,6 +17,8 @@ from ..database import SessionLocal, get_db
 from ..models import Document, Job, Project
 from ..services.ai_clients import image_gen_client, llm_client
 from ..services.operation_logs import add_operation_log
+from ..services.project_context import get_project_visual_style
+from ..services.directing_context import episode_director_context
 from ..routers.settings import load_asset_style_skill
 
 router = APIRouter(prefix="/api/projects/{pid}/global-visual-direction", tags=["global-visual-direction"])
@@ -99,6 +101,23 @@ def _card(data: dict, card_id: str) -> dict:
     return found
 
 
+def _active_card_job(db: Session, pid: str, kind: str, card_id: str) -> Job | None:
+    """Return an existing active task so repeated clicks cannot submit duplicates."""
+    rows = db.query(Job).filter(
+        Job.project_id == pid,
+        Job.kind == kind,
+        Job.status.in_(["pending", "running"]),
+    ).order_by(Job.created_at.desc(), Job.id.desc()).all()
+    for job in rows:
+        try:
+            result = json.loads(job.result or "{}")
+        except (TypeError, json.JSONDecodeError):
+            result = {}
+        if str(result.get("card_id") or "") == card_id:
+            return job
+    return None
+
+
 def published_visual_direction(db: Session, pid: str) -> dict | None:
     """供资产等下游流程读取；永远只返回显式发布的冻结快照。"""
     _, data = _read(db, pid)
@@ -123,12 +142,18 @@ async def draft_prompts(pid: str, db: Session = Depends(get_db)):
         raise HTTPException(400, "请先完成剧本分析")
     episode = json.loads(ep_doc.data or "{}")
     script = "\n".join(str(s.get("original_script_text") or "") for s in episode.get("segments", []))[:12000]
-    director = "\n".join(str(s.get("director_statement") or s.get("director_notes") or "") for s in episode.get("segments", []))[:6000]
+    director = episode_director_context(episode, max_chars=6000)
     _, current_data = _read(db, pid)
     visual_skill_id = str(current_data.get("visual_skill_id") or "cinematic-stylized-3d")
     visual_skill = load_asset_style_skill(visual_skill_id)
-    system = """你是动画电影视觉开发总监。根据基础视觉模板、剧本与导演阐述，为五类全局视觉母版分别写可直接生图的中文提示词。基础模板决定媒介与总体造型语言；你需要结合故事建立统一的世界观、材质、色彩科学和摄影气质，同时让每张图完成自己的验证目的。只返回 JSON 对象，键必须是 master、world、day、night、character_world，值为提示词。不要 Markdown。"""
-    user = f"基础视觉模板：\n{visual_skill}\n\n剧本：\n{script}\n\n导演阐述：\n{director or '暂无，请从剧本推导'}"
+    project_visual_style = get_project_visual_style(db, pid)
+    system = """你是动画电影视觉开发总监。根据项目视觉风格、基础视觉模板、剧本与导演阐述，为五类全局视觉母版分别写可直接生图的中文提示词。项目视觉风格是用户明确的项目级要求，优先于基础模板中的通用媒介或默认风格；基础模板用于补充造型、材质和执行规范，不得覆盖项目视觉风格。你需要结合故事建立统一的世界观、材质、色彩科学和摄影气质，同时让每张图完成自己的验证目的。只返回 JSON 对象，键必须是 master、world、day、night、character_world，值为提示词。不要 Markdown。"""
+    user = (
+        f"项目视觉风格（用户的项目级创作要求，必须落实）：\n"
+        f"{project_visual_style or '未填写；按基础视觉模板与剧本推导'}\n\n"
+        f"基础视觉模板：\n{visual_skill}\n\n"
+        f"剧本：\n{script}\n\n导演阐述：\n{director or '暂无，请从剧本推导'}"
+    )
     try:
         raw = (await llm_client.chat([{"role": "system", "content": system}, {"role": "user", "content": user}], max_tokens=3000)).strip()
         raw = raw.removeprefix("```json").removeprefix("```").removesuffix("```").strip()
@@ -170,24 +195,74 @@ async def rewrite_prompt(pid: str, body: dict, db: Session = Depends(get_db)):
     current = str(body.get("prompt") or "").strip()
     if not card_id or not feedback:
         raise HTTPException(400, "请选择定调卡片并填写客户意见")
-    system = """你是动画电影视觉开发总监。根据客户意见修改生图提示词。保留未被客户否定的世界观与视觉约束，消除冲突，输出一段可直接生图的中文提示词；不要解释，不要标题。"""
+    with _lock(pid):
+        doc, data = _read(db, pid)
+        item = _card(data, card_id)
+        active = _active_card_job(db, pid, "global_visual_direction_prompt_rewrite", card_id)
+        if active:
+            return {"job_id": active.id, "resumed": True}
+        job = Job(
+            id=f"job_{secrets.token_hex(6)}",
+            project_id=pid,
+            kind="global_visual_direction_prompt_rewrite",
+            status="running",
+            result=json.dumps({"stage": "rewriting", "card_id": card_id}, ensure_ascii=False),
+        )
+        db.add(job)
+        item["feedback"] = feedback
+        item["rewrite_job_id"] = job.id
+        item["rewrite_status"] = "running"
+        item["rewrite_submitted_at"] = _now()
+        data["status"] = "draft"
+        _write(db, pid, doc, data)
+        add_operation_log(db, project_id=pid, action="global_visual_direction.rewrite.submit", status="running", message="提交全局视觉提示词修改", detail={"card_id": card_id, "job_id": job.id})
+        db.commit()
+    asyncio.create_task(_run_rewrite(pid, job.id, card_id, current, feedback))
+    return {"job_id": job.id}
+
+
+async def _run_rewrite(pid: str, job_id: str, card_id: str, current: str, feedback: str):
+    db = SessionLocal()
     try:
+        system = """你是动画电影视觉开发总监。根据客户意见修改生图提示词。保留未被客户否定的世界观与视觉约束，消除冲突，输出一段可直接生图的中文提示词；不要解释，不要标题。"""
         rewritten = (await llm_client.chat([
             {"role": "system", "content": system},
             {"role": "user", "content": f"当前提示词：\n{current}\n\n客户意见：\n{feedback}"},
         ], max_tokens=1200)).strip()
+        with _lock(pid):
+            doc, data = _read(db, pid)
+            item = _card(data, card_id)
+            pv = {"id": f"pv_{secrets.token_hex(5)}", "prompt": rewritten, "feedback": feedback, "source": "ai", "created_at": _now()}
+            item["prompt"] = rewritten
+            item["feedback"] = feedback
+            item.setdefault("prompt_versions", []).append(pv)
+            item["rewrite_status"] = "success"
+            data["status"] = "draft"
+            _write(db, pid, doc, data)
+        job = db.query(Job).filter_by(id=job_id).first()
+        if job:
+            job.status = "success"
+            job.result = json.dumps({"stage": "done", "card_id": card_id, "prompt": rewritten}, ensure_ascii=False)
+        add_operation_log(db, project_id=pid, action="global_visual_direction.rewrite.complete", message="全局视觉提示词修改完成", detail={"card_id": card_id, "job_id": job_id})
+        db.commit()
     except Exception as exc:
-        raise HTTPException(500, f"提示词修改失败：{exc}")
-    with _lock(pid):
-        doc, data = _read(db, pid)
-        item = _card(data, card_id)
-        pv = {"id": f"pv_{secrets.token_hex(5)}", "prompt": rewritten, "feedback": feedback, "source": "ai", "created_at": _now()}
-        item["prompt"] = rewritten
-        item["feedback"] = feedback
-        item.setdefault("prompt_versions", []).append(pv)
-        data["status"] = "draft"
-        doc = _write(db, pid, doc, data)
-    return {"prompt": rewritten, "data": data, "version": doc.version}
+        with _lock(pid):
+            doc, data = _read(db, pid)
+            try:
+                item = _card(data, card_id)
+                item["rewrite_status"] = "failed"
+                item["rewrite_error"] = str(exc)
+                _write(db, pid, doc, data)
+            except Exception:
+                db.rollback()
+        job = db.query(Job).filter_by(id=job_id).first()
+        if job:
+            job.status = "failed"
+            job.error = str(exc)
+            job.result = json.dumps({"stage": "failed", "card_id": card_id}, ensure_ascii=False)
+        db.commit()
+    finally:
+        db.close()
 
 
 @router.post("/generate")
@@ -196,12 +271,20 @@ async def generate(pid: str, body: dict, db: Session = Depends(get_db)):
     prompt = str(body.get("prompt") or "").strip()
     if not card_id or not prompt:
         raise HTTPException(400, "定调卡片和提示词不能为空")
-    doc, data = _read(db, pid)
-    _card(data, card_id)
-    job = Job(id=f"job_{secrets.token_hex(6)}", project_id=pid, kind="global_visual_direction_image", status="running")
-    db.add(job)
-    add_operation_log(db, project_id=pid, action="global_visual_direction.submit", status="running", message="提交全局视觉定调图生成", detail={"card_id": card_id, "job_id": job.id})
-    db.commit()
+    with _lock(pid):
+        doc, data = _read(db, pid)
+        item = _card(data, card_id)
+        active = _active_card_job(db, pid, "global_visual_direction_image", card_id)
+        if active:
+            return {"job_id": active.id, "resumed": True}
+        job = Job(id=f"job_{secrets.token_hex(6)}", project_id=pid, kind="global_visual_direction_image", status="running", result=json.dumps({"stage": "generating", "card_id": card_id}, ensure_ascii=False))
+        db.add(job)
+        item["image_job_id"] = job.id
+        item["image_status"] = "running"
+        item["image_submitted_at"] = _now()
+        _write(db, pid, doc, data)
+        add_operation_log(db, project_id=pid, action="global_visual_direction.submit", status="running", message="提交全局视觉定调图生成", detail={"card_id": card_id, "job_id": job.id})
+        db.commit()
     asyncio.create_task(_run_generate(pid, job.id, card_id, prompt))
     return {"job_id": job.id}
 
@@ -227,6 +310,7 @@ async def _run_generate(pid: str, job_id: str, card_id: str, prompt: str):
             item["prompt"] = prompt
             item.setdefault("versions", []).append(version)
             item["status"] = "ready"
+            item["image_status"] = "success"
             data["status"] = "draft"
             _write(db, pid, doc, data)
         job = db.query(Job).filter_by(id=job_id).first()
@@ -236,10 +320,20 @@ async def _run_generate(pid: str, job_id: str, card_id: str, prompt: str):
         add_operation_log(db, project_id=pid, action="global_visual_direction.complete", message="全局视觉定调图生成完成", detail={"card_id": card_id, "job_id": job_id})
         db.commit()
     except Exception as exc:
+        with _lock(pid):
+            doc, data = _read(db, pid)
+            try:
+                item = _card(data, card_id)
+                item["image_status"] = "failed"
+                item["image_error"] = str(exc)
+                _write(db, pid, doc, data)
+            except Exception:
+                db.rollback()
         job = db.query(Job).filter_by(id=job_id).first()
         if job:
             job.status = "failed"
             job.error = str(exc)
+            job.result = json.dumps({"stage": "failed", "card_id": card_id}, ensure_ascii=False)
         db.commit()
     finally:
         db.close()
@@ -280,6 +374,38 @@ def select_version(pid: str, body: dict, db: Session = Depends(get_db)):
         data["status"] = "draft"
         doc = _write(db, pid, doc, data)
     return {"data": data, "version": doc.version}
+
+
+@router.delete("/version")
+def delete_version(pid: str, body: dict, db: Session = Depends(get_db)):
+    card_id = str(body.get("card_id") or "").strip()
+    version_id = str(body.get("version_id") or "").strip()
+    if not card_id or not version_id:
+        raise HTTPException(400, "需要 card_id 和 version_id")
+    with _lock(pid):
+        doc, data = _read(db, pid)
+        if not doc:
+            raise HTTPException(404, "尚无全局视觉定调数据")
+        item = _card(data, card_id)
+        versions = item.get("versions") if isinstance(item.get("versions"), list) else []
+        if not any(str(version.get("id")) == version_id for version in versions):
+            raise HTTPException(404, "图片版本不存在")
+        remaining = [version for version in versions if str(version.get("id")) != version_id]
+        item["versions"] = remaining
+        if str(item.get("final_version_id") or "") == version_id:
+            item["final_version_id"] = str(remaining[-1].get("id") or "") if remaining else ""
+        item["status"] = "ready" if remaining else ""
+        data["status"] = "draft"
+        doc = _write(db, pid, doc, data)
+        add_operation_log(
+            db,
+            project_id=pid,
+            action="global_visual_direction.version.delete",
+            message=f"删除全局视觉定调版本：{item.get('title') or card_id}",
+            detail={"card_id": card_id, "version_id": version_id, "fallback_version_id": item.get("final_version_id", "")},
+        )
+        db.commit()
+    return {"ok": True, "data": data, "version": doc.version}
 
 
 @router.post("/publish")

@@ -77,6 +77,8 @@ def test_video_prompt_stage_no_longer_applies_directing_skill() -> None:
     source = inspect.getsource(_run_prompt_generation)
     assert "compose_prompt_skill" not in source
     assert "导演方法只参与“导演讨论 → 导演阐述”阶段" in source
+    assert "get_project_visual_style(db, pid)" in source
+    assert 'episode_data.get("episode", {}).get("visual_style"' not in source
 
 
 def test_ai_directing_generation_only_writes_segment_statements() -> None:

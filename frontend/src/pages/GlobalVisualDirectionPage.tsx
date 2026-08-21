@@ -1,11 +1,11 @@
 import { useCallback, useEffect, useRef, useState } from "react";
-import { App, Alert, Button, Card, Col, Empty, Image, Input, Row, Select, Space, Spin, Tag, Tooltip, Typography, Upload } from "antd";
-import { BgColorsOutlined, CheckCircleOutlined, CloudUploadOutlined, EditOutlined, PictureOutlined, ReloadOutlined, SendOutlined } from "@ant-design/icons";
+import { App, Alert, Button, Card, Col, Empty, Image, Input, Popconfirm, Row, Select, Space, Spin, Tag, Tooltip, Typography, Upload } from "antd";
+import { BgColorsOutlined, CheckCircleOutlined, CloudUploadOutlined, DeleteOutlined, EditOutlined, InboxOutlined, PictureOutlined, ReloadOutlined, SendOutlined } from "@ant-design/icons";
 import { useParams } from "react-router-dom";
 import PageHeader from "../components/layout/PageHeader";
 import {
-  draftGlobalVisualPrompts, generateGlobalVisualImage, getGlobalVisualDirection, getJob,
-  getProject, publishGlobalVisualDirection, rewriteGlobalVisualPrompt,
+  deleteGlobalVisualVersion, draftGlobalVisualPrompts, generateGlobalVisualImage, getGlobalVisualDirection, getJob,
+  getProject, listJobs, publishGlobalVisualDirection, rewriteGlobalVisualPrompt,
   selectGlobalVisualSkill, selectGlobalVisualVersion, uploadGlobalVisualImage,
   listAssetStyleSkills, type AssetStyleSkill,
 } from "../api/client";
@@ -29,15 +29,34 @@ export default function GlobalVisualDirectionPage() {
   const [drafting, setDrafting] = useState(false);
   const [publishing, setPublishing] = useState(false);
   const [busy, setBusy] = useState<Record<string, boolean>>({});
+  const [uploadModeCardId, setUploadModeCardId] = useState("");
+  const [previewVersionIds, setPreviewVersionIds] = useState<Record<string, string>>({});
   const pollers = useRef<Record<string, number>>({});
+  const resumeJobRef = useRef<(cardId: string, jobId: string, task: "rewrite" | "generate", notify?: boolean) => void>(() => undefined);
 
   const load = useCallback(async () => {
     if (!pid) return;
     try {
-      const [projectData, result, skills] = await Promise.all([getProject(pid), getGlobalVisualDirection(pid), listAssetStyleSkills()]);
+      const [projectData, result, skills, jobs] = await Promise.all([getProject(pid), getGlobalVisualDirection(pid), listAssetStyleSkills(), listJobs({ project_id: pid, limit: 100 })]);
       setProject(projectData);
       setState(result.data);
       setVisualSkills(skills);
+      const recovered: Record<string, boolean> = {};
+      jobs.filter((job) => ["pending", "running"].includes(job.status)).forEach((job) => {
+        const cardId = String(job.result?.card_id || "");
+        const task = job.kind === "global_visual_direction_prompt_rewrite" ? "rewrite" : job.kind === "global_visual_direction_image" ? "generate" : null;
+        if (!cardId || !task) return;
+        recovered[`${task}-${cardId}`] = true;
+        resumeJobRef.current(cardId, job.id, task, false);
+      });
+      setBusy((prev) => {
+        const next = { ...prev };
+        result.data.cards.forEach((card: VisualCard) => {
+          next[`rewrite-${card.id}`] = Boolean(recovered[`rewrite-${card.id}`]);
+          next[`generate-${card.id}`] = Boolean(recovered[`generate-${card.id}`]);
+        });
+        return next;
+      });
     } catch (error: any) {
       message.error(error?.response?.data?.detail || "读取全局视觉定调失败");
     } finally {
@@ -78,37 +97,44 @@ export default function GlobalVisualDirectionPage() {
     setBusy((prev) => ({ ...prev, [`rewrite-${card.id}`]: true }));
     try {
       const result = await rewriteGlobalVisualPrompt(pid, card.id, card.prompt || "", card.feedback);
-      setState(result.data);
-      message.success("AI 已按客户意见生成新版提示词");
+      pollJob(card.id, result.job_id, "rewrite", true);
     } catch (error: any) {
+      setBusy((prev) => ({ ...prev, [`rewrite-${card.id}`]: false }));
       message.error(error?.response?.data?.detail || "AI 修改提示词失败");
-    } finally { setBusy((prev) => ({ ...prev, [`rewrite-${card.id}`]: false })); }
+    }
   };
 
-  const pollJob = (cardId: string, jobId: string) => {
-    if (pollers.current[cardId]) window.clearInterval(pollers.current[cardId]);
+  const pollJob = (cardId: string, jobId: string, task: "rewrite" | "generate", notify = true) => {
+    const pollerKey = `${task}-${cardId}`;
+    setBusy((prev) => ({ ...prev, [pollerKey]: true }));
+    if (pollers.current[pollerKey]) return;
     const check = async () => {
       try {
         const job = await getJob(jobId);
-        if (job.status === "success" || job.status === "failed") {
-          window.clearInterval(pollers.current[cardId]);
-          delete pollers.current[cardId];
-          setBusy((prev) => ({ ...prev, [`generate-${cardId}`]: false }));
+        if (["success", "failed", "canceled"].includes(job.status)) {
+          window.clearInterval(pollers.current[pollerKey]);
+          delete pollers.current[pollerKey];
+          setBusy((prev) => ({ ...prev, [pollerKey]: false }));
           await load();
-          job.status === "success" ? message.success("候选定调图已生成，请确认版本后再发布") : message.error(job.error || "定调图生成失败");
+          if (notify) {
+            const successText = task === "rewrite" ? "AI 已按客户意见生成新版提示词" : "候选定调图已生成，请确认版本后再发布";
+            const failedText = task === "rewrite" ? "AI 修改提示词失败" : "定调图生成失败";
+            job.status === "success" ? message.success(successText) : message.error(job.error || failedText);
+          }
         }
-      } catch { /* 下轮继续 */ }
+      } catch { /* 下轮继续；临时查询失败不能清除持久任务反馈。 */ }
     };
-    pollers.current[cardId] = window.setInterval(check, 2500);
+    pollers.current[pollerKey] = window.setInterval(check, 2500);
     void check();
   };
+  resumeJobRef.current = pollJob;
 
   const handleGenerate = async (card: VisualCard) => {
     if (!card.prompt?.trim()) return message.warning("请先生成或填写提示词");
     setBusy((prev) => ({ ...prev, [`generate-${card.id}`]: true }));
     try {
       const result = await generateGlobalVisualImage(pid, card.id, card.prompt);
-      pollJob(card.id, result.job_id);
+      pollJob(card.id, result.job_id, "generate", true);
     } catch (error: any) {
       setBusy((prev) => ({ ...prev, [`generate-${card.id}`]: false }));
       message.error(error?.response?.data?.detail || "提交生图失败");
@@ -120,6 +146,7 @@ export default function GlobalVisualDirectionPage() {
     try {
       const result = await uploadGlobalVisualImage(pid, card.id, card.prompt || "", file);
       setState(result.data);
+      setUploadModeCardId("");
       message.success("图片已作为候选版本上传");
     } catch (error: any) {
       message.error(error?.response?.data?.detail || "上传失败");
@@ -131,8 +158,21 @@ export default function GlobalVisualDirectionPage() {
     try {
       const result = await selectGlobalVisualVersion(pid, cardId, versionId);
       setState(result.data);
+      setPreviewVersionIds((current) => ({ ...current, [cardId]: versionId }));
       message.success("已选为该卡片最终版本；需要发布后下游才会读取");
     } catch (error: any) { message.error(error?.response?.data?.detail || "选择版本失败"); }
+  };
+
+  const handleDeleteVersion = async (card: VisualCard, versionId: string) => {
+    try {
+      const result = await deleteGlobalVisualVersion(pid, card.id, versionId);
+      setState(result.data);
+      setPreviewVersionIds((current) => current[card.id] === versionId ? { ...current, [card.id]: "" } : current);
+      const updated = result.data.cards.find((item: VisualCard) => item.id === card.id);
+      message.success(updated?.versions?.length ? "版本已删除，最终版本已自动更新" : "最后一个版本已删除，定调图片已清空");
+    } catch (error: any) {
+      message.error(error?.response?.data?.detail || "删除图片版本失败");
+    }
   };
 
   const handlePublish = () => modal.confirm({
@@ -183,38 +223,111 @@ export default function GlobalVisualDirectionPage() {
 
     {state.cards.length === 0 ? <Empty description="暂无定调卡片" /> : state.cards.map((card) => {
       const versions = card.versions || [];
+      const finalVersion = versions.find((version) => version.id === card.final_version_id);
+      const requestedPreview = versions.find((version) => version.id === previewVersionIds[card.id]);
+      const previewVersion = requestedPreview || finalVersion || versions[versions.length - 1];
+      const previewIsFinal = !!previewVersion && previewVersion.id === card.final_version_id;
       return <Card key={card.id} title={<Space><Tag color={card.id === "master" ? "purple" : "blue"}>{card.title}</Tag><Typography.Text type="secondary">{card.purpose}</Typography.Text></Space>} style={{ marginBottom: 16 }}>
         <Row gutter={[18, 18]}>
           <Col xs={24} xl={12}>
             <Typography.Text strong>当前提示词（可直接修改）</Typography.Text>
-            <Input.TextArea value={card.prompt || ""} onChange={(e) => patchCard(card.id, { prompt: e.target.value })} rows={7} style={{ marginTop: 6 }} placeholder="点击“AI 起草整套提示词”，或直接输入视觉提示词" />
-            <Typography.Text strong style={{ display: "block", marginTop: 14 }}>客户意见</Typography.Text>
-            <Input.TextArea value={card.feedback || ""} onChange={(e) => patchCard(card.id, { feedback: e.target.value })} rows={3} style={{ marginTop: 6 }} placeholder="例如：色彩再明快一些，但保持电影感；材质不要过于塑料" />
-            <Space wrap style={{ marginTop: 10 }}>
-              <Button icon={<EditOutlined />} loading={busy[`rewrite-${card.id}`]} onClick={() => handleRewrite(card)}>AI 按意见修改提示词</Button>
-              <Button type="primary" icon={<PictureOutlined />} loading={busy[`generate-${card.id}`]} onClick={() => handleGenerate(card)}>生成候选图</Button>
-              <Upload accept="image/*" showUploadList={false} beforeUpload={(file) => handleUpload(card, file as File)}>
-                <Button icon={<CloudUploadOutlined />} loading={busy[`upload-${card.id}`]}>上传候选图</Button>
-              </Upload>
+            <Input.TextArea value={card.prompt || ""} onChange={(e) => patchCard(card.id, { prompt: e.target.value })} style={{ marginTop: 8, height: 200, resize: "vertical" }} placeholder="点击“AI 起草整套提示词”，或直接输入视觉提示词" />
+            <Typography.Text strong style={{ display: "block", marginTop: 12 }}>客户意见</Typography.Text>
+            <Input.TextArea value={card.feedback || ""} onChange={(e) => patchCard(card.id, { feedback: e.target.value })} style={{ marginTop: 8, height: 90, resize: "vertical" }} placeholder="例如：色彩再明快一些，但保持电影感；材质不要过于塑料" />
+            <Space wrap style={{ marginTop: 12 }}>
+              <Button icon={<EditOutlined />} loading={busy[`rewrite-${card.id}`]} disabled={busy[`generate-${card.id}`]} onClick={() => handleRewrite(card)}>{busy[`rewrite-${card.id}`] ? "正在修改提示词" : "AI 按意见修改提示词"}</Button>
+              <Button type="primary" icon={<PictureOutlined />} loading={busy[`generate-${card.id}`]} disabled={busy[`rewrite-${card.id}`]} onClick={() => handleGenerate(card)}>{busy[`generate-${card.id}`] ? "候选图生成中" : "生成候选图"}</Button>
+              {versions.length > 0 && (
+                <Button
+                  icon={<CloudUploadOutlined />}
+                  loading={busy[`upload-${card.id}`]}
+                  onClick={() => setUploadModeCardId((current) => current === card.id ? "" : card.id)}
+                >{uploadModeCardId === card.id ? "收起上传" : "上传新版本"}</Button>
+              )}
             </Space>
-          </Col>
-          <Col xs={24} xl={12}>
-            <Typography.Text strong>图片版本</Typography.Text>
-            {versions.length === 0 ? <Empty image={Empty.PRESENTED_IMAGE_SIMPLE} description="尚无图片版本" style={{ margin: "28px 0" }} /> :
-              <div style={{ display: "grid", gridTemplateColumns: "repeat(auto-fill, minmax(160px, 1fr))", gap: 10, marginTop: 8 }}>
+            {versions.length > 0 && <>
+              <div style={{ marginTop: 18, marginBottom: 7 }}>
+                <Typography.Text strong style={{ fontSize: 12 }}>图片版本</Typography.Text>
+                <Typography.Text type="secondary" style={{ fontSize: 12, marginLeft: 6 }}>只有设为最终的版本才会进入发布快照</Typography.Text>
+              </div>
+              <div style={{ display: "flex", gap: 10, overflowX: "auto", paddingBottom: 4 }}>
                 {versions.slice().reverse().map((version) => {
                   const selected = card.final_version_id === version.id;
-                  return <div key={version.id} style={{ border: `1px solid ${selected ? "var(--color-primary)" : "var(--border-default)"}`, borderRadius: 10, padding: 7, background: "var(--bg-card)" }}>
-                    <Image src={imageUrl(version.image_path)} alt={card.title} style={{ width: "100%", aspectRatio: "16 / 9", objectFit: "cover", borderRadius: 6 }} />
-                    <Space direction="vertical" size={4} style={{ width: "100%", marginTop: 6 }}>
-                      <Typography.Text type="secondary" style={{ fontSize: 11 }}>{version.source === "upload" ? "客户上传" : "AI 生成"} · {version.created_at || ""}</Typography.Text>
-                      <Button size="small" block type={selected ? "primary" : "default"} icon={selected ? <CheckCircleOutlined /> : undefined} onClick={() => handleSelect(card.id, version.id)}>
-                        {selected ? "当前最终版本" : "设为最终版本"}
-                      </Button>
+                  const isPreviewing = previewVersion?.id === version.id;
+                  return <div key={version.id} style={{ position: "relative", width: 104, flex: "0 0 104px", border: `1px solid ${selected ? "var(--color-primary)" : isPreviewing ? "#5794ff" : "var(--border-default)"}`, borderRadius: 8, padding: 5, background: "var(--bg-card)" }}>
+                    <button
+                      type="button"
+                      title="点击在右侧大图预览"
+                      onMouseDown={() => setPreviewVersionIds((current) => ({ ...current, [card.id]: version.id }))}
+                      onClick={() => setPreviewVersionIds((current) => ({ ...current, [card.id]: version.id }))}
+                      style={{ display: "block", width: "100%", padding: 0, border: 0, borderRadius: 5, overflow: "hidden", cursor: "pointer", background: "transparent" }}
+                    >
+                      <Image preview={false} src={imageUrl(version.image_path)} alt={card.title} style={{ width: "100%", aspectRatio: "16 / 9", objectFit: "cover", display: "block" }} />
+                    </button>
+                    <Popconfirm title={selected ? "删除当前最终版本？" : "删除这个图片版本？"} description={selected ? "删除后会自动选择最近的可用版本；没有剩余版本时定调图片将清空。" : "删除后该图片将不再出现在版本列表中。"} okText="确认删除" cancelText="取消" okButtonProps={{ danger: true }} onConfirm={() => handleDeleteVersion(card, version.id)}>
+                      <Button
+                        danger type="text" shape="circle" size="small"
+                        aria-label="删除图片版本" title="删除图片版本" icon={<DeleteOutlined />}
+                        style={{ position: "absolute", top: 8, right: 8, width: 22, minWidth: 22, height: 22, color: "#ff7875", background: "rgba(12,15,20,.82)", border: "1px solid rgba(255,120,117,.65)", boxShadow: "0 1px 5px rgba(0,0,0,.65)" }}
+                      />
+                    </Popconfirm>
+                    <Space direction="vertical" size={4} style={{ width: "100%", marginTop: 5 }}>
+                      <Button size="small" block type={selected ? "primary" : "default"} icon={selected ? <CheckCircleOutlined /> : undefined} onClick={() => handleSelect(card.id, version.id)}>{selected ? "最终版本" : "设为最终"}</Button>
                     </Space>
                   </div>;
                 })}
-              </div>}
+              </div>
+            </>}
+          </Col>
+          <Col xs={24} xl={12}>
+            <Space size={8} style={{ marginBottom: 8 }}>
+              <Typography.Text strong>定调图片</Typography.Text>
+              {previewVersion && <Tag color={previewIsFinal ? "green" : "blue"}>{previewIsFinal ? "最终版本" : "版本预览"}</Tag>}
+            </Space>
+            {(versions.length === 0 || uploadModeCardId === card.id) && !busy[`generate-${card.id}`] && (
+              <div style={{ height: 376, marginBottom: versions.length > 0 ? 12 : 0 }}>
+                <Upload.Dragger
+                  accept=".jpg,.jpeg,.png,.webp,image/jpeg,image/png,image/webp"
+                  multiple={false}
+                  maxCount={1}
+                  showUploadList={false}
+                  disabled={busy[`upload-${card.id}`]}
+                  beforeUpload={(file) => handleUpload(card, file as File)}
+                  style={{ height: "100%", marginTop: 0 }}
+                >
+                  <p className="ant-upload-drag-icon"><InboxOutlined /></p>
+                  <p className="ant-upload-text">{versions.length === 0 ? "已有视觉参考图？直接拖到这里" : "点击选择，或把新版本拖到这里"}</p>
+                  <p className="ant-upload-hint">支持 JPG、PNG、WEBP；无需先生成，上传后只新增候选版本，不会自动发布</p>
+                </Upload.Dragger>
+              </div>
+            )}
+            {(previewVersion || busy[`generate-${card.id}`]) && (
+              <div style={{ position: "relative", minHeight: 280, border: `1px solid ${previewIsFinal ? "var(--color-primary)" : "var(--border-strong)"}`, borderRadius: 12, overflow: "hidden", background: "var(--bg-input)" }}>
+                {previewVersion && <>
+                <Image
+                  src={imageUrl(previewVersion.image_path)}
+                  alt={`${card.title} · ${previewIsFinal ? "最终版本" : "版本预览"}`}
+                  width="100%"
+                  style={{ display: "block", width: "100%", height: "auto" }}
+                />
+                <div style={{ padding: "8px 10px", display: "flex", justifyContent: "space-between", gap: 8, alignItems: "center" }}>
+                  <Typography.Text type="secondary" style={{ fontSize: 12 }}>
+                    {previewVersion.source === "upload" ? "客户上传" : "AI 生成"} · {previewVersion.created_at || ""}
+                  </Typography.Text>
+                  {!finalVersion && <Typography.Text type="warning" style={{ fontSize: 12 }}>请在左侧版本区选择最终版本</Typography.Text>}
+                  {finalVersion && !previewIsFinal && <Typography.Text type="secondary" style={{ fontSize: 12 }}>当前仅预览，未改变最终版本</Typography.Text>}
+                </div>
+                </>}
+                {busy[`generate-${card.id}`] && <div className="canvas-generation-stage" style={{ zIndex: 3 }}>
+                  {previewVersion && <img className="canvas-generation-backdrop" src={imageUrl(previewVersion.image_path)} alt="" />}
+                  <div className="canvas-generation-glass canvas-generation-glass-image">
+                    <div className="canvas-generation-orbit"><PictureOutlined /></div>
+                    <div className="canvas-generation-title">AI 候选图生成中...</div>
+                    <div className="canvas-generation-subtitle">任务在后台持续运行 · 切换页面后返回仍会恢复</div>
+                  </div>
+                </div>}
+              </div>
+            )}
           </Col>
         </Row>
       </Card>;

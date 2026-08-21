@@ -12,8 +12,9 @@ from pathlib import Path
 from PIL import Image
 
 from backend.app.config import settings
-from backend.app.routers.ai import _build_batch_multimodal_prompt, _messages_without_images, _prompt_declares_wrong_duration
-from backend.app.routers.storyboard import _is_input_image_privacy_rejection, _render_video
+from backend.app.routers.ai import _build_batch_multimodal_prompt, _is_usable_voice_asset, _messages_without_images, _prompt_declares_wrong_duration
+from backend.app.routers.storyboard import _annotate_storyboard_input_changes, _compress_video_prompt, _is_input_image_privacy_rejection, _is_storyboard_confirmation_media, _privacy_fallback_media, _should_retry_without_visuals, _video_reference_manifest, _render_video
+from backend.app.services.provenance import stable_fingerprint
 
 
 def test_prompt_duration_check_detects_model_retiming() -> None:
@@ -26,6 +27,124 @@ def test_video_privacy_rejection_can_trigger_reference_fallback() -> None:
     error = RuntimeError("InputImageSensitiveContentDetected.PrivacyInformation: may contain real person")
     assert _is_input_image_privacy_rejection(error)
     assert not _is_input_image_privacy_rejection(RuntimeError("请求超时"))
+
+    image = {"url": "/files/C01.png", "media_type": "image"}
+    audio = {"url": "/files/V01.mp3", "media_type": "audio"}
+    assert _privacy_fallback_media([image, audio]) == [audio]
+    assert _privacy_fallback_media([image]) == []
+    assert _privacy_fallback_media([audio]) is None
+    privacy_error = RuntimeError("InputImageSensitiveContentDetected.PrivacyInformation")
+    assert _should_retry_without_visuals(privacy_error, [{"type": "text", "text": "prompt"}])
+    assert not _should_retry_without_visuals(RuntimeError("余额不足"), [{"type": "text", "text": "prompt"}])
+    assert not _should_retry_without_visuals(privacy_error, None)
+
+
+def test_only_ready_voice_files_receive_audio_reference_tags() -> None:
+    assert _is_usable_voice_asset({"type": "sound", "sound_kind": "voice", "status": "ready", "path": "/v.wav"})
+    assert not _is_usable_voice_asset({"type": "sound", "sound_kind": "voice", "status": "none", "path": ""})
+    assert not _is_usable_voice_asset({"type": "sound", "sound_kind": "voice", "status": "ready", "path": ""})
+
+
+def test_storyboard_confirmation_images_are_never_video_inputs() -> None:
+    assert _is_storyboard_confirmation_media({"role": "构图参考"})
+    assert _is_storyboard_confirmation_media({"source_type": "storyboardNode"})
+    assert _is_storyboard_confirmation_media({"is_storyboard_confirmation": True})
+    assert not _is_storyboard_confirmation_media({"role": "角色参考", "source_type": "assetNode"})
+
+
+def test_storyboard_render_uses_project_style_instead_of_hardcoded_3d() -> None:
+    source = (Path(__file__).resolve().parents[1] / "backend/app/routers/storyboard.py").read_text("utf-8")
+    assert "Style: {project_visual_style}" in source
+    assert "Style: 3D anime cinematic keyframe" not in source
+    assert "Style: cinematic 3D render" not in source
+
+
+def test_video_manifest_inherits_segment_assets_and_canvas_overrides() -> None:
+    episode = {
+        "segments": [{"segment_id": "S01", "asset_ids": ["C01", "L01", "V01"]}],
+        "assets": [
+            {"id": "C01", "type": "character", "name": "林夏", "status": "ready", "path": "/files/p/assets/C01.png"},
+            {"id": "L01", "type": "location", "name": "泵站", "status": "ready", "path": "/files/p/assets/L01.png"},
+            {"id": "V01", "type": "sound", "name": "林夏音色", "status": "ready", "path": "/files/p/assets/V01.wav"},
+        ],
+    }
+    media, manifest = _video_reference_manifest(episode, "S01", [
+        {"asset_id": "C01", "url": "/files/p/assets/C01-v2.png", "name": "林夏最终版", "media_type": "image"},
+        {"url": "/files/p/assets/extra.png", "name": "额外纹理", "media_type": "image"},
+        {"url": "/files/p/storyboard/S01.jpg", "role": "构图参考", "media_type": "image"},
+    ])
+    assert [item["asset_id"] for item in media[:3]] == ["C01", "L01", "V01"]
+    assert media[0]["url"].endswith("C01-v2.png")
+    assert any(item["source"] == "canvas_override" for item in manifest["items"])
+    assert any(item["source"] == "segment_asset" for item in manifest["items"])
+    assert all("storyboard" not in item["url"] for item in manifest["items"])
+    assert manifest["missing"] == []
+
+
+def test_video_manifest_reports_missing_required_assets() -> None:
+    _, manifest = _video_reference_manifest({
+        "segments": [{"segment_id": "S01", "asset_ids": ["C01"]}],
+        "assets": [{"id": "C01", "name": "未完成角色", "type": "character", "status": "pending", "path": ""}],
+    }, "S01", [])
+    assert manifest["missing"] == [{
+        "asset_id": "C01", "name": "未完成角色", "reason": "未生成、未上传或未设为可用版本",
+    }]
+
+
+def test_video_manifest_does_not_block_assets_explicitly_marked_none() -> None:
+    media, manifest = _video_reference_manifest({
+        "segments": [{"segment_id": "S01", "asset_ids": ["V01"]}],
+        "assets": [{"id": "V01", "name": "optional voice", "type": "sound", "status": "none", "path": ""}],
+    }, "S01", [])
+    assert media == []
+    assert manifest["missing"] == []
+    assert manifest["intentionally_omitted"] == [{
+        "asset_id": "V01", "name": "optional voice", "reason": "用户已明确标记为无资产",
+    }]
+
+
+def test_long_video_prompt_preserves_all_shots_and_ending_constraints() -> None:
+    verbose = "华丽但重复的环境修饰" * 300
+    prompt = "\n\n".join([
+        "生成规格\n片段：S01；镜头数：4；总时长：15s；画幅：16:9。",
+        verbose,
+        "镜头规划\n镜头 1：大全景建立空间。\n镜头 2：中景人物冲向门口。\n镜头 3：特写手抓住门把。\n镜头 4：反打定格在对手震惊的最终状态。",
+        "对白 / 音色绑定\n林夏（@Audio1）：原文台词。",
+        "声音硬约束：不得添加旁白，环境声不得覆盖对白。",
+    ])
+    compressed, stats = _compress_video_prompt(prompt, 1200)
+    assert len(compressed) <= 1200
+    assert stats["strategy"] == "structure_aware"
+    for marker in ("镜头 1", "镜头 2", "镜头 3", "镜头 4", "最终状态", "@Audio1", "不得添加旁白"):
+        assert marker in compressed
+
+
+def test_generated_video_is_marked_outdated_when_asset_or_prompt_changes() -> None:
+    episode = {
+        "segments": [{"segment_id": "S01", "asset_ids": ["C01"]}],
+        "assets": [{"id": "C01", "type": "character", "name": "林夏", "status": "ready", "path": "/files/p/C01-v1.png"}],
+    }
+    _, manifest = _video_reference_manifest(episode, "S01", [])
+    storyboard = {"edges": [], "nodes": [{
+        "id": "video-S01", "type": "videoNode", "data": {
+            "segmentId": "S01", "prompt": "原始提示词", "currentVersionId": "v1",
+            "versions": [{"id": "v1", "kind": "video", "url": "/files/p/v1.mp4", "provenance": {
+                "prompt_hash": stable_fingerprint("原始提示词"),
+                "reference_fingerprint": manifest["fingerprint"],
+            }}],
+        },
+    }]}
+    current = _annotate_storyboard_input_changes(storyboard, episode)
+    assert current["nodes"][0]["data"]["inputOutdated"] is False
+
+    episode["assets"][0]["path"] = "/files/p/C01-v2.png"
+    changed = _annotate_storyboard_input_changes(storyboard, episode)
+    assert changed["nodes"][0]["data"]["inputOutdated"] is True
+    assert "资产最终版本或参考连线已变化" in changed["nodes"][0]["data"]["inputChangeReasons"]
+
+    storyboard["nodes"][0]["data"]["prompt"] = "用户修改后的提示词"
+    changed_again = _annotate_storyboard_input_changes(storyboard, episode)
+    assert "视频提示词已修改" in changed_again["nodes"][0]["data"]["inputChangeReasons"]
 
 
 def test_video_task_writes_completion_and_failure_logs() -> None:
@@ -46,10 +165,11 @@ def test_batch_prompt_carries_asset_images_and_geo_rules() -> None:
             skill_text="测试 Skill",
             full_script="林夏坐在画面左侧靠窗，阿澈坐在画面右侧靠门。",
             overview="左右位置必须稳定。",
-            visual_style="高端 3D 动画电影",
+            visual_style="PROJECT_CANONICAL_STYLE_7F3A",
             segments=[
                 {
                     "segment_id": "S01",
+                    "scene": "泵站内 夜",
                     "original_script_text": "林夏坐在画面左侧靠窗。",
                     "director_description": "林夏在左侧靠窗。",
                     "beat_goal": "建立左侧位置",
@@ -67,6 +187,13 @@ def test_batch_prompt_carries_asset_images_and_geo_rules() -> None:
                 }
             },
             pid=pid,
+            art_anchors={
+                "泵站内 夜": {
+                    "status": "ready",
+                    "prompt": "ART_DIRECTION_TEXT_MARKER：冷青色逆光，低饱和薄雾",
+                    "image_path": "/files/SHOULD_NEVER_BE_UPLOADED.jpg",
+                }
+            },
         )
 
         user_content = messages[1]["content"]
@@ -74,6 +201,7 @@ def test_batch_prompt_carries_asset_images_and_geo_rules() -> None:
         image_blocks = [block for block in user_content if block.get("type") == "image_url"]
 
         assert image_blocks
+        assert len(image_blocks) == 1  # only C01; art-direction image is never uploaded
         assert "@image1" in text
         assert "@资产林夏" in text or "@资产 林夏" in text
         assert "GEO 空间图" in text
@@ -82,6 +210,10 @@ def test_batch_prompt_carries_asset_images_and_geo_rules() -> None:
         assert "剧本原文锁定剧情事实" in text
         assert "导演阐述拥有表演与摄影的最高决定权" in text
         assert "剧本写“特写”、导演阐述写“广角”时，执行广角" in text
+        assert "PROJECT_CANONICAL_STYLE_7F3A" in text
+        assert "ART_DIRECTION_TEXT_MARKER" in text
+        assert "美术定调文字约束" in text
+        assert "SHOULD_NEVER_BE_UPLOADED" not in str(user_content)
 
         stripped = _messages_without_images(messages)
         assert all("image_url" not in str(msg.get("content", "")) for msg in stripped)
@@ -126,6 +258,7 @@ def test_batch_prompt_carries_voice_assets_without_image_blocks() -> None:
                     "id": "V01",
                     "type": "sound",
                     "sound_kind": "voice",
+                    "status": "ready",
                     "character_asset_id": "C01",
                     "name": "林夏音色",
                     "notes": "角色音色资产，用于林夏所有对白和可听表演",
@@ -143,14 +276,14 @@ def test_batch_prompt_carries_voice_assets_without_image_blocks() -> None:
 
         assert len(image_blocks) == 1
         assert "@image1" in text
-        assert "@voice1" in text
+        assert "@Audio1" in text
         assert "角色音色" in text
         assert "voice_profile=清亮但克制的少女声线" in text
         assert "sample_text=你把杯子推过来。" in text
         assert "音色资料=已上传音频样本" in text
 
         stripped = _messages_without_images(messages)
-        assert "@voice1" in stripped[1]["content"]
+        assert "@Audio1" in stripped[1]["content"]
         assert "角色音色" in stripped[1]["content"]
         assert "image_url" not in stripped[1]["content"]
     finally:

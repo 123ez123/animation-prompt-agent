@@ -4,6 +4,7 @@ import { Button, Modal, Space, Tag, Tooltip } from "antd";
 import { PictureOutlined, CaretDownOutlined, CaretRightOutlined, DownloadOutlined, EditOutlined, FullscreenOutlined, HistoryOutlined, StarFilled } from "@ant-design/icons";
 import { collectInputImages, type InputImage } from "../../utils/canvasUtils";
 import { canvasPreviewUrl } from "../../api/utils";
+import { startQuickConnectGesture } from "../../utils/quickConnectGesture";
 
 interface StoryboardNodeData {
   segmentId: string;
@@ -14,7 +15,7 @@ interface StoryboardNodeData {
   imageUrl?: string;
   status?: string;
   imagePool?: string[];
-  onRender?: (segmentId: string, prompt: string) => void;
+  onRender?: (segmentId: string, prompt: string, model?: string) => void;
   isRendering?: boolean;
   canvasDetail?: "full" | "compact" | "minimal";
   onImageClick?: (imageUrl: string, label: string) => void;
@@ -23,6 +24,8 @@ interface StoryboardNodeData {
   versions?: CanvasMediaVersion[];
   currentVersionId?: string;
   approvedVersionId?: string;
+  model?: string;
+  ratio?: string;
 }
 
 interface CanvasMediaVersion {
@@ -56,6 +59,8 @@ function StoryboardNode({ data, selected, id }: NodeProps) {
     versions = [],
     currentVersionId,
     approvedVersionId,
+    model = "default",
+    ratio = "16:9",
   } = nodeData;
 
   // ── Lazy compute connectedImages using ReactFlow state (avoids O(N×E) in parent) ──
@@ -67,13 +72,13 @@ function StoryboardNode({ data, selected, id }: NodeProps) {
   const [versionOpen, setVersionOpen] = useState(false);
   const [imageSize, setImageSize] = useState<{ width: number; height: number } | null>(null);
   const [mentionMenuOpen, setMentionMenuOpen] = useState(false);
+  const [hovered, setHovered] = useState(false);
 
   useEffect(() => {
     setImageSize(null);
   }, [imageUrl]);
 
   useEffect(() => {
-    setPromptExpanded(selected);
     if (!selected) {
       setEditingPrompt(false);
       setMentionMenuOpen(false);
@@ -109,10 +114,14 @@ function StoryboardNode({ data, selected, id }: NodeProps) {
         setEditingPrompt(false);
       }
       const textToUse = editingPrompt ? draftPrompt : promptText;
-      if (onRender) onRender(segmentId, textToUse || promptText);
+      if (onRender) onRender(segmentId, textToUse || promptText, model === "default" ? undefined : model);
     },
-    [onRender, segmentId, promptText, editingPrompt, draftPrompt, firePromptChange],
+    [onRender, segmentId, promptText, editingPrompt, draftPrompt, firePromptChange, model],
   );
+
+  const patchNode = useCallback((patch: Record<string, unknown>) => {
+    window.dispatchEvent(new CustomEvent("canvas-node-data-change", { detail: { nodeId: id, patch } }));
+  }, [id]);
 
   const handleImgError = useCallback(
     (e: React.SyntheticEvent<HTMLImageElement>) => {
@@ -193,6 +202,8 @@ function StoryboardNode({ data, selected, id }: NodeProps) {
     <div
       className="storyboard-node-card"
       title={resolutionTip}
+      onMouseEnter={() => setHovered(true)}
+      onMouseLeave={() => setHovered(false)}
       style={{
         width: NODE_W,
         background: selected
@@ -205,7 +216,7 @@ function StoryboardNode({ data, selected, id }: NodeProps) {
           ? "0 0 0 1px rgba(112,167,255,0.25), 0 8px 32px rgba(0,0,0,0.5), inset 0 1px 0 rgba(255,255,255,0.03)"
           : "0 4px 16px rgba(0,0,0,0.4), inset 0 1px 0 rgba(255,255,255,0.02)",
         transition: "border-color 0.15s, box-shadow 0.15s, background 0.15s",
-        overflow: "hidden",
+        overflow: "visible",
         position: "relative",
       }}
     >
@@ -223,35 +234,57 @@ function StoryboardNode({ data, selected, id }: NodeProps) {
       />
 
       {/* ── ReactFlow handles ── */}
-      <Handle
-        type="target"
-        position={Position.Left}
-        style={{
-          background: "#c5f955",
-          border: "2px solid #181818",
-          width: 10,
-          height: 10,
-          zIndex: 1,
-        }}
-      />
-      <Handle
-        type="source"
-        position={Position.Right}
-        style={{
-          background: "#c5f955",
-          border: "2px solid #181818",
-          width: 10,
-          height: 10,
-          zIndex: 1,
-        }}
-      />
+      {(["left", "right"] as const).map((side) => {
+        return (
+          <Handle
+            key={side}
+            id={`quick-${side}`}
+            type="source"
+            position={side === "left" ? Position.Left : Position.Right}
+            className="canvas-quick-connect-handle"
+            aria-label={`${side === "left" ? "上游" : "下游"}新建节点`}
+            title={`拖动新建${side === "left" ? "上游" : "下游"}节点；点击打开菜单`}
+            style={{
+              background: "#c5f955",
+              border: "2px solid #181818",
+              width: 10,
+              height: 10,
+              zIndex: 1,
+              cursor: "crosshair",
+            }}
+          />
+        );
+      })}
+      {(hovered || selected) && (["left", "right"] as const).map((side) => (
+        <button
+          key={side}
+          type="button"
+          className="nodrag nopan"
+          aria-label={`${side === "left" ? "上游" : "下游"}新建节点`}
+          title={`拖动新建${side === "left" ? "上游" : "下游"}节点；点击打开菜单`}
+          onMouseDown={(event) => startQuickConnectGesture(event, id, side)}
+          onClick={(event) => {
+            event.stopPropagation();
+            window.dispatchEvent(new CustomEvent("canvas-quick-add", {
+              detail: { nodeId: id, side, clientX: event.clientX, clientY: event.clientY },
+            }));
+          }}
+          style={{
+            position: "absolute", top: "50%", [side]: -17, transform: "translateY(-50%)",
+            width: 28, height: 28, borderRadius: "50%", zIndex: 9,
+            border: "1px solid rgba(197,249,85,.8)", background: "#161b18", color: "#c5f955",
+            display: "grid", placeItems: "center", cursor: "crosshair", fontSize: 18, lineHeight: 1,
+            boxShadow: "0 4px 14px rgba(0,0,0,.45)",
+          }}
+        >+</button>
+      ))}
 
       {/* ── Header ── */}
       <div
         style={{
           position: "relative",
           zIndex: 1,
-          display: "flex",
+          display: selected && !compact ? "flex" : "none",
           justifyContent: "space-between",
           alignItems: "center",
           padding: "10px 12px 6px",
@@ -662,6 +695,14 @@ function StoryboardNode({ data, selected, id }: NodeProps) {
       {/* ── Action bar ── */}
       {selected && !compact && onRender && (
         <div style={{ position: "relative", zIndex: 1, padding: "6px 10px" }}>
+          <div className="nodrag nowheel" style={{ display: "grid", gridTemplateColumns: "1fr 78px", gap: 6, marginBottom: 6 }}>
+            <select value={model} onChange={(event) => patchNode({ model: event.target.value })} style={{ minWidth: 0, background: "#111821", color: "#aeb8c6", border: "1px solid #303947", borderRadius: 6, padding: "4px 6px", fontSize: 10 }}>
+              <option value="default">默认图片模型</option><option value="runninghub">RunningHub</option><option value="openai">OpenAI Image</option>
+            </select>
+            <select value={ratio} onChange={(event) => patchNode({ ratio: event.target.value })} style={{ background: "#111821", color: "#aeb8c6", border: "1px solid #303947", borderRadius: 6, padding: "4px 6px", fontSize: 10 }}>
+              <option>16:9</option><option>9:16</option><option>1:1</option><option>4:3</option>
+            </select>
+          </div>
           <Button
             block
             size="small"

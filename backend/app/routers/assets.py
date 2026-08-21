@@ -26,6 +26,7 @@ from ..models import Document, Job, Project
 from ..services.storage import asset_disk_path, project_data_dir, safe_file_path
 from ..services.asset_library import project_series_id, save_assets_to_series_library
 from ..services.operation_logs import add_operation_log
+from ..services.project_context import get_project_visual_style
 from ..validators import ALLOWED_AUDIO_EXTENSIONS, ALLOWED_IMAGE_EXTENSIONS, safe_name
 
 logger = logging.getLogger(__name__)
@@ -71,6 +72,27 @@ def _prepend_asset_style_skill(prompt: str, style_skill: str) -> str:
     if normalized_style and core.startswith(normalized_style):
         core = core[len(normalized_style):].lstrip()
     return f"{normalized_style}\n\n{core}".strip()
+
+
+def _visual_style_prefers_2d(visual_style: str) -> bool:
+    """Return whether the project's explicit style is a 2D production style."""
+    value = str(visual_style or "").lower()
+    return any(token in value for token in ("二维", "2d", "cel animation", "cel-shaded", "vector animation"))
+
+
+def _asset_identity_lock(asset: dict, project_visual_style: str) -> str:
+    """Build the highest-priority identity/style block placed first in image prompts."""
+    source_notes = str(asset.get("source_notes") or asset.get("notes") or "").strip()
+    style_mode = "二维动画制作资产" if _visual_style_prefers_2d(project_visual_style) else "项目指定风格的动画制作资产"
+    return (
+        "【最高优先级：资产身份与项目风格硬约束】\n"
+        f"资产名称：{asset.get('name') or asset.get('id') or ''}\n"
+        f"资产类型：{asset.get('type') or ''}\n"
+        f"身份定义：{source_notes}\n"
+        f"项目视觉风格：{project_visual_style or '未单独指定'}\n"
+        f"必须生成{style_mode}。不得改变物种、人物/非人物属性、年龄、职业、核心结构或剧情身份；"
+        "后续通用风格模板与本段冲突时，一律服从本段。"
+    )
 
 
 def _archive_current_asset_version(asset: dict) -> None:
@@ -976,6 +998,7 @@ async def rewrite_asset_prompt_by_style(pid: str, aid: str, db: Session = Depend
 
     from ..routers.global_visual_direction import published_visual_direction
     global_visual = published_visual_direction(db, pid)
+    project_visual_style = get_project_visual_style(db, pid)
     style_id = str((global_visual or {}).get("visual_skill_id") or data.get("asset_style_skill_id") or "cinematic-stylized-3d")
     style_skill = load_asset_style_skill(style_id)
     global_prompt = "\n".join(
@@ -998,11 +1021,14 @@ async def rewrite_asset_prompt_by_style(pid: str, aid: str, db: Session = Depend
 当前项目的资产风格 Skill（只控制风格，不改构图）：
 {style_skill}
 
+项目视觉风格（用户的项目级创作要求；与通用默认模板冲突时以此为准）：
+{project_visual_style or "未填写"}
+
 已发布的全局视觉定调（如有，优先级高于通用模板）：
 {global_prompt or "暂无；沿用兼容模式"}
 """
     instruction = """你是资产提示词编辑器。只输出一条可直接生图的中文提示词，不要解释。
-任务是把当前提示词的视觉风格改写为项目资产风格 Skill；绝不是重新分析剧本或重新设计资产。
+任务是按项目视觉风格、项目资产风格 Skill 和已发布的全局视觉定调共同改写当前提示词；项目视觉风格优先于通用默认模板，已发布母版是其具体执行版本。绝不是重新分析剧本或重新设计资产。
 必须保留当前资产的身份、名称、服装/材质、道具、状态、场景信息，以及所有既有构图、视图数量、左右版式和镜头要求；尤其角色“左侧大头、右侧三视图”等原有版式不得变动。
 只补充或替换风格相关表述，例如角色年龄感、材质渲染、光线、背景质感、整体视觉语言和禁止项。相关剧情上下文只可用于校验身份与用途，不能新增剧情元素或重写设计。"""
     try:
@@ -1016,6 +1042,8 @@ async def rewrite_asset_prompt_by_style(pid: str, aid: str, db: Session = Depend
         raise HTTPException(500, "提示词改写失败：模型未返回内容")
     # Skill 必须作为可见、可编辑的第一段，而非仅隐含在模型改写结果或附在末尾。
     rewritten = _prepend_asset_style_skill(rewritten, style_skill)
+    if project_visual_style and project_visual_style not in rewritten:
+        rewritten = f"{rewritten.strip()}\n\n【项目视觉风格】\n{project_visual_style}"
     return {"prompt": rewritten, "asset_id": aid, "style_skill_id": style_id}
 
 
@@ -1047,7 +1075,7 @@ async def _generate_asset_image_now(pid: str, aid: str, body: dict, db: Session,
         raise HTTPException(400, "角色音色资产不走图片生成；请上传音频样本，后续可接入配音/音色模型")
     type_cn = {"character": "角色", "location": "场景", "prop": "道具", "vehicle": "载具"}.get(asset_type, "资产")
     asset_name = asset.get("name", aid)
-    asset_notes = asset.get("notes", "")
+    asset_notes = asset.get("source_notes") or asset.get("notes", "")
     base_asset = _find_asset(data, str(asset.get("base_asset_id", ""))) if asset.get("base_asset_id") else None
     is_state_variant = bool(asset.get("state_variant") or asset.get("base_asset_id"))
     is_cumulative_variant = bool(base_asset and base_asset.get("base_asset_id"))
@@ -1071,6 +1099,7 @@ async def _generate_asset_image_now(pid: str, aid: str, body: dict, db: Session,
     from ..routers.settings import load_asset_style_skill
     from ..routers.global_visual_direction import published_visual_direction
     published_global_visual = published_visual_direction(db, pid)
+    project_visual_style = get_project_visual_style(db, pid)
     asset_style_skill_id = str((published_global_visual or {}).get("visual_skill_id") or data.get("asset_style_skill_id") or "cinematic-stylized-3d")
     asset_style_skill = load_asset_style_skill(asset_style_skill_id)
 
@@ -1081,7 +1110,10 @@ async def _generate_asset_image_now(pid: str, aid: str, body: dict, db: Session,
         # 加载视觉风格设置
         from ..routers.settings import _load_from_file
         saved_settings = _load_from_file()
-        style = asset_style_skill
+        # The canonical project style outranks the legacy built-in asset preset.
+        # In particular, never feed a 3D-only default into a project explicitly
+        # declared as 2D; contradictory prompt blocks make results nondeterministic.
+        style = project_visual_style if _visual_style_prefers_2d(project_visual_style) else asset_style_skill
 
         # 按资产类型定制构图策略
         if is_state_variant:
@@ -1229,7 +1261,12 @@ async def _generate_asset_image_now(pid: str, aid: str, body: dict, db: Session,
 
     # 保存用户/LLM 的核心提示词（不含固定硬约束），下次编辑时展示这个，而不是带固定规则的长文本
     # 手动提示词也必须继承项目选中的风格，并以第一段优先约束生成。
-    image_prompt = _prepend_asset_style_skill(image_prompt, asset_style_skill)
+    effective_style_skill = project_visual_style if _visual_style_prefers_2d(project_visual_style) else asset_style_skill
+    image_prompt = _prepend_asset_style_skill(image_prompt, effective_style_skill)
+    # Identity and the user's project style must be the first block seen by the image
+    # model. Built-in style skills are reusable suggestions and may never turn a human
+    # into a robot or force a 2D project back to the legacy 3D default.
+    image_prompt = f"{_asset_identity_lock(asset, project_visual_style)}\n\n{image_prompt}".strip()
     prompt_core = image_prompt.strip()
     image_prompt = _soften_image_safety_terms(image_prompt)
     fixed_negative_rules = (
@@ -1238,6 +1275,13 @@ async def _generate_asset_image_now(pid: str, aid: str, body: dict, db: Session,
         "视觉必须是高端 3D 动画电影质感，PBR 材质，真实三维体积，电影级灯光，全局光照，真实阴影；"
         "禁止二维、赛璐璐、漫画、手绘、厚涂插画、水彩、油画、平面卡通、Q版、低多边形玩具感。"
     )
+    if _visual_style_prefers_2d(project_visual_style):
+        fixed_negative_rules = (
+            "\n\n固定硬约束：画面绝对无文字、无标签、无标题、无编号、无水印、无签名、无UI、无标尺、无箭头、无说明线、无注释框。"
+            "保持资产参考板版式稳定，构图干净，主体完整清晰，背景不抢戏。"
+            "视觉必须服从项目指定的二维动画风格：清晰轮廓、稳定色块、统一造型语言与可制作的细节层级；"
+            "禁止照片写实、真人摄影感、默认PBR三维写实、塑料玩具感以及擅自改成机器人或机甲。"
+        )
     if asset_type == "character":
         if character_uses_robot_layout and "机器人角色版式硬约束" not in image_prompt:
             image_prompt = (
@@ -1305,6 +1349,14 @@ async def _generate_asset_image_now(pid: str, aid: str, body: dict, db: Session,
                 "不得改变本资产身份、结构、服装、状态与既定版式：\n"
                 + "\n".join(f"- {text}" for text in global_prompts[:3])
             )
+
+    if project_visual_style:
+        image_prompt = (
+            f"{image_prompt.strip()}\n\n"
+            "【项目视觉风格】这是用户明确的项目级创作要求；若与通用默认风格措辞冲突，"
+            "以本要求为准。已发布的全局视觉母版是它的具体执行版本，仍须保持一致。\n"
+            f"{project_visual_style}"
+        )
 
     reference_images: list[str] = []
     # 普通主资产可读取最多两张全局母版；状态派生仍严格只读直属母资产。
@@ -1437,8 +1489,13 @@ async def _generate_asset_image_now(pid: str, aid: str, body: dict, db: Session,
         # 旧图 + 旧 prompt 推入 gen_history（基于 DB 最新数据）
         _archive_current_asset_version(asset_latest)
 
+        # `notes` is the canonical story/identity definition and must never be
+        # overwritten by a vision model. Keep observations separately so a bad
+        # generation cannot poison every downstream prompt and director decision.
+        if not asset_latest.get("source_notes"):
+            asset_latest["source_notes"] = asset_latest.get("notes", "")
         if detailed_note:
-            asset_latest["notes"] = detailed_note
+            asset_latest["visual_notes"] = detailed_note
         asset_latest.update({
             "path": image_url,
             "status": "ready",

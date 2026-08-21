@@ -19,6 +19,7 @@ class ProjectCreate(BaseModel):
 class ProjectUpdate(BaseModel):
     name: str | None = None
     folder_id: str | None = None
+    visual_style: str | None = None
 
 
 class ProjectResponse(BaseModel):
@@ -79,6 +80,7 @@ class JobListItem(BaseModel):
     status: str
     error: str | None = None
     progress: str | None = None
+    result: dict[str, Any] | None = None
     created_at: str
 
 

@@ -1,5 +1,5 @@
 from backend.app.routers.ai import _ensure_shot_plan_contract, _has_usable_shot_plan
-from backend.app.routers.storyboard import _extract_shot_count
+from backend.app.routers.storyboard import _extract_shot_count, _is_freeform_canvas_node
 
 
 def test_shot_contract_reads_explicit_machine_field() -> None:
@@ -35,3 +35,13 @@ def test_geo_diagram_by_itself_is_not_a_usable_shot_plan() -> None:
     assert _has_usable_shot_plan("镜头规划\n镜头 1：中景，角色走向工作台，停在右侧。")
     assert _has_usable_shot_plan("## 镜头规划\n- **镜头 1**：中景，角色走向工作台，停在右侧。")
     assert _has_usable_shot_plan("片段：S02；镜头数：1；总时长：8s。\n首帧：角色站在工作台前。\n时间轴\n0s–8s：角色转身离开。")
+
+
+def test_explicit_storyboard_mode_wins_for_manual_image_edit_node() -> None:
+    data = {"scene": "手动添加", "duration": 0, "generationMode": "storyboard"}
+    assert not _is_freeform_canvas_node(data)
+
+
+def test_legacy_manual_node_without_mode_remains_freeform() -> None:
+    data = {"scene": "手动添加", "duration": 0}
+    assert _is_freeform_canvas_node(data)

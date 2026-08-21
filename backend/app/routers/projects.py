@@ -238,6 +238,30 @@ def update_project(pid: str, body: ProjectUpdate, db: Session = Depends(get_db),
             detail={"folder_id": folder_id},
         )
 
+    if body.visual_style is not None:
+        visual_style = body.visual_style.strip()
+        p.visual_style = visual_style
+
+        # Project.visual_style is authoritative. These legacy fields remain a
+        # compatibility snapshot for old exports/clients, never a generation input.
+        doc = db.query(Document).filter_by(project_id=pid, kind="episode").first()
+        if doc:
+            try:
+                data = json.loads(doc.data)
+                data.setdefault("project", {})["visual_style"] = visual_style
+                data.setdefault("episode", {})["visual_style"] = visual_style
+                doc.data = json.dumps(data, ensure_ascii=False)
+                doc.version = (doc.version or 0) + 1
+            except json.JSONDecodeError:
+                pass
+        add_operation_log(
+            db,
+            project_id=pid,
+            action="project.visual_style.update",
+            message="更新项目视觉风格",
+            detail={"visual_style": visual_style},
+        )
+
     db.commit()
     db.refresh(p)
     return _project_response(p, db)

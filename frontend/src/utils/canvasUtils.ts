@@ -413,14 +413,18 @@ export function canConnectNodes(sourceNode: Node | undefined, targetNode: Node |
     return targetNode.type === "storyboardNode" || targetNode.type === "videoNode";
   }
   if (sourceNode.type === "storyboardNode") {
-    // 图片节点之间、图片到视频的线只表达顺序，不是生成数据引用。
-    return false;
+    // 顺序/确认线可以连接后续构图、视频或批注；只有资产线才作为生成参考读取。
+    return targetNode.type === "storyboardNode"
+      || targetNode.type === "videoNode"
+      || targetNode.type === "textAnnotationNode";
   }
   if (sourceNode.type === "exportImageNode") {
     return targetNode.type === "storyboardNode" || targetNode.type === "videoNode";
   }
   if (targetNode.type === "exportImageNode") return true;
-  if (sourceNode.type === "textAnnotationNode") return targetNode.type === "videoNode";
+  if (sourceNode.type === "textAnnotationNode") {
+    return targetNode.type === "storyboardNode" || targetNode.type === "videoNode";
+  }
   if (sourceNode.type === "videoNode") return targetNode.type !== "assetNode";
   return false;
 }
@@ -433,6 +437,7 @@ export function inferEdgeType(sourceNode: Node, targetNode: Node): string {
   if (s === "assetNode" && t === "storyboardNode") return "assetEdge";
   if (s === "exportImageNode" && t === "storyboardNode") return "assetEdge";
   if (t === "exportImageNode") return "assetEdge"; // source → result
+  if (s === "storyboardNode" && t === "videoNode") return "workflowEdge";
   // 默认 segment→segment
   return "gradient";
 }
@@ -445,6 +450,14 @@ export function getMarkerEnd(edgeType: string) {
       color: "#a78bfa",
       width: 12,
       height: 12,
+    };
+  }
+  if (edgeType === "workflowEdge") {
+    return {
+      type: MarkerType.ArrowClosed,
+      color: "#ffffff",
+      width: 9,
+      height: 9,
     };
   }
   // 默认 gradient

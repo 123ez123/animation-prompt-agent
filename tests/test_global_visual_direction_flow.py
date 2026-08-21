@@ -1,3 +1,4 @@
+import asyncio
 import json
 
 import pytest
@@ -8,6 +9,10 @@ from backend.app.models import Base, Document, Job, Project
 from backend.app.routers import global_visual_direction as gvd
 from backend.app.routers.art_direction import _draft_art_prompt
 from backend.app.routers.assets import _generate_asset_image_now
+from backend.app.services.project_context import get_project_visual_style
+
+
+PROJECT_STYLE_MARKER = "PROJECT_CANONICAL_STYLE_7F3A：二维矢量动画，青绿色轮廓光"
 
 
 class FakeLLM:
@@ -52,12 +57,19 @@ async def test_full_global_visual_to_asset_flow(tmp_path, monkeypatch):
     Session = sessionmaker(bind=engine)
     db = Session()
     pid = "p_flow"
-    db.add(Project(id=pid, owner_id="", name="链路测试项目"))
+    db.add(Project(id=pid, owner_id="", name="链路测试项目", visual_style=PROJECT_STYLE_MARKER))
     db.add(Document(project_id=pid, kind="episode", version=1, data=json.dumps({
-        "segments": [{"segment_id": "S1", "scene": "森林", "original_script_text": "角色走进清晨森林。", "asset_ids": ["C01"]}],
+        "episode": {"visual_style": "STALE_EPISODE_STYLE_MUST_NOT_BE_USED"},
+        "segments": [{
+            "segment_id": "S1", "scene": "森林", "original_script_text": "角色走进清晨森林。", "asset_ids": ["C01"],
+            "director_description": "CANONICAL_DIRECTOR_MARKER",
+            "director_fields": {"camera_must_show": "低机位缓慢推进"},
+            "director_statement": "STALE_DIRECTOR_MARKER",
+        }],
         "assets": [{"id": "C01", "type": "character", "name": "主角", "notes": "少年探险家", "gen_prompt": "", "status": "pending", "path": "", "versions": []}],
     }, ensure_ascii=False)))
     db.commit()
+    assert get_project_visual_style(db, pid) == PROJECT_STYLE_MARKER
 
     fake_images = FakeImageClient()
     fake_storage = FakeStorage()
@@ -71,6 +83,12 @@ async def test_full_global_visual_to_asset_flow(tmp_path, monkeypatch):
     drafted = await gvd.draft_prompts(pid, db)
     assert len(drafted["data"]["cards"]) == 5
     assert all(card["prompt_versions"] for card in drafted["data"]["cards"])
+    global_visual_input = fake_llm.calls[-1][1]["content"]
+    assert PROJECT_STYLE_MARKER in global_visual_input
+    assert "STALE_EPISODE_STYLE_MUST_NOT_BE_USED" not in global_visual_input
+    assert "CANONICAL_DIRECTOR_MARKER" in global_visual_input
+    assert "低机位缓慢推进" in global_visual_input
+    assert "STALE_DIRECTOR_MARKER" not in global_visual_input
     selected_skill = gvd.select_visual_skill(pid, {"skill_id": "cinematic-stylized-3d"}, db)
     assert selected_skill["data"]["visual_skill_id"] == "cinematic-stylized-3d"
 
@@ -78,7 +96,15 @@ async def test_full_global_visual_to_asset_flow(tmp_path, monkeypatch):
     rewritten = await gvd.rewrite_prompt(pid, {
         "card_id": "master", "prompt": "全片主视觉初稿", "feedback": "更明快，但不要幼稚",
     }, db)
-    master = next(card for card in rewritten["data"]["cards"] if card["id"] == "master")
+    assert rewritten["job_id"]
+    for _ in range(20):
+        await asyncio.sleep(0.01)
+        db.expire_all()
+        rewrite_job = db.query(Job).filter_by(id=rewritten["job_id"]).first()
+        if rewrite_job and rewrite_job.status == "success":
+            break
+    _, rewritten_state = gvd._read(db, pid)
+    master = gvd._card(rewritten_state, "master")
     assert master["prompt"] == "客户修改后的电影级统一风格"
     assert len(master["prompt_versions"]) == 2
 
@@ -107,16 +133,32 @@ async def test_full_global_visual_to_asset_flow(tmp_path, monkeypatch):
 
     # 场景美术起草必须读发布版全局定调，但只负责场景光色执行。
     monkeypatch.setattr("backend.app.routers.art_direction.llm_client", fake_llm)
-    await _draft_art_prompt("森林", [{"scene": "森林", "segment_id": "S1", "original_script_text": "清晨森林"}], [], "default", snapshot)
+    await _draft_art_prompt(
+        "森林",
+        [{"scene": "森林", "segment_id": "S1", "original_script_text": "清晨森林"}],
+        [],
+        "default",
+        snapshot,
+        get_project_visual_style(db, pid),
+    )
     art_user_prompt = fake_llm.calls[-1][1]["content"]
     assert "已发布的全局视觉定调" in art_user_prompt
     assert "客户修改后的电影级统一风格" in art_user_prompt
     assert "请只给出该场景的光位" in art_user_prompt
+    assert PROJECT_STYLE_MARKER in art_user_prompt
 
     # 5. 新客户意见只形成草稿，下游继续读取第 1 版发布快照。
-    await gvd.rewrite_prompt(pid, {
+    second_rewrite = await gvd.rewrite_prompt(pid, {
         "card_id": "master", "prompt": master["prompt"], "feedback": "再做一个冷色备选",
     }, db)
+    assert second_rewrite["job_id"]
+    assert gvd.published_visual_direction(db, pid) == snapshot
+
+    # 删除当前最终候选时清空草稿选择，但不会改动已经冻结的发布快照。
+    deleted = gvd.delete_version(pid, {"card_id": "master", "version_id": version_id}, db)
+    deleted_master = gvd._card(deleted["data"], "master")
+    assert deleted_master["versions"] == []
+    assert deleted_master["final_version_id"] == ""
     assert gvd.published_visual_direction(db, pid) == snapshot
 
     # 6. 资产生成读取发布提示词和参考图，并走图生图链路。
@@ -128,3 +170,5 @@ async def test_full_global_visual_to_asset_flow(tmp_path, monkeypatch):
     assert asset_call[1]["image_urls"] == ["data:image/jpeg;base64,ZmFrZQ=="]
     assert "已发布的全局视觉母版约束" in asset_call[1]["prompt"]
     assert "客户修改后的电影级统一风格" in asset_call[1]["prompt"]
+    assert PROJECT_STYLE_MARKER in asset_call[1]["prompt"]
+    assert "STALE_EPISODE_STYLE_MUST_NOT_BE_USED" not in asset_call[1]["prompt"]

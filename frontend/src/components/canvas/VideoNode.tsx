@@ -3,6 +3,7 @@ import { Handle, Position, useReactFlow, type NodeProps } from "@xyflow/react";
 import { Button, Modal, Space, Tooltip } from "antd";
 import { AudioOutlined, DownloadOutlined, EditOutlined, FullscreenOutlined, HistoryOutlined, PictureOutlined, PlayCircleOutlined, StarFilled, VideoCameraOutlined } from "@ant-design/icons";
 import { buildVideoReferenceText, collectInputMedia, type InputMedia } from "../../utils/canvasUtils";
+import { startQuickConnectGesture } from "../../utils/quickConnectGesture";
 
 interface VideoNodeData {
   segmentId?: string;
@@ -19,6 +20,10 @@ interface VideoNodeData {
   versions?: CanvasMediaVersion[];
   currentVersionId?: string;
   approvedVersionId?: string;
+  model?: string;
+  ratio?: string;
+  inputOutdated?: boolean;
+  inputChangeReasons?: string[];
 }
 
 interface CanvasMediaVersion {
@@ -52,6 +57,10 @@ function VideoNode({ data, selected, id }: NodeProps) {
     versions = [],
     currentVersionId,
     approvedVersionId,
+    model = "default",
+    ratio = "16:9",
+    inputOutdated = false,
+    inputChangeReasons = [],
   } = nodeData;
 
   const [promptExpanded, setPromptExpanded] = useState(false);
@@ -63,6 +72,7 @@ function VideoNode({ data, selected, id }: NodeProps) {
   const [videoPlayerOpen, setVideoPlayerOpen] = useState(false);
   const [videoSize, setVideoSize] = useState<{ width: number; height: number; duration: number } | null>(null);
   const [mentionMenuOpen, setMentionMenuOpen] = useState(false);
+  const [hovered, setHovered] = useState(false);
   const textareaRef = useRef<HTMLTextAreaElement>(null);
   const { getNodes, getEdges } = useReactFlow();
   const hasVideo = status === "ready" && !!videoUrl;
@@ -71,7 +81,6 @@ function VideoNode({ data, selected, id }: NodeProps) {
     setVideoPlayerOpen(false);
   }, [videoUrl]);
   useEffect(() => {
-    setPromptExpanded(selected);
     if (!selected) {
       setEditingPrompt(false);
       setMentionMenuOpen(false);
@@ -158,11 +167,16 @@ function VideoNode({ data, selected, id }: NodeProps) {
     },
     [editingPrompt, draftPrompt, savedPrompt, commitEdit, onGenerateVideo, data, segmentId],
   );
+  const patchNode = useCallback((patch: Record<string, unknown>) => {
+    window.dispatchEvent(new CustomEvent("canvas-node-data-change", { detail: { nodeId: id, patch } }));
+  }, [id]);
 
   return (
     <div
       className="video-node-card"
       title={resolutionTip}
+      onMouseEnter={() => setHovered(true)}
+      onMouseLeave={() => setHovered(false)}
       style={{
         width: NODE_W,
         background: selected
@@ -177,7 +191,7 @@ function VideoNode({ data, selected, id }: NodeProps) {
           ? "0 0 0 1px rgba(167,139,250,0.25), 0 8px 32px rgba(0,0,0,0.5)"
           : "0 4px 16px rgba(0,0,0,0.4)",
         transition: "border-color 0.15s, box-shadow 0.15s, background 0.15s",
-        overflow: "hidden",
+        overflow: "visible",
         position: "relative",
       }}
     >
@@ -195,35 +209,55 @@ function VideoNode({ data, selected, id }: NodeProps) {
       />
 
       {/* ── Handles ── */}
-      <Handle
-        type="target"
-        position={Position.Left}
-        style={{
-          background: "#a78bfa",
-          border: "2px solid #141921",
-          width: 10,
-          height: 10,
-          zIndex: 1,
-        }}
-      />
-      <Handle
-        type="source"
-        position={Position.Right}
-        style={{
-          background: "#a78bfa",
-          border: "2px solid #141921",
-          width: 10,
-          height: 10,
-          zIndex: 1,
-        }}
-      />
+      {(["left", "right"] as const).map((side) => {
+        return (
+          <Handle
+            key={side}
+            id={`quick-${side}`}
+            type="source"
+            position={side === "left" ? Position.Left : Position.Right}
+            className="canvas-quick-connect-handle"
+            title={`拖动新建${side === "left" ? "上游" : "下游"}节点；点击打开菜单`}
+            style={{
+              background: "#a78bfa",
+              border: "2px solid #141921",
+              width: 10,
+              height: 10,
+              zIndex: 1,
+              cursor: "crosshair",
+            }}
+          />
+        );
+      })}
+      {(hovered || selected) && (["left", "right"] as const).map((side) => (
+        <button
+          key={side}
+          type="button"
+          className="nodrag nopan"
+          title={`拖动新建${side === "left" ? "上游" : "下游"}节点；点击打开菜单`}
+          onMouseDown={(event) => startQuickConnectGesture(event, id, side)}
+          onClick={(event) => {
+            event.stopPropagation();
+            window.dispatchEvent(new CustomEvent("canvas-quick-add", {
+              detail: { nodeId: id, side, clientX: event.clientX, clientY: event.clientY },
+            }));
+          }}
+          style={{
+            position: "absolute", top: "50%", [side]: -17, transform: "translateY(-50%)",
+            width: 28, height: 28, borderRadius: "50%", zIndex: 9,
+            border: "1px solid rgba(167,139,250,.8)", background: "#181421", color: "#c4b5fd",
+            display: "grid", placeItems: "center", cursor: "crosshair", fontSize: 18, lineHeight: 1,
+            boxShadow: "0 4px 14px rgba(0,0,0,.45)",
+          }}
+        >+</button>
+      ))}
 
       {/* ── Header ── */}
       <div
         style={{
           position: "relative",
           zIndex: 1,
-          display: "flex",
+          display: selected && !compact ? "flex" : "none",
           justifyContent: "space-between",
           alignItems: "center",
           padding: "10px 12px 6px",
@@ -260,6 +294,13 @@ function VideoNode({ data, selected, id }: NodeProps) {
           {approvedVersionId && (
             <Tooltip title="已有确认版本">
               <StarFilled style={{ color: "#facc15", fontSize: 13 }} />
+            </Tooltip>
+          )}
+          {inputOutdated && (
+            <Tooltip title={`输入已变化：${inputChangeReasons.join("；")}。旧视频仍保留，建议重新生成。`}>
+              <span style={{ color: "#f59e0b", fontSize: 11, border: "1px solid rgba(245,158,11,.45)", borderRadius: 5, padding: "1px 5px" }}>
+                输入已变化
+              </span>
             </Tooltip>
           )}
           {videoVersions.length > 0 && (
@@ -582,7 +623,7 @@ function VideoNode({ data, selected, id }: NodeProps) {
       )}
 
       {/* ── Scene label ── */}
-      {scene && (
+      {selected && !compact && scene && (
         <div
           style={{
             position: "relative",
@@ -602,7 +643,7 @@ function VideoNode({ data, selected, id }: NodeProps) {
       )}
 
       {/* ── Footer ── */}
-      <div
+      {selected && !compact && <div
         style={{
           position: "relative",
           zIndex: 1,
@@ -612,8 +653,18 @@ function VideoNode({ data, selected, id }: NodeProps) {
           display: "flex",
           justifyContent: "space-between",
           alignItems: "center",
+          flexWrap: "wrap",
+          gap: 6,
         }}
       >
+        <div className="nodrag nowheel" style={{ display: "grid", gridTemplateColumns: "1fr 72px", gap: 6, width: "100%" }}>
+          <select value={model} onChange={(event) => patchNode({ model: event.target.value })} style={{ minWidth: 0, background: "#151121", color: "#c4b5fd", border: "1px solid #3c3150", borderRadius: 5, padding: "3px 5px", fontSize: 9 }}>
+            <option value="default">默认视频模型</option><option value="ark">方舟视频</option><option value="runninghub">RunningHub</option>
+          </select>
+          <select value={ratio} onChange={(event) => patchNode({ ratio: event.target.value })} style={{ background: "#151121", color: "#c4b5fd", border: "1px solid #3c3150", borderRadius: 5, padding: "3px 5px", fontSize: 9 }}>
+            <option>16:9</option><option>9:16</option><option>1:1</option>
+          </select>
+        </div>
         <span>🎥 视频节点</span>
         <button
           disabled={isGen || !savedPrompt}
@@ -630,7 +681,7 @@ function VideoNode({ data, selected, id }: NodeProps) {
         >
           {hasVideo ? "重生成" : isGen ? "生成中" : "生成"}
         </button>
-      </div>
+      </div>}
       <Modal
         title={`${segmentId || "视频节点"} 视频版本`}
         open={versionOpen}

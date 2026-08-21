@@ -1,12 +1,30 @@
 from pathlib import Path
 
 from backend.app.routers.assets import (
+    _asset_identity_lock,
     _is_mechanical_or_nonhuman_character,
     _is_vehicle_character,
+    _visual_style_prefers_2d,
 )
 
 
 ROOT = Path(__file__).resolve().parents[1]
+
+
+def test_asset_identity_lock_keeps_human_identity_and_explicit_2d_style_first() -> None:
+    asset = {"id": "C01", "type": "character", "name": "Lin", "notes": "young human engineer"}
+    block = _asset_identity_lock(asset, "Stylized 2D animated feature")
+    assert _visual_style_prefers_2d("Stylized 2D animated feature")
+    assert "young human engineer" in block
+    assert "不得改变物种" in block
+    assert "二维动画制作资产" in block
+
+
+def test_generation_keeps_source_notes_separate_from_visual_observation() -> None:
+    source = (ROOT / "backend/app/routers/assets.py").read_text("utf-8")
+    assert 'asset_latest["source_notes"] = asset_latest.get("notes", "")' in source
+    assert 'asset_latest["visual_notes"] = detailed_note' in source
+    assert 'asset_latest["notes"] = detailed_note' not in source
 
 
 def test_prop_generation_forbids_people_and_humanoid_scale_references() -> None:

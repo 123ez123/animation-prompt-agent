@@ -1,7 +1,8 @@
-import { memo, useEffect, useState } from "react";
+import { memo, useCallback, useEffect, useState } from "react";
 import { Handle, Position, type NodeProps } from "@xyflow/react";
 import { AudioOutlined, FileImageOutlined } from "@ant-design/icons";
 import { canvasPreviewUrl } from "../../api/utils";
+import { startQuickConnectGesture } from "../../utils/quickConnectGesture";
 
 interface AssetNodeData {
   assetId: string;
@@ -19,18 +20,26 @@ const KIND_CONFIG: Record<string, { label: string; color: string; bg: string }> 
   other:      { label: "素材", color: "var(--text-muted)", bg: "rgba(148,163,184,0.10)" },
 };
 
-function AssetNode({ data, selected }: NodeProps) {
+function AssetNode({ data, selected, id }: NodeProps) {
   const nodeData = data as unknown as AssetNodeData;
   const { assetId, name, imageUrl } = nodeData;
   const kind = nodeData.kind || "other";
   const cfg = KIND_CONFIG[kind] || KIND_CONFIG.other;
   const [imgError, setImgError] = useState(false);
   const [imageSize, setImageSize] = useState<{ width: number; height: number } | null>(null);
+  const [hovered, setHovered] = useState(false);
 
   useEffect(() => {
     setImgError(false);
     setImageSize(null);
   }, [imageUrl]);
+
+  const openQuickAdd = useCallback((event: React.MouseEvent) => {
+    event.stopPropagation();
+    window.dispatchEvent(new CustomEvent("canvas-quick-add", {
+      detail: { nodeId: id, side: "right", clientX: event.clientX, clientY: event.clientY },
+    }));
+  }, [id]);
 
   const isSound = kind === "sound";
   const showImage = imageUrl && !imgError && !isSound;
@@ -42,6 +51,8 @@ function AssetNode({ data, selected }: NodeProps) {
   return (
     <div
       title={resolutionTip}
+      onMouseEnter={() => setHovered(true)}
+      onMouseLeave={() => setHovered(false)}
       style={{
         width: isSound ? 240 : 170,
         background: selected
@@ -55,23 +66,37 @@ function AssetNode({ data, selected }: NodeProps) {
         boxShadow: selected
           ? `0 0 0 1px ${cfg.color}22, 0 6px 22px rgba(0,0,0,0.5)`
           : "0 3px 12px rgba(0,0,0,0.35)",
-        overflow: "hidden",
+        overflow: "visible",
         position: "relative",
         transition: "border-color 0.15s, box-shadow 0.15s, background 0.15s",
       }}
     >
       {/* Handle — source only (right side, to connect to segment nodes) */}
       <Handle
+        id="quick-right"
         type="source"
         position={Position.Right}
+        className="canvas-quick-connect-handle"
+        title="拖动新建下游节点；点击打开菜单"
         style={{
           background: cfg.color,
           border: "2px solid #141921",
           width: 9,
           height: 9,
           zIndex: 1,
+          cursor: "crosshair",
         }}
       />
+      {(hovered || selected) && (
+        <button
+          type="button"
+          className="nodrag nopan"
+          title="拖动新建下游节点；点击打开菜单"
+          onMouseDown={(event) => startQuickConnectGesture(event, id, "right")}
+          onClick={openQuickAdd}
+          style={{ position: "absolute", top: "50%", right: -17, transform: "translateY(-50%)", width: 28, height: 28, borderRadius: "50%", zIndex: 9, border: `1px solid ${cfg.color}`, background: "#16191f", color: cfg.color, display: "grid", placeItems: "center", cursor: "crosshair", fontSize: 18, lineHeight: 1, boxShadow: "0 4px 14px rgba(0,0,0,.45)" }}
+        >+</button>
+      )}
 
       {/* ── Image / audio preview area ── */}
       <div
@@ -150,7 +175,7 @@ function AssetNode({ data, selected }: NodeProps) {
       </div>
 
       {/* ── Label ── */}
-      <div style={{ padding: isSound ? "5px 10px 6px" : "6px 10px" }}>
+      {selected && <div style={{ padding: isSound ? "5px 10px 6px" : "6px 10px" }}>
         <div
           style={{
             color: "#cbd5e1",
@@ -167,7 +192,7 @@ function AssetNode({ data, selected }: NodeProps) {
         <div style={{ color: "#475569", fontSize: 9, marginTop: 1 }}>
           {assetId}
         </div>
-      </div>
+      </div>}
     </div>
   );
 }

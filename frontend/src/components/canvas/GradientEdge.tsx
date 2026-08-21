@@ -22,6 +22,7 @@ function GradientEdge({
   const highlighted = Boolean(data?.highlighted);
   const dimmed = Boolean(data?.dimmed);
   const label = data?.label ? String(data.label) : "";
+  const workflowOnly = Boolean(data?.workflowOnly);
   const showLabel = Boolean(label && (selected || highlighted));
   const [edgePath, labelX, labelY] = getBezierPath({
     sourceX,
@@ -39,11 +40,11 @@ function GradientEdge({
         path={edgePath}
         style={{
           ...style,
-          stroke: selected || highlighted ? "#b9c6d8" : "#667084",
+          stroke: workflowOnly ? "#ffffff" : (selected || highlighted ? "#b9c6d8" : "#667084"),
           strokeWidth: selected || highlighted ? 2.2 : 1.5,
-          strokeDasharray: "none",
+          strokeDasharray: workflowOnly ? "6 5" : "none",
           animation: "none",
-          opacity: dimmed ? 0.16 : 1,
+          opacity: dimmed ? 0.16 : (workflowOnly ? 0.72 : 1),
         }}
         markerEnd={markerEnd}
       />

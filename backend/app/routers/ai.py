@@ -1,4 +1,4 @@
-"""AI 分析和提示词生成路由。"""
+﻿"""AI 分析和提示词生成路由。"""
 from __future__ import annotations
 
 import asyncio
@@ -32,6 +32,8 @@ from ..services.asset_library import (
 )
 from ..services.operation_logs import add_operation_log
 from ..services.auth import current_user, can_access_project
+from ..services.project_context import get_project_visual_style
+from ..services.provenance import stable_fingerprint
 
 logger = logging.getLogger(__name__)
 
@@ -63,10 +65,9 @@ DIRECTING_STATEMENT_RULES = """\
 """
 
 
-# 美术定调锚点图注入规则：只在“存在定调图”时才追加到指令里，无定调图时该条不出现，
-# 从而保证没有定调图的旧项目生成结果与改造前逐字一致。
+# 美术定调只以文字约束进入视频提示词，定调图片不上传给提示词或视频模型。
 _ART_ANCHOR_INSTRUCTION = """\
-- 若提供了「美术定调锚点图」：先观察它，把该场景的光照、主色调、对比度、空气/氛围用文字写进对应段提示词，并注明它是「美术母版参考（仅光照色彩），不作为任何画面帧/镜头参考」；机位与构图仍按导演阐述执行，不跟随锚点图。
+- 若提供了「美术定调文字约束」：把该场景的光照、主色调、对比度、空气/氛围写进对应段提示词；机位与构图仍按导演阐述执行。美术定调图片不属于模型输入，不得写成 @imageN。
 """
 
 
@@ -281,29 +282,72 @@ def _merge_analysis_batches(results: list[dict], original_script: str) -> dict:
 
 
 def _project_video_prompt_skill_id(db: Session, pid: str) -> str:
-    """读取项目选中的视频提示词 Skill；旧项目没有记录时默认动画。"""
+    """读取项目选中的视频提示词 Skill；仅旧项目无记录时默认动画。"""
     doc = db.query(Document).filter_by(project_id=pid, kind="video_prompt_skill").first()
     if not doc:
         return "animation"
     try:
-        skill_id = str(json.loads(doc.data).get("skill_id", "animation"))
-    except (json.JSONDecodeError, AttributeError):
-        return "animation"
-    return skill_id if skill_id in {"animation", "live-action"} else "animation"
+        payload = json.loads(doc.data)
+        skill_id = str(payload.get("skill_id") or "").strip()
+    except (json.JSONDecodeError, TypeError, AttributeError) as exc:
+        raise HTTPException(409, "项目的视频 Skill 配置已损坏，请重新选择 Skill") from exc
+    if not skill_id:
+        raise HTTPException(400, "请先选择视频生成 Skill")
+    # 不在这里写死 animation/live-action。设置页允许创建任意自定义 Skill，
+    # 项目保存什么 ID，后续就必须精确解析什么 ID，禁止静默换成默认动画 Skill。
+    return skill_id
 
 
 def _require_video_prompt_skill(db: Session, pid: str) -> tuple[str, str]:
     """读取当前项目的视频 Skill；空内容绝不能退化成无规则生成。"""
-    from ..routers.settings import load_video_prompt_skill
+    from ..routers.settings import list_video_prompt_skills
 
     skill_id = _project_video_prompt_skill_id(db, pid)
-    skill_text = load_video_prompt_skill(skill_id).strip()
+    selected = next(
+        (item for item in list_video_prompt_skills() if str(item.get("id") or "") == skill_id),
+        None,
+    )
+    if not selected:
+        raise HTTPException(
+            409,
+            f"项目选择的视频 Skill“{skill_id}”已不存在，请重新选择后再生成",
+        )
+    skill_text = str(selected.get("content") or "").strip()
     if not skill_text:
         raise HTTPException(
             503,
-            "当前视频生成 Skill 为空，已拒绝生成。请在设置 → 视频 Skill 中恢复或填写规则后再试。",
+            f"当前视频生成 Skill“{selected.get('name') or skill_id}”内容为空，已拒绝生成。请在设置 → 视频 Skill 中填写规则后再试。",
         )
     return skill_id, skill_text
+
+
+def _video_prompt_provenance(
+    *, skill_id: str, skill_text: str, visual_style: str,
+    segment: dict, asset_map: dict[str, dict], art_anchors: dict[str, dict],
+) -> dict:
+    assets = []
+    for asset_id in segment.get("asset_ids", []):
+        asset = asset_map.get(asset_id) or {}
+        assets.append({
+            "asset_id": asset_id,
+            "path": asset.get("path", ""),
+            "status": asset.get("status", ""),
+        })
+    anchor = art_anchors.get(str(segment.get("scene") or ""), {})
+    return {
+        "video_prompt_skill_id": skill_id,
+        "video_prompt_skill_hash": stable_fingerprint(skill_text),
+        "project_visual_style_hash": stable_fingerprint(visual_style),
+        "assets": assets,
+        "assets_fingerprint": stable_fingerprint(assets),
+        "art_direction_prompt_hash": stable_fingerprint(str(anchor.get("prompt") or "")),
+        "segment_source_hash": stable_fingerprint({
+            "script": segment.get("original_script_text", ""),
+            "director_description": segment.get("director_description", ""),
+            "director_fields": segment.get("director_fields", {}),
+            "duration": segment.get("duration"),
+        }),
+    }
 
 
 def _normalize_state_asset_bases(assets: list[dict]) -> None:
@@ -524,6 +568,17 @@ def _safe_visual_asset_text(value: object) -> str:
     return text
 
 
+def _is_usable_voice_asset(asset: dict | None) -> bool:
+    """Only a ready, readable voice file may receive an @AudioN reference tag."""
+    item = asset or {}
+    return bool(
+        item.get("type") == "sound"
+        and item.get("sound_kind") == "voice"
+        and item.get("status") == "ready"
+        and str(item.get("path") or "").strip()
+    )
+
+
 def _asset_to_data_uri(pid: str, asset: dict, max_px: int = 1536) -> str | None:
     """将资产参考图转为 base64 data URI。失败返回 None。
 
@@ -583,7 +638,7 @@ def _asset_to_data_uri(pid: str, asset: dict, max_px: int = 1536) -> str | None:
 
 
 def _load_art_direction_anchors(db: Session, pid: str) -> dict[str, dict]:
-    """读取美术定调文档，只返回 status=ready 且有本地图片路径的锚点（{scene: anchor}）。
+    """读取美术定调文档，只返回 ready 且有文字提示词的锚点。
 
     无文档 / 异常一律返回空 dict —— 保证「可选」特性：没有定调图时整条流程零改动。
     """
@@ -595,7 +650,7 @@ def _load_art_direction_anchors(db: Session, pid: str) -> dict[str, dict]:
         anchors = data.get("anchors") if isinstance(data.get("anchors"), dict) else {}
         return {
             scene: a for scene, a in anchors.items()
-            if isinstance(a, dict) and a.get("status") == "ready" and a.get("image_path")
+            if isinstance(a, dict) and a.get("status") == "ready" and str(a.get("prompt") or "").strip()
         }
     except Exception:
         return {}
@@ -656,7 +711,7 @@ def _build_batch_multimodal_prompt(
                 seen_aids.add(aid)
                 all_asset_ids.append(aid)
 
-    # ── 预读取资产图并建立 @imageN 标签；角色音色建立 @voiceN 标签 ──
+    # ── 预读取资产图并建立 @imageN 标签；角色音色建立 @AudioN 标签 ──
     image_refs: list[tuple[str, str, str, str]] = []  # (aid, tag, type_cn, data_uri)
     image_tag_by_aid: dict[str, str] = {}
     voice_tag_by_aid: dict[str, str] = {}
@@ -664,8 +719,10 @@ def _build_batch_multimodal_prompt(
         a = asset_map.get(aid)
         if not a:
             continue
-        if a.get("type") == "sound" and a.get("sound_kind") == "voice":
-            voice_tag_by_aid[aid] = f"@voice{len(voice_tag_by_aid) + 1}"
+        if str(a.get("status") or "") == "none":
+            continue
+        if _is_usable_voice_asset(a):
+            voice_tag_by_aid[aid] = f"@Audio{len(voice_tag_by_aid) + 1}"
             continue
         if not a.get("path"):
             continue
@@ -683,6 +740,8 @@ def _build_batch_multimodal_prompt(
     for aid in all_asset_ids:
         a = asset_map.get(aid)
         if not a:
+            continue
+        if str(a.get("status") or "") == "none":
             continue
         atype = a.get("type", "other")
         type_cn = ASSET_TYPE_CN.get(atype, "资产")
@@ -780,7 +839,7 @@ def _build_batch_multimodal_prompt(
             "image_url": {"url": data_uri},
         })
 
-    # ── 嵌入美术定调锚点图（本批涉及、且已有 ready 锚点的场景，去重后各一张）──
+    # ── 注入美术定调的文字化光色约束；绝不上传定调图片 ──
     embedded_anchor = False
     if art_anchors:
         anchor_scenes: list[str] = []
@@ -794,16 +853,12 @@ def _build_batch_multimodal_prompt(
             anchor = art_anchors.get(sc)
             if not anchor:
                 continue
-            anchor_uri = _asset_to_data_uri(pid, {"path": anchor["image_path"]})
-            if not anchor_uri:
+            anchor_prompt = str(anchor.get("prompt") or "").strip()
+            if not anchor_prompt:
                 continue
             user_content.append({
                 "type": "text",
-                "text": f"📷 美术定调锚点图（场景《{sc}》）：本场景光照/色彩/氛围母版参考，不是分镜构图。",
-            })
-            user_content.append({
-                "type": "image_url",
-                "image_url": {"url": anchor_uri},
+                "text": f"🎨 美术定调文字约束（场景《{sc}》；只控制光照/色彩/氛围，不控制构图）：\n{anchor_prompt}",
             })
             embedded_anchor = True
 
@@ -823,8 +878,8 @@ def _build_batch_multimodal_prompt(
 要求：
 - {PROMPT_SOURCE_PRIORITY}
 - 每段必须包含“当前参考素材”区块，逐条写清本段使用的 @imageN 与 @资产名，例如“@image1 @资产林夏：红发、金黄色上衣，锁定脸型和体型比例”
-- 如果本段有角色对白，必须在“当前参考素材”区块写入该角色的 @voiceN 音色资产，例如“@voice1 @资产林夏音色：清亮但克制的少女声线，锁定音色、语速和情绪尺度”
-- 只要存在 @voiceN，本段还必须写“对白 / 音色绑定”区块：按实际发生顺序逐轮列出`角色名（@voiceN）：“原文台词”`，每一句原文台词只能绑定一个角色音色；没有对白的角色必须明确“无台词，不发声”。禁止只写“使用对应音色”这类笼统描述。
+- 如果本段有角色对白，必须在“当前参考素材”区块写入该角色的 @AudioN 音色资产，例如“@Audio1 @资产林夏音色：清亮但克制的少女声线，锁定音色、语速和情绪尺度”
+- 只要存在 @AudioN，本段还必须写“对白 / 音色绑定”区块：按实际发生顺序逐轮列出`角色名（@AudioN）：“原文台词”`，每一句原文台词只能绑定一个角色音色；没有对白的角色必须明确“无台词，不发声”。禁止只写“使用对应音色”这类笼统描述。
 - “声音”区块必须重申：对白期间只保留当前说话角色的音色，不得串音、换音、添加旁白或路人台词；环境声和音乐只能做低位衬底，不得覆盖对白。
 - 结合参考图的视觉特征，用 @imageN + @资产名 标注各资产的关键视觉描述；不要把多个角色共用同一个 @imageN
 - 三人以上、多人同房间、正反打、桌边对坐、门窗/桌椅/杯子等位置关系必须包含“GEO 空间图”区块，写清画面左/右、门/窗/桌/椅地标、角色坐站位置、朝向、距离和道具移动路径
@@ -879,8 +934,10 @@ def _build_single_multimodal_prompt(
         a = asset_map.get(aid)
         if not a:
             continue
-        if a.get("type") == "sound" and a.get("sound_kind") == "voice":
-            voice_tag_by_aid[aid] = f"@voice{len(voice_tag_by_aid) + 1}"
+        if str(a.get("status") or "") == "none":
+            continue
+        if _is_usable_voice_asset(a):
+            voice_tag_by_aid[aid] = f"@Audio{len(voice_tag_by_aid) + 1}"
             continue
         if not a.get("path"):
             continue
@@ -897,6 +954,8 @@ def _build_single_multimodal_prompt(
     for aid in seg_asset_ids:
         a = asset_map.get(aid)
         if not a:
+            continue
+        if str(a.get("status") or "") == "none":
             continue
         atype = a.get("type", "other")
         type_cn = ASSET_TYPE_CN.get(atype, "资产")
@@ -958,21 +1017,17 @@ def _build_single_multimodal_prompt(
             "image_url": {"url": data_uri},
         })
 
-    # ── 嵌入本段所属场景的美术定调锚点图（若已有 ready 锚点）──
+    # ── 注入本段场景的美术定调文字；绝不上传定调图片 ──
     embedded_anchor = False
     if art_anchors:
         sc = seg.get("scene", "")
         anchor = art_anchors.get(sc)
         if anchor:
-            anchor_uri = _asset_to_data_uri(pid, {"path": anchor["image_path"]})
-            if anchor_uri:
+            anchor_prompt = str(anchor.get("prompt") or "").strip()
+            if anchor_prompt:
                 user_content.append({
                     "type": "text",
-                    "text": f"📷 美术定调锚点图（场景《{sc}》）：本场景光照/色彩/氛围母版参考，不是分镜构图。",
-                })
-                user_content.append({
-                    "type": "image_url",
-                    "image_url": {"url": anchor_uri},
+                    "text": f"🎨 美术定调文字约束（场景《{sc}》；只控制光照/色彩/氛围，不控制构图）：\n{anchor_prompt}",
                 })
                 embedded_anchor = True
 
@@ -983,8 +1038,8 @@ def _build_single_multimodal_prompt(
 - {PROMPT_SOURCE_PRIORITY}
 - 时长硬约束：当前分段的既定时长是 {seg.get('duration', '')} 秒。提示词中的“总时长”和所有时间轴的最终落点必须与这个时长一致，绝不自行缩短、延长或改写时长。
 - 必须包含“当前参考素材”区块，逐条写清本段使用的 @imageN 与 @资产名，例如“@image1 @资产林夏：红发、金黄色上衣，锁定脸型和体型比例”
-- 如果本段有角色对白，必须在“当前参考素材”区块写入该角色的 @voiceN 音色资产，例如“@voice1 @资产林夏音色：清亮但克制的少女声线，锁定音色、语速和情绪尺度”
-- 只要存在 @voiceN，本段还必须写“对白 / 音色绑定”区块：按实际发生顺序逐轮列出`角色名（@voiceN）：“原文台词”`，每一句原文台词只能绑定一个角色音色；没有对白的角色必须明确“无台词，不发声”。禁止只写“使用对应音色”这类笼统描述。
+- 如果本段有角色对白，必须在“当前参考素材”区块写入该角色的 @AudioN 音色资产，例如“@Audio1 @资产林夏音色：清亮但克制的少女声线，锁定音色、语速和情绪尺度”
+- 只要存在 @AudioN，本段还必须写“对白 / 音色绑定”区块：按实际发生顺序逐轮列出`角色名（@AudioN）：“原文台词”`，每一句原文台词只能绑定一个角色音色；没有对白的角色必须明确“无台词，不发声”。禁止只写“使用对应音色”这类笼统描述。
 - “声音”区块必须重申：对白期间只保留当前说话角色的音色，不得串音、换音、添加旁白或路人台词；环境声和音乐只能做低位衬底，不得覆盖对白。
 - 结合参考图的视觉特征，在提示词中用 @imageN + @资产名 标注各资产的关键视觉描述；不要把多个角色共用同一个 @imageN
 - 三人以上、多人同房间、正反打、桌边对坐、门窗/桌椅/杯子等位置关系必须包含“GEO 空间图”区块，写清画面左/右、门/窗/桌/椅地标、角色坐站位置、朝向、距离和道具移动路径
@@ -1428,6 +1483,7 @@ async def generate_prompts(pid: str, db: Session = Depends(get_db)):
         raise HTTPException(400, "请先完成剧本分析")
 
     selected_skill_id, _ = _require_video_prompt_skill(db, pid)
+    project_visual_style = get_project_visual_style(db, pid)
     job = Job(id=_pid(), project_id=pid, kind="generate_prompts", status="running")
     db.add(job)
     add_operation_log(
@@ -1436,7 +1492,11 @@ async def generate_prompts(pid: str, db: Session = Depends(get_db)):
         action="ai.prompts.submit",
         status="running",
         message="提交视频提示词生成任务",
-        detail={"job_id": job.id, "video_prompt_skill": selected_skill_id},
+        detail={
+            "job_id": job.id,
+            "video_prompt_skill": selected_skill_id,
+            "project_visual_style": project_visual_style,
+        },
     )
     db.commit()
 
@@ -1460,7 +1520,7 @@ async def regenerate_single_prompt(pid: str, body: dict, db: Session = Depends(g
     episode_data = json.loads(ep_doc.data)
     segments = episode_data.get("segments", [])
     overview = episode_data.get("episode", {}).get("director_overview", "")
-    visual_style = episode_data.get("episode", {}).get("visual_style", "")
+    visual_style = get_project_visual_style(db, pid)
     assets = episode_data.get("assets", [])
     total = len(segments)
 
@@ -1471,7 +1531,7 @@ async def regenerate_single_prompt(pid: str, body: dict, db: Session = Depends(g
 
     seg = segments[idx]
     # 导演 Skill 已在前一步转化为导演阐述；这里按项目选择动画或实拍写法。
-    _, skill_text = _require_video_prompt_skill(db, pid)
+    selected_skill_id, skill_text = _require_video_prompt_skill(db, pid)
 
     # ── 读取完整剧本原文 ──
     project = db.query(Project).filter_by(id=pid).first()
@@ -1560,6 +1620,15 @@ async def regenerate_single_prompt(pid: str, body: dict, db: Session = Depends(g
         raise HTTPException(500, "LLM 返回空结果，请重试或切换模型")
 
     new_prompt = _ensure_shot_plan_contract(cleaned, segment_id, expected_duration)
+    prompt_provenance = _video_prompt_provenance(
+        skill_id=selected_skill_id,
+        skill_text=skill_text,
+        visual_style=visual_style,
+        segment=seg,
+        asset_map={a.get("id", ""): a for a in assets},
+        art_anchors=anchors,
+    )
+    prompt_provenance["prompt_hash"] = stable_fingerprint(new_prompt)
 
     # ── 更新 prompts 文档 ──
     prompt_doc = db.query(Document).filter_by(project_id=pid, kind="prompts").first()
@@ -1570,6 +1639,7 @@ async def regenerate_single_prompt(pid: str, body: dict, db: Session = Depends(g
         for p in prompts_list:
             if p.get("segment_id") == segment_id:
                 p["prompt"] = new_prompt
+                p["provenance"] = prompt_provenance
                 p.pop("_skipped", None)
                 p.pop("_reason", None)
                 break
@@ -1601,7 +1671,11 @@ async def regenerate_single_prompt(pid: str, body: dict, db: Session = Depends(g
             project_id=pid,
             action="ai.prompt.regenerate",
             message=f"重新生成提示词：{segment_id}",
-            detail={"segment_id": segment_id, "fallback_text_only": fallback_text_only},
+            detail={
+                "segment_id": segment_id,
+                "fallback_text_only": fallback_text_only,
+                "project_visual_style": visual_style,
+            },
         )
         db.commit()
 
@@ -1613,6 +1687,8 @@ async def regenerate_single_prompt(pid: str, body: dict, db: Session = Depends(g
         # 带着旧 version 再自动保存而无限收到 409。
         "version": prompt_doc.version if prompt_doc else 0,
         "fallback_text_only": fallback_text_only,
+        "project_visual_style": visual_style,
+        "provenance": prompt_provenance,
     }
 
 
@@ -1655,6 +1731,7 @@ def list_jobs(
             status=job.status or "pending",
             error=job.error or None,
             progress=_extract_progress(result),
+            result=result,
             created_at=job.created_at or "",
         ))
     return items
@@ -2048,14 +2125,14 @@ async def _run_prompt_generation(pid: str, job_id: str, episode_data: dict):
     try:
         segments = episode_data.get("segments", [])
         overview = episode_data.get("episode", {}).get("director_overview", "")
-        visual_style = episode_data.get("episode", {}).get("visual_style", "")
+        visual_style = get_project_visual_style(db, pid)
         total = len(segments)
 
         assets = episode_data.get("assets", [])
         asset_map: dict[str, dict] = {a.get("id", ""): a for a in assets}
 
         # 导演方法只参与“导演讨论 → 导演阐述”阶段；这里选择视频生成写法。
-        _, skill_text = _require_video_prompt_skill(db, pid)
+        selected_skill_id, skill_text = _require_video_prompt_skill(db, pid)
 
         project = db.query(Project).filter_by(id=pid).first()
         full_script = project.script_text if project else ""
@@ -2070,6 +2147,7 @@ async def _run_prompt_generation(pid: str, job_id: str, episode_data: dict):
                 "progress": 0, "total": total,
                 "stage": "generating",
                 "message": f"正在生成 {total} 段提示词…",
+                "project_visual_style": visual_style,
             }, ensure_ascii=False)
         db.commit()
 
@@ -2103,6 +2181,7 @@ async def _run_prompt_generation(pid: str, job_id: str, episode_data: dict):
                     "progress": chunk_start, "total": total,
                     "stage": "generating",
                     "message": f"正在生成第 {chunk_start + 1}–{chunk_end} 段提示词（共 {total} 段）…",
+                    "project_visual_style": visual_style,
                 }, ensure_ascii=False)
             db.commit()
 
@@ -2155,12 +2234,22 @@ async def _run_prompt_generation(pid: str, job_id: str, episode_data: dict):
             sid = seg.get("segment_id", "")
             prompt = parsed.get(sid, "")
             if prompt:
+                provenance = _video_prompt_provenance(
+                    skill_id=selected_skill_id,
+                    skill_text=skill_text,
+                    visual_style=visual_style,
+                    segment=seg,
+                    asset_map=asset_map,
+                    art_anchors=anchors,
+                )
+                provenance["prompt_hash"] = stable_fingerprint(prompt)
                 results.append({
                     "segment_id": sid,
                     "order": seg.get("order"),
                     "prompt": prompt,
                     "scene": seg.get("scene", ""),
                     "duration": seg.get("duration"),
+                    "provenance": provenance,
                 })
             else:
                 results.append({
@@ -2193,6 +2282,7 @@ async def _run_prompt_generation(pid: str, job_id: str, episode_data: dict):
                 "count": ok_count, "total": total, "progress": total,
                 "stage": "done",
                 "fallback_text_only": fallback_text_only,
+                "project_visual_style": visual_style,
                 "skipped": [{"segment_id": p["segment_id"], "reason": p.get("_reason", "")} for p in skipped],
             }, ensure_ascii=False)
         add_operation_log(
@@ -2200,7 +2290,14 @@ async def _run_prompt_generation(pid: str, job_id: str, episode_data: dict):
             project_id=pid,
             action="ai.prompts.complete",
             message=f"视频提示词生成完成：{ok_count}/{total} 段",
-            detail={"job_id": job_id, "success_count": ok_count, "total": total, "skipped": len(skipped), "fallback_text_only": fallback_text_only},
+            detail={
+                "job_id": job_id,
+                "success_count": ok_count,
+                "total": total,
+                "skipped": len(skipped),
+                "fallback_text_only": fallback_text_only,
+                "project_visual_style": visual_style,
+            },
         )
         db.commit()
     except Exception as e:

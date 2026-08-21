@@ -23,6 +23,7 @@ from ..database import get_db
 from ..models import Document, Job, Project
 from ..services.ai_clients import ark_video_client, image_gen_client
 from ..services.operation_logs import add_operation_log
+from ..services.provenance import stable_fingerprint
 from ..services.storage import project_data_dir, storyboard_dir
 
 router = APIRouter(prefix="/api/projects/{pid}/storyboard", tags=["storyboard"])
@@ -226,7 +227,59 @@ def get_storyboard(pid: str, db: Session = Depends(get_db)):
     doc = db.query(Document).filter_by(project_id=pid, kind="storyboard").first()
     if not doc:
         return {"nodes": [], "edges": []}
-    return json.loads(doc.data)
+    storyboard = json.loads(doc.data)
+    ep_doc = db.query(Document).filter_by(project_id=pid, kind="episode").first()
+    episode_data = json.loads(ep_doc.data) if ep_doc else {}
+    return _annotate_storyboard_input_changes(storyboard, episode_data)
+
+
+def _annotate_storyboard_input_changes(storyboard: dict, episode_data: dict) -> dict:
+    """Mark generated video nodes stale without deleting or switching versions."""
+    nodes = [node for node in storyboard.get("nodes", []) if isinstance(node, dict)]
+    node_by_id = {str(node.get("id") or ""): node for node in nodes}
+    incoming: dict[str, list[dict]] = {}
+    for edge in storyboard.get("edges", []):
+        if not isinstance(edge, dict):
+            continue
+        source = node_by_id.get(str(edge.get("source") or ""))
+        target_id = str(edge.get("target") or "")
+        if not source or source.get("type") == "storyboardNode":
+            continue
+        data = source.get("data") if isinstance(source.get("data"), dict) else {}
+        if source.get("type") != "assetNode" or not data.get("imageUrl"):
+            continue
+        incoming.setdefault(target_id, []).append({
+            "url": data.get("imageUrl"),
+            "name": data.get("name") or data.get("assetId") or source.get("id"),
+            "role": "角色音色参考" if data.get("kind") == "sound" else f"{data.get('kind', 'asset')}参考",
+            "media_type": "audio" if data.get("kind") == "sound" else "image",
+            "asset_id": data.get("assetId") or str(source.get("id") or "").removeprefix("asset-"),
+        })
+
+    for node in nodes:
+        if node.get("type") != "videoNode":
+            continue
+        data = node.get("data") if isinstance(node.get("data"), dict) else {}
+        versions = data.get("versions") if isinstance(data.get("versions"), list) else []
+        current_id = str(data.get("currentVersionId") or "")
+        current = next((item for item in versions if isinstance(item, dict) and str(item.get("id") or "") == current_id), None)
+        if not current and versions:
+            current = next((item for item in reversed(versions) if isinstance(item, dict) and item.get("kind") == "video"), None)
+        provenance = (current or {}).get("provenance") if isinstance((current or {}).get("provenance"), dict) else {}
+        if not provenance:
+            data["inputOutdated"] = False
+            data["inputChangeReasons"] = []
+            continue
+        segment_id = str(data.get("segmentId") or str(node.get("id") or "").removeprefix("video-"))
+        _, manifest = _video_reference_manifest(episode_data, segment_id, incoming.get(str(node.get("id") or ""), []))
+        reasons: list[str] = []
+        if provenance.get("prompt_hash") != stable_fingerprint(str(data.get("prompt") or "")):
+            reasons.append("视频提示词已修改")
+        if provenance.get("reference_fingerprint") != manifest.get("fingerprint"):
+            reasons.append("资产最终版本或参考连线已变化")
+        data["inputOutdated"] = bool(reasons)
+        data["inputChangeReasons"] = reasons
+    return storyboard
 
 
 def _preserve_completed_media(current: dict, incoming: dict) -> dict:
@@ -268,6 +321,16 @@ def _preserve_completed_media(current: dict, incoming: dict) -> dict:
     return incoming
 
 
+def _is_freeform_canvas_node(data: dict) -> bool:
+    """Only infer legacy freeform mode when no explicit mode was saved."""
+    mode = data.get("generationMode")
+    return mode == "freeform" or (
+        not mode
+        and data.get("scene") == "手动添加"
+        and not int(data.get("duration") or 0)
+    )
+
+
 def _remove_legacy_edges_to_freeform_nodes(storyboard: dict) -> dict:
     """独立生图节点不接收旧页面遗留的上游连线。
 
@@ -281,12 +344,7 @@ def _remove_legacy_edges_to_freeform_nodes(storyboard: dict) -> dict:
         data = node["data"]
         # 旧页面尚未保存 generationMode 时，仍可由手动节点的固有字段可靠识别。
         # 明确标成 storyboard 的节点除外，它代表用户主动选择使用上游素材。
-        is_legacy_manual = (
-            data.get("scene") == "手动添加"
-            and not int(data.get("duration") or 0)
-            and data.get("generationMode") != "storyboard"
-        )
-        if data.get("generationMode") == "freeform" or is_legacy_manual:
+        if _is_freeform_canvas_node(data):
             data["generationMode"] = "freeform"
             freeform_ids.add(str(node.get("id")))
     if not freeform_ids:
@@ -373,6 +431,9 @@ async def render_storyboard(pid: str, body: dict, db: Session = Depends(get_db))
     mode = body.get("mode", "inline")   # inline / result
     reference_images = body.get("reference_images") or []  # 前端连线收集的参考图
     freeform = bool(body.get("freeform"))
+    aspect_ratio = str(body.get("ratio") or "16:9")
+    if aspect_ratio not in {"16:9", "9:16", "1:1", "4:3"}:
+        aspect_ratio = "16:9"
 
     if not segment_id:
         raise HTTPException(400, "需要 segment_id")
@@ -390,13 +451,7 @@ async def render_storyboard(pid: str, body: dict, db: Session = Depends(get_db))
             None,
         )
         canvas_data = canvas_node.get("data", {}) if isinstance(canvas_node, dict) else {}
-        if (
-            canvas_data.get("generationMode") == "freeform"
-            or (
-                canvas_data.get("scene") == "手动添加"
-                and not int(canvas_data.get("duration") or 0)
-            )
-        ):
+        if _is_freeform_canvas_node(canvas_data):
             freeform = True
 
     # 如果没有传入 prompt，自动从 prompts 文档中查找
@@ -457,7 +512,7 @@ async def render_storyboard(pid: str, body: dict, db: Session = Depends(get_db))
 
     asyncio.create_task(_render_image(
         pid, job_id, segment_id, prompt_text, asset_path_map,
-        model_name, reference_images, mode, freeform,
+        model_name, reference_images, mode, freeform, aspect_ratio,
     ))
     return {"job_id": job_id}
 
@@ -587,6 +642,166 @@ def get_storyboard_render_batch(pid: str, batch_id: str, db: Session = Depends(g
     }
 
 
+def _is_storyboard_confirmation_media(item: dict) -> bool:
+    """Storyboard grids are workflow confirmations, never video model inputs."""
+    return (
+        "构图" in str(item.get("role") or "")
+        or str(item.get("source_type") or item.get("node_type") or "") == "storyboardNode"
+        or bool(item.get("is_storyboard_confirmation"))
+    )
+
+
+def _privacy_fallback_media(reference_media: list[dict]) -> list[dict] | None:
+    """Remove image/video references once after a provider privacy false-positive.
+
+    Audio references remain because they cannot be the source of an input-image
+    privacy rejection. `None` means there was no visual input to remove, so a
+    retry would merely duplicate the same request.
+    """
+    allowed = [
+        item for item in reference_media
+        if str(item.get("media_type") or item.get("mediaType") or "image") == "audio"
+    ]
+    removed_visual = any(
+        str(item.get("media_type") or item.get("mediaType") or "image") != "audio"
+        for item in reference_media
+    )
+    return allowed if removed_visual else None
+
+
+def _should_retry_without_visuals(error: Exception, fallback_content: list[dict] | None) -> bool:
+    return fallback_content is not None and _is_input_image_privacy_rejection(error)
+
+
+def _video_reference_manifest(
+    episode_data: dict,
+    segment_id: str,
+    connected_media: list[dict],
+) -> tuple[list[dict], dict]:
+    """Build the one authoritative input list shared by prompt bindings and video.
+
+    Segment assets are inherited automatically. A canvas connection with the
+    same asset_id overrides its URL; extra connected media is appended. Missing
+    required assets are reported instead of silently submitting an incomplete
+    request.
+    """
+    assets = {str(item.get("id") or ""): item for item in episode_data.get("assets", [])}
+    segment = next(
+        (item for item in episode_data.get("segments", []) if str(item.get("segment_id") or "") == segment_id),
+        None,
+    )
+    required_ids = [str(value) for value in (segment or {}).get("asset_ids", []) if str(value)]
+    connected = [dict(item) for item in connected_media if not _is_storyboard_confirmation_media(item)]
+    connected_by_asset = {
+        str(item.get("asset_id") or item.get("assetId") or ""): item
+        for item in connected
+        if str(item.get("asset_id") or item.get("assetId") or "")
+    }
+
+    selected: list[dict] = []
+    manifest_items: list[dict] = []
+    missing: list[dict] = []
+    intentionally_omitted: list[dict] = []
+    for asset_id in required_ids:
+        asset = assets.get(asset_id)
+        override = connected_by_asset.get(asset_id)
+        if override:
+            media = dict(override)
+            source = "canvas_override"
+        elif asset and str(asset.get("status") or "") == "none":
+            # “无资产”是用户的明确决定，不是待生成错误。它仍保留在分段语义
+            # 关联里，但视频提交时不应阻塞，也不应伪装成可上传的参考文件。
+            intentionally_omitted.append({
+                "asset_id": asset_id,
+                "name": asset.get("name") or asset_id,
+                "reason": "用户已明确标记为无资产",
+            })
+            continue
+        elif asset and str(asset.get("path") or "").strip() and str(asset.get("status") or "") == "ready":
+            media_type = "audio" if asset.get("type") == "sound" else "image"
+            media = {
+                "url": asset["path"],
+                "role": "角色音色参考" if media_type == "audio" else f"{asset.get('type', 'asset')}参考",
+                "name": asset.get("name") or asset_id,
+                "media_type": media_type,
+                "asset_id": asset_id,
+            }
+            source = "segment_asset"
+        else:
+            missing.append({
+                "asset_id": asset_id,
+                "name": (asset or {}).get("name") or asset_id,
+                "reason": "未生成、未上传或未设为可用版本",
+            })
+            continue
+        media["asset_id"] = asset_id
+        selected.append(media)
+        manifest_items.append({
+            "asset_id": asset_id,
+            "name": str(media.get("name") or (asset or {}).get("name") or asset_id),
+            "media_type": str(media.get("media_type") or media.get("mediaType") or "image"),
+            "url": str(media.get("url") or ""),
+            "source": source,
+        })
+
+    seen_extra: set[tuple[str, str]] = set()
+    for media in connected:
+        asset_id = str(media.get("asset_id") or media.get("assetId") or "")
+        if asset_id and asset_id in required_ids:
+            continue
+        key = (asset_id, str(media.get("url") or ""))
+        if key in seen_extra or not key[1]:
+            continue
+        seen_extra.add(key)
+        selected.append(media)
+        manifest_items.append({
+            "asset_id": asset_id,
+            "name": str(media.get("name") or asset_id or "画布素材"),
+            "media_type": str(media.get("media_type") or media.get("mediaType") or "image"),
+            "url": key[1],
+            "source": "canvas_extra",
+        })
+
+    image_index = 0
+    audio_index = 0
+    for item in manifest_items:
+        if item["media_type"] == "audio":
+            audio_index += 1
+            item["reference_tag"] = f"@Audio{audio_index}"
+        else:
+            image_index += 1
+            item["reference_tag"] = f"@image{image_index}"
+
+    manifest = {
+        "segment_id": segment_id,
+        "required_asset_ids": required_ids,
+        "items": manifest_items,
+        "missing": missing,
+        "intentionally_omitted": intentionally_omitted,
+        "excluded": ["storyboard_confirmation_image", "art_direction_image"],
+    }
+    manifest["fingerprint"] = stable_fingerprint({
+        "segment_id": segment_id,
+        "items": manifest_items,
+        "excluded": manifest["excluded"],
+    })
+    return selected, manifest
+
+
+@router.post("/video-manifest-preview")
+def preview_video_manifest(pid: str, body: dict, db: Session = Depends(get_db)):
+    node_id = str(body.get("node_id") or "").strip()
+    segment_id = str(body.get("segment_id") or re.sub(r"^(?:video-)+", "", node_id)).strip()
+    ep_doc = db.query(Document).filter_by(project_id=pid, kind="episode").first()
+    episode_data = json.loads(ep_doc.data) if ep_doc else {}
+    _, manifest = _video_reference_manifest(
+        episode_data,
+        segment_id,
+        list(body.get("reference_media") or []),
+    )
+    return manifest
+
+
 @router.post("/video-render")
 async def render_video_node(pid: str, body: dict, db: Session = Depends(get_db)):
     """为无限画布视频节点生成视频 — 火山方舟 Seedance，默认 480p mini。"""
@@ -594,9 +809,9 @@ async def render_video_node(pid: str, body: dict, db: Session = Depends(get_db))
     prompt = str(body.get("prompt") or "").strip()
     # 构图图只供人在画布上审核镜头，绝不作为视频输入。即使旧前端仍上传，
     # 后端也要在入口处丢弃，避免宫格构图干扰生成或放大请求体。
-    reference_media = [
+    connected_media = [
         item for item in (body.get("reference_media") or [])
-        if "构图" not in str(item.get("role") or "")
+        if not _is_storyboard_confirmation_media(item)
     ]
     if not node_id:
         raise HTTPException(400, "需要 node_id")
@@ -605,33 +820,29 @@ async def render_video_node(pid: str, body: dict, db: Session = Depends(get_db))
     if not ark_video_client.is_configured:
         raise HTTPException(400, "火山方舟 ARK_API_KEY 未配置")
 
+    segment_id = str(body.get("segment_id") or re.sub(r"^(?:video-)+", "", node_id)).strip()
+    ep_doc = db.query(Document).filter_by(project_id=pid, kind="episode").first()
+    episode_data = json.loads(ep_doc.data) if ep_doc else {}
+    reference_media, reference_manifest = _video_reference_manifest(
+        episode_data, segment_id, connected_media,
+    )
+    if reference_manifest["missing"]:
+        missing_names = "、".join(item["name"] for item in reference_manifest["missing"])
+        raise HTTPException(400, f"当前分段缺少必需参考资产：{missing_names}。请先生成/上传并确认版本后再提交视频。")
+    if len(reference_media) > 12:
+        raise HTTPException(400, f"当前分段共有 {len(reference_media)} 个参考素材，超过视频模型上限 12 个；请减少额外连线或拆分镜头。")
+
     resolution = str(body.get("resolution") or "480p")
     ratio = str(body.get("ratio") or "16:9")
     model = str(body.get("model") or "") or None
     duration = _normalize_video_duration(model, int(body.get("duration") or 5))
 
-    # ── 可选：把该视频节点所属场景的「美术定调锚点图」作为 reference_image 喂给 Seedance ──
-    # 解析失败或没有定调图时静默跳过，保持原有流程不变。
-    try:
-        segment_id = re.sub(r"^(?:video-)+", "", node_id)
-        ep = db.query(Document).filter_by(project_id=pid, kind="episode").first()
-        seg = next(
-            (s for s in json.loads(ep.data).get("segments", []) if s.get("segment_id") == segment_id),
-            {},
-        ) if ep else {}
-        ad = db.query(Document).filter_by(project_id=pid, kind="art_direction").first()
-        anchor = json.loads(ad.data).get("anchors", {}).get(seg.get("scene", "")) if ad else None
-        if anchor and anchor.get("status") == "ready" and anchor.get("image_path"):
-            reference_media = [*reference_media, {
-                "url": anchor["image_path"],
-                "role": "美术母版参考（仅光照色彩，不作为任何画面帧）",
-                "name": "美术定调锚点图",
-                "media_type": "image",
-            }]
-    except Exception:
-        pass
-
     content, ref_stats = _build_video_content(pid, prompt, reference_media)
+    if ref_stats["skipped"]:
+        raise HTTPException(
+            400,
+            f"有 {ref_stats['skipped']} 个参考素材文件无法读取，视频任务未提交。请重新确认资产最终版本或重新上传。",
+        )
     # content_bytes includes the base64 expansion and is therefore the value
     # that matters for the provider's HTTP limit, not the original file size.
     if ref_stats["content_bytes"] > VIDEO_REQUEST_SAFE_BYTES:
@@ -645,17 +856,10 @@ async def render_video_node(pid: str, body: dict, db: Session = Depends(get_db))
             ),
         )
     # 发生真人误判时仅保留音频参考重试；构图图不属于视频输入。
-    fallback_media = [
-        item for item in reference_media
-        if str(item.get("media_type") or item.get("mediaType") or "image") == "audio"
-    ]
+    fallback_media = _privacy_fallback_media(reference_media)
     fallback_content: list[dict] | None = None
     fallback_stats: dict | None = None
-    has_fallback_image = any(
-        str(item.get("media_type") or item.get("mediaType") or "image") != "audio"
-        for item in fallback_media
-    )
-    if has_fallback_image and len(fallback_media) < len(reference_media):
+    if fallback_media is not None:
         fallback_content, fallback_stats = _build_video_content(pid, prompt, fallback_media)
 
     job_id = f"job_{secrets.token_hex(6)}"
@@ -667,6 +871,7 @@ async def render_video_node(pid: str, body: dict, db: Session = Depends(get_db))
         "resolution": resolution,
         "duration": duration,
         "reference_media": ref_stats,
+        "reference_manifest": reference_manifest,
     }, ensure_ascii=False)
     db.add(job)
     _persist_storyboard_node_job(db, pid, node_id, job_id, "generating")
@@ -676,7 +881,7 @@ async def render_video_node(pid: str, body: dict, db: Session = Depends(get_db))
         action="video.render.submit",
         status="running",
         message=f"提交视频生成：{node_id}",
-        detail={"node_id": node_id, "job_id": job_id, "duration": duration, "resolution": resolution, "model": model or ark_video_client.default_model},
+        detail={"node_id": node_id, "job_id": job_id, "duration": duration, "resolution": resolution, "model": model or ark_video_client.default_model, "reference_manifest": reference_manifest},
     )
     db.commit()
 
@@ -693,6 +898,7 @@ async def render_video_node(pid: str, body: dict, db: Session = Depends(get_db))
         reference_stats=ref_stats,
         fallback_content=fallback_content,
         fallback_reference_stats=fallback_stats,
+        reference_manifest=reference_manifest,
     ))
     return {"job_id": job_id}
 
@@ -1019,6 +1225,82 @@ def _dedupe_generation_spec(prompt: str) -> str:
     return f"生成规格\n{first_spec}\n\n{body_text}".strip()
 
 
+def _compress_video_prompt(prompt: str, max_chars: int) -> tuple[str, dict]:
+    """Structure-aware compression that never blindly chops off the ending."""
+    text = (prompt or "").strip()
+    stats = {
+        "original_chars": len(text),
+        "submitted_chars": min(len(text), max_chars),
+        "removed_chars": max(0, len(text) - max_chars),
+        "strategy": "none",
+    }
+    if len(text) <= max_chars:
+        return text, stats
+
+    # Model output often puts every shot on consecutive lines without blank
+    # separators. Promote structural headings to blocks before compression.
+    structured_text = re.sub(
+        r"\n(?=\s*(?:[-*+]\s*)?(?:#{1,6}\s*)?(?:\*\*)?(?:镜头\s*\d+|对白\s*/\s*音色绑定|声音(?:硬约束)?|首帧|尾帧|最终状态)[：:]?)",
+        "\n\n",
+        text,
+    )
+    paragraphs = [part.strip() for part in re.split(r"\n\s*\n", structured_text) if part.strip()]
+    priority_pattern = re.compile(
+        r"生成规格|片段[：:]|镜头规划|镜头\s*\d+|时间轴|首帧|尾帧|最终|结束状态|"
+        r"对白|音色|声音|@Audio\d+|@voice\d+|硬约束|禁止|不得|输出设置|画幅|总时长",
+        re.IGNORECASE,
+    )
+    priority = [part for part in paragraphs if priority_pattern.search(part)]
+    normal = [part for part in paragraphs if not priority_pattern.search(part)]
+
+    # Deduplicate repeated blocks without changing the first occurrence order.
+    def unique(parts: list[str]) -> list[str]:
+        seen: set[str] = set()
+        result: list[str] = []
+        for part in parts:
+            key = re.sub(r"\s+", "", part)
+            if key and key not in seen:
+                seen.add(key)
+                result.append(part)
+        return result
+
+    priority = unique(priority)
+    normal = unique(normal)
+    kept: list[str] = []
+    remaining = max_chars
+    # Reserve space across every structural block so the last shot/sound rule
+    # cannot disappear merely because earlier prose was verbose.
+    per_priority = max(120, (max_chars - max(0, len(priority) - 1) * 2) // max(1, len(priority)))
+    for part in priority:
+        compact = part if len(part) <= per_priority else part[: max(1, per_priority - 1)].rstrip() + "…"
+        cost = len(compact) + (2 if kept else 0)
+        if cost > remaining:
+            compact = compact[: max(0, remaining - (2 if kept else 0))]
+            cost = len(compact) + (2 if kept else 0)
+        if compact:
+            kept.append(compact)
+            remaining -= cost
+
+    for part in normal:
+        if remaining <= 20:
+            break
+        allowance = remaining - (2 if kept else 0)
+        compact = part if len(part) <= allowance else part[: max(1, allowance - 1)].rstrip() + "…"
+        if compact:
+            kept.append(compact)
+            remaining -= len(compact) + (2 if len(kept) > 1 else 0)
+
+    compressed = "\n\n".join(kept)[:max_chars].rstrip()
+    stats.update({
+        "submitted_chars": len(compressed),
+        "removed_chars": max(0, len(text) - len(compressed)),
+        "strategy": "structure_aware",
+        "priority_blocks": len(priority),
+        "normal_blocks_kept": max(0, len(kept) - len(priority)),
+    })
+    return compressed, stats
+
+
 def _build_video_content(pid: str, prompt: str, reference_media: list[dict]) -> tuple[list[dict], dict]:
     """构建火山方舟 content[]，并自动给提示词注入 @imageN / @voiceN。"""
     image_count = 0
@@ -1108,17 +1390,17 @@ def _build_video_content(pid: str, prompt: str, reference_media: list[dict]) -> 
     if image_ref_lines:
         reference_parts.append("当前视觉参考素材\n" + "\n".join(image_ref_lines))
 
-    # 绑定块必须完整留在 4000 字符提交范围中；仅可变的长镜头描述会被截断。
+    # 绑定块完整保留；正文按结构压缩，不能再直接切掉尾部镜头与声音约束。
     reference_prefix = "\n\n".join(reference_parts)
     if reference_prefix and cleaned:
         prefix = reference_prefix
-        tail = cleaned
         available = max(0, 4000 - len(prefix) - 2)
-        final_prompt = f"{prefix}\n\n{tail[:available]}"
-        stats["prompt_truncated_chars"] = max(0, len(tail) - available)
+        compressed, compression = _compress_video_prompt(cleaned, available)
+        final_prompt = f"{prefix}\n\n{compressed}"
     else:
-        final_prompt = (reference_prefix or cleaned)[:4000]
-        stats["prompt_truncated_chars"] = max(0, len(reference_prefix or cleaned) - 4000)
+        final_prompt, compression = _compress_video_prompt(reference_prefix or cleaned, 4000)
+    stats["prompt_compression"] = compression
+    stats["prompt_truncated_chars"] = compression["removed_chars"]  # old-client compatibility
 
     content.insert(0, {"type": "text", "text": final_prompt})
     stats["content_bytes"] = len(json.dumps(content, ensure_ascii=False, separators=(",", ":")).encode("utf-8"))
@@ -1140,6 +1422,7 @@ async def _render_image(
     reference_images: list[dict] | None = None,
     mode: str = "inline",
     freeform: bool = False,
+    aspect_ratio: str = "16:9",
 ):
     """后台生成构图图：视频提示词 + 资产参考图 → 16:9 2K 图片。
     有资产图时走图生图（上传参考图并标注 @imageN），无资产时走文生图。
@@ -1155,6 +1438,13 @@ async def _render_image(
         # ── 1. 加载 episode 数据（获取资产名称、类型）──
         episode_doc = db.query(Document).filter_by(project_id=pid, kind="episode").first()
         episode_data = json.loads(episode_doc.data) if episode_doc else {}
+        project = db.query(Project).filter_by(id=pid).first()
+        project_visual_style = str(
+            (project.visual_style if project else "")
+            or (episode_data.get("project") or {}).get("visual_style")
+            or (episode_data.get("episode") or {}).get("visual_style")
+            or "cinematic animated production design"
+        ).strip()
         all_assets: list[dict] = episode_data.get("assets", [])
         asset_info_map: dict[str, dict] = {a.get("id", ""): a for a in all_assets}
         segment = next((s for s in episode_data.get("segments", []) if s.get("segment_id") == segment_id), {})
@@ -1291,7 +1581,7 @@ async def _render_image(
 用户要求：
 {visual_prompt}
 
-Style: cinematic 3D render, 16:9 widescreen, detailed textures, clear subject."""
+Style: {project_visual_style}; 16:9 widescreen, clear subject."""
         else:
             # 最终 image prompt：先声明“构图检查图”的产品目标，再接视频提示词。
         # 中文说明：这里不是生成一张普通氛围图，而是给后续视频生成做逐镜头关键帧检查。
@@ -1316,13 +1606,33 @@ Style: cinematic 3D render, 16:9 widescreen, detailed textures, clear subject.""
 下面是需要转成关键帧宫格图的视频提示词：
 {visual_prompt}
 
-Style: 3D anime cinematic keyframe, 16:9 widescreen, cinematic lighting, rich color, detailed textures."""
+Style: {project_visual_style}; 16:9 cinematic keyframe, coherent lighting and production-ready detail."""
 
         # ── 5. 选择模式：有资产图 → 图生图，无资产 → 文生图 ──
         episode_image_uris = [uri for _, uri in asset_data_uris]
         canvas_image_uris = [uri for _, uri in canvas_data_uris]
         ref_image_uris = episode_image_uris + canvas_image_uris + ([style_anchor_uri] if style_anchor_uri else [])
         gen_mode = "image-to-image" if ref_image_uris else "text-to-image"
+        storyboard_provenance = {
+            "prompt_hash": stable_fingerprint(image_prompt),
+            "model": model_name or "default",
+            "aspect_ratio": aspect_ratio,
+            "resolution": "2k",
+            "episode_assets": [
+                {"asset_id": aid, "path_hash": stable_fingerprint((asset_info_map.get(aid) or {}).get("path", ""))}
+                for aid, _uri in asset_data_uris
+            ],
+            "canvas_references": [
+                {"source_id": ref_id, "url_hash": stable_fingerprint(uri)}
+                for ref_id, uri in canvas_data_uris
+            ],
+            "art_direction": {
+                "scene": style_anchor_scene,
+                "included": bool(style_anchor_uri),
+                "image_hash": stable_fingerprint(style_anchor_uri) if style_anchor_uri else "",
+            },
+        }
+        storyboard_provenance["input_fingerprint"] = stable_fingerprint(storyboard_provenance)
 
         job = db.query(Job).filter_by(id=job_id).first()
         if job:
@@ -1331,9 +1641,12 @@ Style: 3D anime cinematic keyframe, 16:9 widescreen, cinematic lighting, rich co
                 "mode": gen_mode,
                 "ref_assets": ref_labels,
                 "asset_count": len(ref_image_uris),
+                "episode_asset_count": len(episode_image_uris),
                 "canvas_count": len(canvas_image_uris),
+                "reference_count": len(ref_image_uris),
                 "art_direction_final": bool(style_anchor_uri),
                 "prompt_len": len(image_prompt),
+                "provenance": storyboard_provenance,
             }, ensure_ascii=False)
         db.commit()
 
@@ -1346,14 +1659,14 @@ Style: 3D anime cinematic keyframe, 16:9 widescreen, cinematic lighting, rich co
             result = await image_gen_client.generate_image_to_image(
                 prompt=image_prompt,
                 image_urls=ref_image_uris,
-                aspect_ratio="16:9",
+                aspect_ratio=aspect_ratio,
                 resolution="2k",
                 extra_params=extra if extra else None,
             )
         else:
             result = await image_gen_client.generate_image(
                 prompt=image_prompt,
-                aspect_ratio="16:9",
+                aspect_ratio=aspect_ratio,
                 resolution="2k",
                 extra_params=extra if extra else None,
             )
@@ -1397,6 +1710,7 @@ Style: 3D anime cinematic keyframe, 16:9 widescreen, cinematic lighting, rich co
                                     "provider": "runninghub",
                                     "createdAt": int(time.time()),
                                     "status": "ready",
+                                    "provenance": storyboard_provenance,
                                 }, "imageUrl", image_url_full)
                                 data["status"] = "ready"
                                 if data.get("renderJobId") == job_id:
@@ -1435,6 +1749,7 @@ Style: 3D anime cinematic keyframe, 16:9 widescreen, cinematic lighting, rich co
                                         "provider": "runninghub",
                                         "createdAt": int(time.time()),
                                         "status": "ready",
+                                        "provenance": storyboard_provenance,
                                     }],
                                 },
                             })
@@ -1455,6 +1770,17 @@ Style: 3D anime cinematic keyframe, 16:9 widescreen, cinematic lighting, rich co
                         "image_url": image_url_full,
                         "gen_mode": gen_mode,
                         "ref_assets": ref_labels,
+                        # Keep the successful job auditable after the transient
+                        # "generating" payload is replaced. Canvas-linked images
+                        # are not episode assets, so ref_assets alone cannot prove
+                        # that a real image-to-image request used the upstream node.
+                        # asset_count is retained as the legacy total-count field.
+                        "asset_count": len(ref_image_uris),
+                        "episode_asset_count": len(episode_image_uris),
+                        "canvas_count": len(canvas_image_uris),
+                        "reference_count": len(ref_image_uris),
+                        "art_direction_final": bool(style_anchor_uri),
+                        "provenance": storyboard_provenance,
                     }, ensure_ascii=False)
                 add_operation_log(
                     db,
@@ -1514,6 +1840,7 @@ async def _render_video(
     resolution: str,
     ratio: str,
     reference_stats: dict,
+    reference_manifest: dict | None = None,
     fallback_content: list[dict] | None = None,
     fallback_reference_stats: dict | None = None,
 ):
@@ -1533,8 +1860,8 @@ async def _render_video(
                 generate_audio=True,
             )
         except Exception as exc:
-            # 部分 3D 角色图会被方舟误判为真人隐私图。保留构图图和声音参考后仅重试一次。
-            if not fallback_content or not _is_input_image_privacy_rejection(exc):
+            # 部分 AI 角色图会被方舟误判为真人隐私图。移除全部视觉参考、保留音频后仅重试一次。
+            if not _should_retry_without_visuals(exc, fallback_content):
                 raise
             create_result = await ark_video_client.create_video_task(
                 content=fallback_content,
@@ -1561,6 +1888,7 @@ async def _render_video(
                 "resolution": resolution,
                 "duration": duration,
                 "reference_media": reference_stats,
+                "reference_manifest": reference_manifest or {},
             }, ensure_ascii=False)
             db.commit()
 
@@ -1588,6 +1916,15 @@ async def _render_video(
         storage = get_storage()
         saved_url = await storage.save_from_url(pid, relative_url, video_url)
         thumbnail_url = await _create_video_thumbnail(pid, saved_url, node_id, job_id, storage)
+        video_provenance = {
+            "prompt_hash": stable_fingerprint(prompt),
+            "reference_fingerprint": str((reference_manifest or {}).get("fingerprint") or ""),
+            "reference_manifest": reference_manifest or {},
+            "model": create_result["payload"].get("model"),
+            "duration": duration,
+            "resolution": resolution,
+            "ratio": ratio,
+        }
 
         lock = _get_storyboard_lock(pid)
         with lock:
@@ -1610,6 +1947,7 @@ async def _render_video(
                         "resolution": resolution,
                         "createdAt": int(time.time()),
                         "status": "ready",
+                        "provenance": video_provenance,
                     }, "videoUrl", saved_url)
                     data["videoPosterUrl"] = thumbnail_url
                     data["status"] = "ready"
@@ -1652,6 +1990,7 @@ async def _render_video(
                             "resolution": resolution,
                             "createdAt": int(time.time()),
                             "status": "ready",
+                            "provenance": video_provenance,
                         }],
                     },
                 })
@@ -1673,6 +2012,7 @@ async def _render_video(
                 "usage": usage,
                 "estimated_cost": _estimate_video_cost(usage),
                 "reference_media": reference_stats,
+                "reference_manifest": reference_manifest or {},
             }, ensure_ascii=False)
         add_operation_log(
             db,
@@ -1686,6 +2026,7 @@ async def _render_video(
                 "duration": duration,
                 "resolution": resolution,
                 "reference_media": reference_stats,
+                "reference_manifest": reference_manifest or {},
                 "video_url": saved_url,
                 "thumbnail_url": thumbnail_url,
             },

@@ -64,6 +64,13 @@ def _now() -> str:
     return datetime.now().isoformat(timespec="seconds")
 
 
+def _error_text(exc: Exception, fallback: str) -> str:
+    """保证前端与任务中心永远收到可读错误，兼容空消息的 TimeoutError。"""
+    detail = getattr(exc, "detail", None)
+    text = str(detail or exc or "").strip()
+    return text or f"{fallback}（{type(exc).__name__}）"
+
+
 def _empty_state() -> dict:
     return {
         "status": "draft",
@@ -336,7 +343,7 @@ async def _draft_prompts_now(pid: str, db: Session):
 
 
 @router.post("/draft")
-def draft_prompts(pid: str, db: Session = Depends(get_db)):
+async def draft_prompts(pid: str, db: Session = Depends(get_db)):
     if not db.query(Project).filter_by(id=pid).first():
         raise HTTPException(404, "项目不存在")
     active = db.query(Job).filter(
@@ -375,12 +382,13 @@ async def _run_draft(pid: str, job_id: str) -> None:
         add_operation_log(db, project_id=pid, action="global_visual_direction.draft.complete", message="全局视觉圣经起草完成", detail={"job_id": job_id})
         db.commit()
     except Exception as exc:
+        error = _error_text(exc, "全局视觉圣经起草失败")
         job = db.query(Job).filter_by(id=job_id).first()
         if job:
             job.status = "failed"
-            job.error = str(getattr(exc, "detail", exc))
+            job.error = error
             job.result = json.dumps({"stage": "failed", "message": "全局视觉圣经起草失败"}, ensure_ascii=False)
-        add_operation_log(db, project_id=pid, action="global_visual_direction.draft.failed", status="failed", message="全局视觉圣经起草失败", detail={"job_id": job_id, "error": str(exc)[:300]})
+        add_operation_log(db, project_id=pid, action="global_visual_direction.draft.failed", status="failed", message="全局视觉圣经起草失败", detail={"job_id": job_id, "error": error[:300]})
         db.commit()
     finally:
         db.close()
@@ -472,19 +480,20 @@ async def _run_rewrite(pid: str, job_id: str, card_id: str, current: str, feedba
         add_operation_log(db, project_id=pid, action="global_visual_direction.rewrite.complete", message="全局视觉提示词修改完成", detail={"card_id": card_id, "job_id": job_id})
         db.commit()
     except Exception as exc:
+        error = _error_text(exc, "全局视觉提示词修改失败")
         with _lock(pid):
             doc, data = _read(db, pid)
             try:
                 item = _card(data, card_id)
                 item["rewrite_status"] = "failed"
-                item["rewrite_error"] = str(exc)
+                item["rewrite_error"] = error
                 _write(db, pid, doc, data)
             except Exception:
                 db.rollback()
         job = db.query(Job).filter_by(id=job_id).first()
         if job:
             job.status = "failed"
-            job.error = str(exc)
+            job.error = error
             job.result = json.dumps({"stage": "failed", "card_id": card_id}, ensure_ascii=False)
         db.commit()
     finally:
@@ -546,19 +555,20 @@ async def _run_generate(pid: str, job_id: str, card_id: str, prompt: str):
         add_operation_log(db, project_id=pid, action="global_visual_direction.complete", message="全局视觉定调图生成完成", detail={"card_id": card_id, "job_id": job_id})
         db.commit()
     except Exception as exc:
+        error = _error_text(exc, "全局视觉定调图生成失败")
         with _lock(pid):
             doc, data = _read(db, pid)
             try:
                 item = _card(data, card_id)
                 item["image_status"] = "failed"
-                item["image_error"] = str(exc)
+                item["image_error"] = error
                 _write(db, pid, doc, data)
             except Exception:
                 db.rollback()
         job = db.query(Job).filter_by(id=job_id).first()
         if job:
             job.status = "failed"
-            job.error = str(exc)
+            job.error = error
             job.result = json.dumps({"stage": "failed", "card_id": card_id}, ensure_ascii=False)
         db.commit()
     finally:

@@ -1,10 +1,11 @@
 import json
+import inspect
 
 from sqlalchemy import create_engine
 from sqlalchemy.orm import sessionmaker
 
 from backend.app.models import Base, Document
-from backend.app.routers.global_visual_direction import published_visual_direction
+from backend.app.routers.global_visual_direction import _error_text, draft_prompts, published_visual_direction
 
 
 def _session():
@@ -21,6 +22,16 @@ def test_downstream_ignores_draft_when_nothing_was_published():
     })))
     db.commit()
     assert published_visual_direction(db, "p_test") is None
+
+
+def test_draft_endpoint_runs_in_event_loop_for_background_task_dispatch():
+    assert inspect.iscoroutinefunction(draft_prompts)
+
+
+def test_empty_provider_exception_still_has_actionable_error_text():
+    message = _error_text(TimeoutError(), "全局视觉定调图生成失败")
+    assert "全局视觉定调图生成失败" in message
+    assert "TimeoutError" in message
 
 
 def test_new_draft_keeps_previous_published_snapshot_active():

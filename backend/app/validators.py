@@ -34,10 +34,11 @@ TEMPLATE_SPLIT_REASON_RE = re.compile(
 CHARACTER_STATE_REQUIREMENTS: tuple[tuple[re.Pattern[str], re.Pattern[str], str], ...] = (
     (re.compile(r"住院|病房|手术|病床|医院"), re.compile(r"病号服|住院服|手术服|住院状态"), "病号服/住院状态"),
     (re.compile(r"游泳|泳池|泳馆|海边下水|潜水"), re.compile(r"泳衣|泳装|潜水服|湿身"), "泳衣/湿身状态"),
-    (re.compile(r"上学|教室|校园|学生|开学"), re.compile(r"校服|学生装"), "校服状态"),
-    (re.compile(r"睡觉|卧室|起床|睡衣"), re.compile(r"睡衣|居家服"), "睡衣状态"),
-    (re.compile(r"婚礼|晚宴|舞会|颁奖"), re.compile(r"礼服|正装"), "礼服/正装状态"),
-    (re.compile(r"执行任务|战斗|作战|训练|比赛"), re.compile(r"战斗服|制服|训练服|比赛服|防护服"), "任务/战斗/训练服状态"),
+    # “上学/战斗/卧室”等情境并不必然意味着换装；只有剧本明确写出服装时才强制拆状态。
+    (re.compile(r"校服|学生装"), re.compile(r"校服|学生装"), "校服状态"),
+    (re.compile(r"睡衣|居家服"), re.compile(r"睡衣|居家服"), "睡衣状态"),
+    (re.compile(r"礼服|正装"), re.compile(r"礼服|正装"), "礼服/正装状态"),
+    (re.compile(r"战斗服|制服|训练服|比赛服|防护服"), re.compile(r"战斗服|制服|训练服|比赛服|防护服"), "任务/战斗/训练服状态"),
 )
 ASSET_FOLDERS = {
     "character": "characters",
@@ -159,8 +160,10 @@ def validate_assets(data: dict, errors: list[str], script_text: str = "") -> Non
             character_id = str(asset.get("character_asset_id", "")).strip()
             if character_id and character_id not in known:
                 errors.append(f"{aid} 角色音色绑定了不存在的角色资产：{character_id}")
-            elif character_id and known.get(character_id, {}).get("type") != "character":
-                errors.append(f"{aid} character_asset_id 必须指向 character 资产")
+            elif character_id and known.get(character_id, {}).get("type") not in {"character", "vehicle", "prop"}:
+                errors.append(
+                    f"{aid} character_asset_id 必须指向可发声主体（character、vehicle 或 prop 资产）"
+                )
         base_id = str(asset.get("base_asset_id", "")).strip()
         if not base_id:
             continue

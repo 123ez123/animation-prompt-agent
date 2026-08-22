@@ -32,6 +32,11 @@ from ..validators import ALLOWED_AUDIO_EXTENSIONS, ALLOWED_IMAGE_EXTENSIONS, saf
 
 logger = logging.getLogger(__name__)
 
+
+def _error_text(exc: Exception, fallback: str = "未知错误") -> str:
+    detail = str(exc).strip()
+    return detail or f"{type(exc).__name__}: {fallback}"
+
 router = APIRouter(tags=["assets"])
 
 MAX_UPLOAD = 30 * 1024 * 1024  # 30MB
@@ -319,6 +324,32 @@ def _confirmed_director_overview(data: dict, limit: int = 4000) -> tuple[str, st
     return overview[:limit], actual
 
 
+def _asset_director_constraints(overview: str, limit: int = 1200) -> str:
+    """Keep only art/identity guidance from a confirmed director overview.
+
+    Passing the complete directing document to an image model makes character
+    sheets drift into storyboards: camera moves, locations and action beats are
+    visually tempting even when the prompt says to ignore them.  Assets need a
+    compact production brief, not the shooting plan.
+    """
+    text = str(overview or "").strip()
+    if not text:
+        return ""
+    sections = re.split(r"(?m)(?=^\s*(?:\d+[.、]|[一二三四五六七八九十]+[、.])\s*)", text)
+    include = ("核心", "主题", "类型", "受众", "人物", "角色", "表演", "光线", "色彩", "材质", "美术", "视觉")
+    exclude = ("摄影", "构图", "运镜", "镜头", "空间", "调度", "剪辑", "节奏", "声音", "音乐", "连续性")
+    kept: list[str] = []
+    for section in sections:
+        title = next((line.strip() for line in section.splitlines() if line.strip()), "")
+        if any(word in title for word in include) and not any(word in title for word in exclude):
+            kept.append(section.strip())
+    if kept:
+        return "\n\n".join(kept)[:limit].rstrip()
+    # Older/custom overviews may not use numbered headings. Keep a short brief;
+    # never forward the whole shooting document as a fallback.
+    return text[: min(limit, 700)].rstrip()
+
+
 def _asset_prompt_provenance(
     data: dict,
     asset: dict,
@@ -413,18 +444,13 @@ def _adapt_layout_render_language(type_layout: str, project_visual_style: str) -
 
 
 def _global_visual_reference_cards(global_visual: dict | None, asset_type: str) -> list[dict]:
-    """按资产职责选择定调图，避免把角色内容污染进道具/载具或场景结构。"""
-    if not global_visual:
-        return []
-    allowed = {
-        "character": ("character_world",),
-        "location": ("world", "day", "night"),
-        # 道具和载具只继承视觉圣经文字；通用定调图里的角色/环境容易污染其纯资产板。
-        "prop": (),
-        "vehicle": (),
-    }.get(asset_type, ())
-    by_id = {str(card.get("card_id") or card.get("id") or ""): card for card in global_visual.get("cards", [])}
-    return [by_id[card_id] for card_id in allowed if card_id in by_id][:2]
+    """资产身份生成不注入全局定调图片，只继承发布版视觉圣经文字。
+
+    通用图生图接口会把融合定调图里的具体人物、机甲或场景当成身份参考，
+    导致新角色串脸、厨房复制停车场。定调图片保留给人审与美术定调；资产卡
+    使用其结构化文字规则，状态资产则继续严格使用自己的母卡图片。
+    """
+    return []
 
 
 def _soften_image_safety_terms(prompt: str) -> str:
@@ -832,7 +858,7 @@ async def generate_voice_design_sample(pid: str, aid: str, body: dict = {}, db: 
         )
         audio_bytes = voice_design_client.decode_trial_audio(str(result.get("trial_audio", "")))
     except Exception as exc:
-        raise HTTPException(502, f"MiniMax 音色设计失败：{exc}") from exc
+        raise HTTPException(502, f"MiniMax 音色设计失败：{_error_text(exc, '请求超时或连接被中断')}") from exc
 
     ext = voice_design_client.audio_extension(audio_bytes)
     ts = int(time.time())
@@ -903,6 +929,7 @@ async def generate_voice_design_sample_job(pid: str, aid: str, body: dict = {}, 
             "generation_status": "generating",
             "generation_error": "",
             "renderJobId": job_id,
+            "provider_task_id": "",
             "generation_started_at": datetime.now().isoformat(timespec="seconds"),
             "voice_design_prompt": str(body.get("prompt") or asset_latest.get("voice_profile") or asset_latest.get("notes") or "").strip(),
             "sample_text": _normalize_voice_preview_text(str(body.get("preview_text") or asset_latest.get("sample_text") or "")),
@@ -1120,6 +1147,7 @@ async def generate_asset_image_job(pid: str, aid: str, body: dict | None = None,
             "generation_status": "generating",
             "generation_error": "",
             "renderJobId": job_id,
+            "provider_task_id": "",
             "generation_started_at": datetime.now().isoformat(timespec="seconds"),
         })
 
@@ -1269,7 +1297,8 @@ async def _generate_asset_image_now(pid: str, aid: str, body: dict, db: Session,
     project_visual_style = get_project_visual_style(db, pid)
     asset_style_skill_id = str((published_global_visual or {}).get("visual_skill_id") or data.get("asset_style_skill_id") or "cinematic-stylized-3d")
     asset_style_skill = load_asset_style_skill(asset_style_skill_id)
-    director_overview, _director_overview_hash = _confirmed_director_overview(data, limit=1800)
+    confirmed_director_overview, _director_overview_hash = _confirmed_director_overview(data)
+    director_overview = _asset_director_constraints(confirmed_director_overview)
 
     if custom_prompt:
         # 用户手动编辑了提示词 → 跳过 LLM，直发 Runninghub
@@ -1458,8 +1487,8 @@ async def _generate_asset_image_now(pid: str, aid: str, body: dict, db: Session,
     if director_overview:
         image_prompt = (
             f"{image_prompt.strip()}\n\n"
-            "【已确认导演资产约束】仅继承其中与受众、资产身份、角色定位、材质和美术气质有关的要求；"
-            "不得把镜头运动、表演过程或剧情场面画进生产资产板。\n"
+            "【已确认导演资产约束（已自动裁除拍摄与剧情调度）】仅继承下列受众、资产身份、角色定位、"
+            "材质和美术气质要求；不得补画其中提及的地点、动作、事件或镜头，不得把资产板变成分镜/海报/剧情拼贴。\n"
             f"{director_overview}"
         )
     prompt_core = image_prompt.strip()
@@ -1643,6 +1672,11 @@ async def _generate_asset_image_now(pid: str, aid: str, body: dict, db: Session,
         )
         raise HTTPException(500, f"图片生成失败: {reason}")
 
+    if job_id:
+        job_state = db.query(Job).filter_by(id=job_id).first()
+        if job_state and job_state.status == "canceled":
+            raise HTTPException(409, "任务已取消，外部生成结果未写入项目")
+
     # 下载图片 → 保存
     urls = [r.get("url") for r in result.get("results", []) if r.get("url")]
     if not urls:
@@ -1752,7 +1786,7 @@ async def _run_asset_image_generation_job(pid: str, aid: str, body: dict, job_id
 
         result = await _generate_asset_image_now(pid, aid, body, db, job_id=job_id)
         job = db.query(Job).filter_by(id=job_id).first()
-        if job:
+        if job and job.status != "canceled":
             job.status = "success"
             job.result = json.dumps({
                 "stage": "done",
@@ -1785,7 +1819,7 @@ async def _run_asset_image_generation_job(pid: str, aid: str, body: dict, job_id
             db.rollback()
 
         job = db.query(Job).filter_by(id=job_id).first()
-        if job:
+        if job and job.status != "canceled":
             job.status = "failed"
             job.error = str(detail)
             job.result = json.dumps({
@@ -1821,7 +1855,7 @@ async def _run_voice_design_generation_job(pid: str, aid: str, body: dict, job_i
         result = await generate_voice_design_sample(pid, aid, body, db)
 
         job = db.query(Job).filter_by(id=job_id).first()
-        if job:
+        if job and job.status != "canceled":
             job.status = "success"
             job.result = json.dumps({
                 "stage": "done",
@@ -1854,7 +1888,7 @@ async def _run_voice_design_generation_job(pid: str, aid: str, body: dict, job_i
             db.rollback()
 
         job = db.query(Job).filter_by(id=job_id).first()
-        if job:
+        if job and job.status != "canceled":
             job.status = "failed"
             job.error = str(detail)
             job.result = json.dumps({
@@ -1913,6 +1947,7 @@ async def batch_generate_assets(pid: str, db: Session = Depends(get_db)):
                     a["generation_status"] = "generating"
                     a["generation_error"] = ""
                     a["renderJobId"] = job_id
+                    a["provider_task_id"] = ""
                     a["generation_started_at"] = datetime.now().isoformat(timespec="seconds")
             doc.data = json.dumps(data2, ensure_ascii=False)
             doc.version = doc.version + 1
@@ -1946,10 +1981,13 @@ async def _run_batch_generate(pid: str, job_id: str):
         async with sem:
             s = SessionLocal()
             try:
+                batch_job = s.query(Job).filter_by(id=job_id).first()
+                if batch_job and batch_job.status == "canceled":
+                    return {"asset_id": aid, "status": "canceled", "error": "用户取消任务"}
                 if atype == "sound":
                     await generate_voice_design_sample(pid, aid, {}, s)
                 else:
-                    await _generate_asset_image_now(pid, aid, {}, s, job_id="")
+                    await _generate_asset_image_now(pid, aid, {}, s, job_id=job_id)
                 return {"asset_id": aid, "status": "succeeded", "error": ""}
             except Exception as exc:
                 detail = getattr(exc, "detail", None) or str(exc) or "生成失败"
@@ -1970,7 +2008,7 @@ async def _run_batch_generate(pid: str, job_id: str):
 
     def _update_job(stage: str, **fields) -> None:
         job = db.query(Job).filter_by(id=job_id).first()
-        if job:
+        if job and job.status != "canceled":
             job.result = json.dumps({"stage": stage, **fields}, ensure_ascii=False)
             db.commit()
 
@@ -2000,16 +2038,30 @@ async def _run_batch_generate(pid: str, job_id: str):
         main_assets = [a for a in todo if not a.get("base_asset_id")]
         state_assets = [a for a in todo if a.get("base_asset_id")]
 
-        _update_job("generating", todo=[a.get("id") for a in todo], total=len(todo),
+        _update_job("generating", todo=[a.get("id") for a in todo], progress=0, total=len(todo),
                     main=[a.get("id") for a in main_assets], state=[a.get("id") for a in state_assets])
 
         succeeded: list[dict] = []
         failed: list[dict] = []
 
+        def record_result(result: dict) -> None:
+            if result["status"] == "canceled":
+                return
+            (succeeded if result["status"] == "succeeded" else failed).append(result)
+            completed = len(succeeded) + len(failed)
+            _update_job(
+                "generating",
+                progress=completed,
+                total=len(todo),
+                message=f"已完成 {completed}/{len(todo)} 项资产（成功 {len(succeeded)}，失败 {len(failed)}）",
+                succeeded_count=len(succeeded),
+                failed_count=len(failed),
+            )
+
         # 阶段 1：主资产
         if main_assets:
-            for r in await asyncio.gather(*[gen_one(a) for a in main_assets]):
-                (succeeded if r["status"] == "succeeded" else failed).append(r)
+            for task in asyncio.as_completed([gen_one(a) for a in main_assets]):
+                record_result(await task)
 
         # 阶段 2：状态资产（此时主资产已 ready）
         pending_states = list(state_assets)
@@ -2018,32 +2070,35 @@ async def _run_batch_generate(pid: str, job_id: str):
             level = [a for a in pending_states if str(a.get("base_asset_id", "")) not in pending_ids]
             if not level:
                 level = list(pending_states)
-            for r in await asyncio.gather(*[gen_one(a) for a in level]):
-                (succeeded if r["status"] == "succeeded" else failed).append(r)
+            for task in asyncio.as_completed([gen_one(a) for a in level]):
+                record_result(await task)
             level_ids = {str(a.get("id", "")) for a in level}
             pending_states = [a for a in pending_states if str(a.get("id", "")) not in level_ids]
 
         job = db.query(Job).filter_by(id=job_id).first()
-        if job:
-            job.status = "success"
+        if job and job.status != "canceled":
+            job.status = "failed" if failed else "success"
+            job.error = f"{len(failed)} 项资产生成失败，请查看失败卡片并重试" if failed else ""
             job.result = json.dumps({
-                "stage": "done",
+                "stage": "partial_failure" if failed else "done",
+                "progress": len(succeeded) + len(failed),
                 "succeeded": succeeded,
                 "failed": failed,
                 "skipped": skipped,
                 "total": len(todo),
             }, ensure_ascii=False)
-        add_operation_log(
-            db,
-            project_id=pid,
-            action="asset.batch.complete",
-            message=f"批量资产生成完成：成功 {len(succeeded)}，失败 {len(failed)}，跳过 {len(skipped)}",
-            detail={"job_id": job_id, "succeeded": len(succeeded), "failed": len(failed), "skipped": len(skipped)},
-        )
+        if not job or job.status != "canceled":
+            add_operation_log(
+                db,
+                project_id=pid,
+                action="asset.batch.complete",
+                message=f"批量资产生成完成：成功 {len(succeeded)}，失败 {len(failed)}，跳过 {len(skipped)}",
+                detail={"job_id": job_id, "succeeded": len(succeeded), "failed": len(failed), "skipped": len(skipped)},
+            )
         db.commit()
     except Exception as exc:
         job = db.query(Job).filter_by(id=job_id).first()
-        if job:
+        if job and job.status != "canceled":
             job.status = "failed"
             job.error = str(exc)[:500]
             job.result = json.dumps({"stage": "error", "error": str(exc)[:500]}, ensure_ascii=False)

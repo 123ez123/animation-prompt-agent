@@ -1,5 +1,7 @@
 from backend.app.routers import assets
+from backend.app.routers.ai import _prior_analysis_asset_registry, _repair_analysis_asset_schema, _repair_analysis_variant_lineage
 from backend.app.services.provenance import stable_fingerprint
+from backend.app.validators import preproduction_errors
 
 
 def _confirmed_episode(overview: str = "确认版导演阐述：面向少儿，角色轮廓清晰，材质可信。") -> dict:
@@ -37,6 +39,27 @@ def test_only_current_confirmed_director_overview_enters_asset_context():
 
     data["episode"]["director_overview"] = "确认后又修改的草稿"
     assert assets._confirmed_director_overview(data) == ("", "")
+
+
+def test_asset_director_constraints_remove_shooting_and_storyboard_sections():
+    overview = """1. 创作核心与主题
+守护伙伴，面向少儿。
+2. 类型、受众与观看体验
+6-10岁男生，明快热血。
+3. 人物与表演原则
+主角机灵，母亲温暖。
+4. 摄影、构图与运镜语法
+快速推拉，停车场追逐，怪兽砸车。
+5. 光线与色彩叙事
+暖色日常、金色能量。
+6. 剪辑与节奏
+连续快切并定格。"""
+    brief = assets._asset_director_constraints(overview)
+    assert "6-10岁男生" in brief
+    assert "母亲温暖" in brief
+    assert "金色能量" in brief
+    assert "停车场追逐" not in brief
+    assert "连续快切" not in brief
 
 
 def test_asset_prompt_provenance_detects_upstream_changes():
@@ -86,7 +109,60 @@ def test_global_visual_images_are_routed_by_asset_type():
         {"card_id": "day", "image_path": "day.png"},
         {"card_id": "character_world", "image_path": "character.png"},
     ]}
-    assert [card["card_id"] for card in assets._global_visual_reference_cards(visual, "character")] == ["character_world"]
-    assert [card["card_id"] for card in assets._global_visual_reference_cards(visual, "location")] == ["world", "day"]
+    assert assets._global_visual_reference_cards(visual, "character") == []
+    assert assets._global_visual_reference_cards(visual, "location") == []
     assert assets._global_visual_reference_cards(visual, "prop") == []
     assert assets._global_visual_reference_cards(visual, "vehicle") == []
+
+
+def test_analysis_repairs_asset_type_field_drift_from_long_batches():
+    result = {"assets": [
+        {"id": "C02", "type": "妈妈", "name": "阿呜妈妈"},
+        {"id": "C03", "type": "炎狮", "name": "炎狮"},
+        {"id": "V02", "type": "妈妈音色", "name": "妈妈 音色", "character_asset_id": "C02"},
+    ]}
+    _repair_analysis_asset_schema(result)
+    assert [item["type"] for item in result["assets"]] == ["character", "character", "sound"]
+    assert result["assets"][2]["sound_kind"] == "voice"
+
+
+def test_explicit_variant_source_is_reparented_to_direct_state():
+    items = [
+        {"id": "C03", "type": "character", "name": "炎狮"},
+        {"id": "C03_beast", "type": "character", "name": "炎狮 机械雄狮形态", "state_name": "机械雄狮形态", "base_asset_id": "C03"},
+        {"id": "C03_mecha", "type": "character", "name": "炎狮 神将形态", "state_name": "神将形态", "base_asset_id": "C03", "notes": "由雄狮形态直立变形成重装人形机甲"},
+    ]
+    _repair_analysis_variant_lineage(items)
+    assert items[2]["base_asset_id"] == "C03_beast"
+    assert items[2]["lineage_repair"] == "explicit_source_state"
+
+
+def test_school_or_battle_context_alone_does_not_force_costume_asset():
+    script = "少年背着书包上学，进入教室。放学后怪兽出现，他变身参加战斗。"
+    data = {
+        "episode": {"director_overview": "完整导演总阐述" * 30, "target_model": "Seedance 2.0"},
+        "analysis": {"estimated_total_duration_sec": 10},
+        "assets": [{"id": "C01", "type": "character", "name": "少年", "status": "none"}],
+        "segments": [{
+            "segment_id": "S01", "order": 1, "duration": 10, "scene": "教室 内 日",
+            "original_script_text": script, "beat_goal": "平静上学转为遭遇危机",
+            "starting_state": "少年正常上学", "ending_beat": "少年准备迎战",
+            "timing_breakdown": {"dialogue_sec": 0, "pause_reaction_sec": 2, "action_sec": 5, "camera_transition_sec": 2, "safety_buffer_sec": 1},
+            "timing_method": "2秒反应、5秒动作和2秒镜头调整", "timing_confidence": "high",
+            "director_description": "", "director_fields": {}, "asset_ids": ["C01"],
+            "forced_split": False, "split_reason": "",
+        }],
+    }
+    errors = preproduction_errors(data, script)
+    assert not any("校服状态" in error or "任务/战斗/训练服状态" in error for error in errors)
+
+
+def test_later_analysis_batches_receive_canonical_asset_registry():
+    registry = _prior_analysis_asset_registry([{"assets": [
+        {"id": "C03", "type": "character", "name": "炎狮", "base_asset_id": "", "state_name": ""},
+        {"id": "V03", "type": "sound", "name": "炎狮 音色", "character_asset_id": "C03"},
+        {"id": "C03_dup", "type": "character", "name": "炎狮 默认状态"},
+    ]}])
+    assert "C03｜character｜炎狮" in registry
+    assert "V03｜sound｜炎狮 音色" in registry
+    assert "C03_dup" not in registry

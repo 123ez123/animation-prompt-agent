@@ -288,6 +288,13 @@ export default function AssetManagementPage() {
   const [batchGenerating, setBatchGenerating] = useState(false);
   const batchTaskStatus = useProjectTaskStatus(pid, ["asset_batch_generate"]);
   const batchRunning = batchGenerating || batchTaskStatus.isRunning;
+  const batchProgressMatch = batchTaskStatus.runningJob?.progress?.match(/(\d+(?:\.\d+)?)\s*\/\s*(\d+(?:\.\d+)?)/);
+  const batchProgressPercent = batchProgressMatch
+    ? Math.min(100, Math.round((Number(batchProgressMatch[1]) / Number(batchProgressMatch[2])) * 100))
+    : 0;
+  const hasUnresolvedAssetFailure = assets.some((asset) =>
+    asset.generation_status === "failed" || Boolean(asset.generation_error)
+  );
   const operationReceipt = usePersistentOperationReceipt(pid, "assets");
 
   const openEditor = (asset: AssetItem) => {
@@ -806,7 +813,7 @@ export default function AssetManagementPage() {
 	        const isReady = asset.status === "ready" && !!asset.path;
 	        const isSoundAsset = asset.type === "sound";
 	        const isGenerating = isAssetGenerating(asset) || !!genLoading[asset.id] || !!voiceLoading[asset.id];
-	        const linkedCharacter = assets.find((a) => a.id === asset.character_asset_id);
+	        const linkedVoiceSubject = assets.find((a) => a.id === asset.character_asset_id);
         const moreItems: MenuProps["items"] = [
           ...(isSoundAsset ? [{
             key: "minimax",
@@ -889,7 +896,7 @@ export default function AssetManagementPage() {
                 </>
               ) : isSoundAsset ? (
                 <>
-                  <span>绑定角色 {asset.character_asset_id || "未绑定"}{linkedCharacter?.name ? ` · ${linkedCharacter.name}` : ""}</span>
+                  <span>绑定发声主体 {asset.character_asset_id || "未绑定"}{linkedVoiceSubject?.name ? ` · ${linkedVoiceSubject.name}` : ""}</span>
                   <br />
                   <span>{asset.voice_profile || asset.notes || "暂无音色描述"}</span>
                   {asset.sample_text && <><br /><span>试音句：{asset.sample_text}</span></>}
@@ -908,11 +915,11 @@ export default function AssetManagementPage() {
               className="asset-card-essential"
               ellipsis={{ tooltip: isStateAsset
                 ? `状态资产 · 基于 ${asset.base_asset_id || "未指定"}${baseAsset?.name ? ` · ${baseAsset.name}` : ""}`
-                : `绑定角色 ${asset.character_asset_id || "未绑定"}${linkedCharacter?.name ? ` · ${linkedCharacter.name}` : ""}` }}
+                : `绑定发声主体 ${asset.character_asset_id || "未绑定"}${linkedVoiceSubject?.name ? ` · ${linkedVoiceSubject.name}` : ""}` }}
             >
               {isStateAsset
                 ? `状态资产 · 基于 ${asset.base_asset_id || "未指定"}${baseAsset?.name ? ` · ${baseAsset.name}` : ""}`
-                : `绑定角色 ${asset.character_asset_id || "未绑定"}${linkedCharacter?.name ? ` · ${linkedCharacter.name}` : ""}`}
+                : `绑定发声主体 ${asset.character_asset_id || "未绑定"}${linkedVoiceSubject?.name ? ` · ${linkedVoiceSubject.name}` : ""}`}
             </Typography.Text>
           ) : null}
 
@@ -1202,7 +1209,7 @@ export default function AssetManagementPage() {
           <div style={{ flex: 1 }}>
             <strong>资产批量生成正在进行</strong>
             <span> · {batchTaskStatus.runningJob?.progress || "离开此页面后仍会继续，返回时会自动恢复进度"}</span>
-            <Progress percent={35} status="active" strokeColor="var(--color-primary)" style={{ marginTop: 6 }} />
+            <Progress percent={batchProgressPercent} status="active" strokeColor="var(--color-primary)" style={{ marginTop: 6 }} />
           </div>
         </div>
       )}
@@ -1214,7 +1221,7 @@ export default function AssetManagementPage() {
         </div>
       )}
 
-      {!batchRunning && batchTaskStatus.latestJob?.status === "failed" && (
+      {!batchRunning && batchTaskStatus.latestJob?.status === "failed" && hasUnresolvedAssetFailure && (
         <div className="status-banner failed" style={{ marginBottom: 16 }}>
           <span>最近一次资产批量生成失败：{batchTaskStatus.latestJob.error || "未知错误"}</span>
         </div>

@@ -45,3 +45,13 @@ def test_prompt_page_only_tracks_prompt_generation_jobs() -> None:
     source = read("frontend/src/pages/PromptGenerationPage.tsx")
 
     assert source.count('activeJob.status === "running" && activeJob.kind === "generate_prompts"') >= 2
+
+
+def test_asset_batch_feedback_uses_real_progress_not_placeholder() -> None:
+    frontend = read("frontend/src/pages/AssetManagementPage.tsx")
+    backend = read("backend/app/routers/assets.py")
+
+    assert "batchProgressPercent" in frontend
+    assert '<Progress percent={35}' not in frontend
+    assert "asyncio.as_completed" in backend
+    assert 'progress=completed' in backend

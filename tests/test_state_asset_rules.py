@@ -11,6 +11,7 @@ from backend.app.routers.ai import (
     _ensure_context_state_assets,
     _enforce_segment_duration_limit,
     _normalize_state_asset_bases,
+    _repair_segment_character_and_voice_refs,
 )
 from backend.app.routers.assets import (
     _normalize_voice_preview_text,
@@ -19,6 +20,7 @@ from backend.app.routers.assets import (
     upload_asset_file,
 )
 from backend.app.routers.storyboard import _build_video_content
+from backend.app.routers.storyboard import _trim_mp3_bytes
 from backend.app.services.asset_library import normalize_asset_name
 from backend.app.services.ai_clients import ArkVideoClient, MiniMaxVoiceDesignClient
 from backend.app.services.storage import asset_disk_path
@@ -68,6 +70,37 @@ def test_cumulative_state_chain_preserves_direct_parent() -> None:
     _normalize_state_asset_bases(assets)
 
     assert assets[2]["base_asset_id"] == "C01_wet"
+
+
+def test_segment_repairs_missing_speaker_character_and_voice_refs() -> None:
+    assets = [
+        {"id": "C01", "type": "character", "name": "阿呜"},
+        {"id": "C02", "type": "character", "name": "阿呜妈妈"},
+        {"id": "C04", "type": "character", "name": "大彪"},
+        {"id": "V04", "type": "sound", "name": "大彪 音色", "character_asset_id": "C04"},
+    ]
+    segments = [{
+        "segment_id": "S12",
+        "original_script_text": "阿呜妈妈站在门口。大彪：阿呜，你别跑！",
+        "asset_ids": ["C01", "C02"],
+    }]
+
+    _repair_segment_character_and_voice_refs(assets, segments)
+
+    assert segments[0]["asset_ids"] == ["C01", "C02", "C04", "V04"]
+    assert segments[0]["asset_refs_repaired"] is True
+
+
+def test_segment_does_not_add_voice_for_silent_background_character() -> None:
+    assets = [
+        {"id": "C04", "type": "character", "name": "大彪"},
+        {"id": "V04", "type": "sound", "name": "大彪 音色", "character_asset_id": "C04"},
+    ]
+    segments = [{"original_script_text": "远处的大彪默默看着。", "asset_ids": []}]
+
+    _repair_segment_character_and_voice_refs(assets, segments)
+
+    assert segments[0]["asset_ids"] == []
 
 
 def test_script_analysis_prompt_is_style_neutral_and_uses_legal_example_duration() -> None:
@@ -371,6 +404,28 @@ def test_video_content_keeps_voice_contract_when_prompt_is_long() -> None:
     assert "@Audio1=「泰伦」；@Audio2=「卡博士」" in prompt
     assert len(prompt) == 4000
     assert stats["prompt_truncated_chars"] > 0
+
+
+def test_trimmed_mp3_drops_stale_id3_duration_metadata() -> None:
+    # Minimal ID3v2 header whose payload represents stale duration metadata,
+    # followed by two valid MPEG-1 Layer III frames (128kbps / 44.1kHz).
+    stale_tag = b"TLEN\x00\x00\x00\x06\x00\x0022464"
+    size = len(stale_tag)
+    id3 = b"ID3\x04\x00\x00" + bytes([
+        (size >> 21) & 0x7F,
+        (size >> 14) & 0x7F,
+        (size >> 7) & 0x7F,
+        size & 0x7F,
+    ]) + stale_tag
+    header = bytes.fromhex("fffb9000")
+    frame = header + bytes(417 - len(header))
+
+    clipped, source_seconds, sent_seconds = _trim_mp3_bytes(id3 + frame * 2, 1.0)
+
+    assert clipped.startswith(header)
+    assert not clipped.startswith(b"ID3")
+    assert source_seconds > 0
+    assert sent_seconds == source_seconds
 
 
 def test_ark_video_client_extracts_nested_video_url_and_status() -> None:

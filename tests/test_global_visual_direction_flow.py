@@ -193,13 +193,12 @@ async def test_full_global_visual_to_asset_flow(tmp_path, monkeypatch):
     assert deleted_master["final_version_id"] == ""
     assert gvd.published_visual_direction(db, pid) == snapshot
 
-    # 6. 资产生成读取发布提示词和参考图，并走图生图链路。
+    # 6. 资产生成继承发布视觉规范文本，但不把定调图当身份参考图。
     monkeypatch.setattr("backend.app.services.ai_clients.image_gen_client", fake_images)
     monkeypatch.setattr("backend.app.routers.ai._asset_to_data_uri", lambda project_id, asset: "data:image/jpeg;base64,ZmFrZQ==" if asset.get("path") else None)
     await _generate_asset_image_now(pid, "C01", {"prompt": "角色三视图"}, db)
     asset_call = fake_images.calls[-1]
-    assert asset_call[0] == "image"
-    assert asset_call[1]["image_urls"] == ["data:image/jpeg;base64,ZmFrZQ=="]
+    assert asset_call[0] == "text"
     assert "已发布的全局视觉母版约束" in asset_call[1]["prompt"]
     assert "客户修改后的电影级统一风格" in asset_call[1]["prompt"]
     assert PROJECT_STYLE_MARKER in asset_call[1]["prompt"]

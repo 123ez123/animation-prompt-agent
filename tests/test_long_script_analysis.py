@@ -12,11 +12,13 @@ from backend.app.routers.ai import (
     ANALYSIS_BATCH_CHAR_LIMIT,
     ANALYSIS_LONG_SCRIPT_THRESHOLD,
     DIRECTOR_OVERVIEW_REQUIRED_HEADINGS,
+    _extract_progress,
     _merge_analysis_batches,
+    _repair_analysis_timing_methods,
     _restore_batch_original_text,
     _split_script_for_analysis,
 )
-from backend.app.validators import partition_analysis_validation_errors
+from backend.app.validators import partition_analysis_validation_errors, validate_assets
 
 
 def test_script_over_3000_chars_is_split_without_changing_text() -> None:
@@ -34,6 +36,52 @@ def test_script_at_3000_chars_keeps_single_batch() -> None:
     script = "字" * ANALYSIS_LONG_SCRIPT_THRESHOLD
 
     assert _split_script_for_analysis(script) == [script]
+
+
+def test_voice_can_bind_to_a_speaking_prop_or_vehicle() -> None:
+    for owner_type in ("prop", "vehicle"):
+        data = {
+            "assets": [
+                {"id": "P01", "type": owner_type, "name": "会说话的伙伴", "status": "none"},
+                {
+                    "id": "V01",
+                    "type": "sound",
+                    "name": "伙伴音色",
+                    "status": "none",
+                    "sound_kind": "voice",
+                    "character_asset_id": "P01",
+                },
+            ],
+            "segments": [],
+        }
+        errors: list[str] = []
+        validate_assets(data, errors)
+        assert not any("character_asset_id" in error for error in errors)
+
+
+def test_timing_method_is_repaired_from_valid_structured_breakdown() -> None:
+    result = {"segments": [{
+        "segment_id": "S20",
+        "timing_breakdown": {
+            "dialogue_sec": 2,
+            "pause_reaction_sec": 1,
+            "action_sec": 4,
+            "camera_transition_sec": 2,
+            "safety_buffer_sec": 1,
+        },
+        "timing_method": "按本段节奏安排十秒",
+    }]}
+    _repair_analysis_timing_methods(result)
+    segment = result["segments"][0]
+    assert segment["timing_method_repaired"] is True
+    assert "2秒对白与口型" in segment["timing_method"]
+    assert "4秒动作完成" in segment["timing_method"]
+    assert "2秒镜头转场" in segment["timing_method"]
+
+
+def test_job_list_exposes_numeric_background_progress() -> None:
+    assert _extract_progress({"stage": "generating", "progress": 7, "total": 20}) == "已完成 7/20"
+    assert _extract_progress({"progress": 7, "total": 20, "message": "已完成 7/20 项资产"}) == "已完成 7/20 项资产"
 
 
 def test_batch_merge_deduplicates_assets_and_rewrites_ids() -> None:

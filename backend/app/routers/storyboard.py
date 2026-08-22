@@ -7,6 +7,7 @@ import json
 import re
 import secrets
 import shutil
+import subprocess
 import tempfile
 import threading
 import time
@@ -37,7 +38,10 @@ VIDEO_REFERENCE_JPEG_QUALITY = 92
 # Keep a margin below the provider's undocumented HTTP body ceiling. We reject
 # visibly rather than silently dropping a character or scene reference.
 VIDEO_REQUEST_SAFE_BYTES = 18 * 1024 * 1024
-VIDEO_REFERENCE_AUDIO_SAFE_SECONDS = 15.0
+# Seedance documents a 15.2s combined reference-audio limit.  Keep enough
+# room for MP3 encoder delay/padding on every clip; the provider measures the
+# decoded container duration, which can be slightly longer than frame math.
+VIDEO_REFERENCE_AUDIO_SAFE_SECONDS = 14.0
 # 批量构图图不能把几十个任务同时推给上游。这个限制覆盖所有批次，避免多个
 # 浏览器页面同时点击“批量生成”时又形成一次突发流量。
 _batch_render_semaphore = asyncio.Semaphore(3)
@@ -1049,7 +1053,12 @@ def _trim_mp3_bytes(raw: bytes, max_seconds: float) -> tuple[bytes, float, float
     if raw.startswith(b"ID3") and len(raw) >= 10:
         size = ((raw[6] & 0x7F) << 21) | ((raw[7] & 0x7F) << 14) | ((raw[8] & 0x7F) << 7) | (raw[9] & 0x7F)
         start = min(len(raw), 10 + size)
-    prefix = raw[:start]
+    # Do not copy the original ID3 block into a clipped stream.  Voice files
+    # may carry a TLEN tag for the *untrimmed* preview; some providers trust
+    # that metadata and reject an otherwise valid 5s frame sequence as the
+    # original 7-8s clip.  Bare complete MP3 frames are valid and make the
+    # submitted duration authoritative.
+    prefix = b""
     frames: list[bytes] = []
     offset = start
     total_duration = 0.0
@@ -1104,6 +1113,39 @@ def _trim_wav_bytes(raw: bytes, max_seconds: float) -> tuple[bytes, float, float
     return output.getvalue(), total_frames / rate, keep_frames / rate
 
 
+def _transcode_reference_audio(full: Path, max_seconds: float) -> tuple[bytes | None, float]:
+    """Return metadata-free mono WAV with an exact decoded-duration ceiling.
+
+    Cutting MP3 frames is not sufficient because the first Xing/VBR frame can
+    still advertise the original file duration.  Seedance reads that metadata
+    and rejects a clipped stream even when its audio frames are below 15.2s.
+    Re-encoding the short audition sample removes both ID3 and Xing metadata.
+    """
+    ffmpeg = shutil.which("ffmpeg")
+    if not ffmpeg:
+        return None, 0.0
+    try:
+        result = subprocess.run(
+            [
+                ffmpeg, "-hide_banner", "-loglevel", "error", "-i", str(full),
+                "-t", f"{max_seconds:.3f}", "-ac", "1", "-ar", "16000",
+                "-c:a", "pcm_s16le", "-f", "wav", "pipe:1",
+            ],
+            check=True,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            timeout=30,
+        )
+        encoded = result.stdout
+        # WAV streamed to stdout uses an open-ended RIFF data-size sentinel;
+        # Python's wave reader interprets that as billions of frames.  The
+        # ffmpeg `-t` ceiling is authoritative here and the caller already
+        # knows the decoded source duration.
+        return encoded, max_seconds
+    except (OSError, subprocess.SubprocessError, wave.Error):
+        return None, 0.0
+
+
 def _video_reference_audio_to_data_uri(pid: str, url: str, max_seconds: float) -> tuple[str | None, dict]:
     """Trim local MP3/WAV references in memory so the provider's 15.2s total limit is respected."""
     stats = {"source_seconds": 0.0, "sent_seconds": 0.0, "trimmed": False}
@@ -1113,6 +1155,7 @@ def _video_reference_audio_to_data_uri(pid: str, url: str, max_seconds: float) -
         return _local_file_to_data_uri(pid, url), stats
     raw = full.read_bytes()
     suffix = full.suffix.lower()
+    output_suffix = suffix
     try:
         if suffix == ".mp3":
             encoded, source_seconds, sent_seconds = _trim_mp3_bytes(raw, max_seconds)
@@ -1122,12 +1165,20 @@ def _video_reference_audio_to_data_uri(pid: str, url: str, max_seconds: float) -
             encoded, source_seconds, sent_seconds = raw, 0.0, 0.0
     except (OSError, ValueError, wave.Error):
         encoded, source_seconds, sent_seconds = raw, 0.0, 0.0
+    # Prefer a decoded-duration-authoritative WAV whenever ffmpeg is available.
+    # The frame parser above remains a compatibility fallback and provides the
+    # original-duration statistic used by the UI.
+    transcoded, transcoded_seconds = _transcode_reference_audio(full, max_seconds)
+    if transcoded:
+        encoded = transcoded
+        sent_seconds = min(transcoded_seconds, source_seconds) if source_seconds else transcoded_seconds
+        output_suffix = ".wav"
     stats.update({
         "source_seconds": round(source_seconds, 3),
         "sent_seconds": round(sent_seconds, 3),
         "trimmed": bool(source_seconds and sent_seconds and sent_seconds + 0.01 < source_seconds),
     })
-    mime = _MIME_MAP.get(suffix, "application/octet-stream")
+    mime = _MIME_MAP.get(output_suffix, "application/octet-stream")
     return f"data:{mime};base64,{base64.b64encode(encoded).decode()}", stats
 
 

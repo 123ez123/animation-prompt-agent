@@ -220,6 +220,205 @@ def _analysis_asset_key(asset: dict, base_id: str = "") -> tuple[str, str, str, 
     return asset_type, name, state, base_id
 
 
+def _repair_analysis_asset_schema(result: dict) -> None:
+    """修复模型把 name 写进 type 等可确定的字段漂移，避免整批长剧本被污染。"""
+    allowed = {"character", "location", "prop", "vehicle", "sound"}
+    for asset in result.get("assets", []):
+        asset_id = str(asset.get("id") or "").strip()
+        current_type = str(asset.get("type") or "").strip().lower()
+        if current_type not in allowed:
+            prefix = asset_id[:1].upper()
+            if prefix == "C":
+                current_type = "character"
+            elif prefix == "L":
+                current_type = "location"
+            elif prefix == "P":
+                current_type = "prop"
+            elif prefix == "V":
+                voice_text = " ".join(str(asset.get(key) or "") for key in ("name", "notes", "sound_kind", "character_asset_id"))
+                current_type = "sound" if re.search(r"音色|声音|声线|voice", voice_text, re.I) else "vehicle"
+            else:
+                # 无法可靠判断时保留原值，让后续校验明确阻断，不做危险猜测。
+                continue
+            asset["type"] = current_type
+            asset["schema_repair"] = "type_inferred_from_id_and_fields"
+        if current_type == "sound":
+            asset["sound_kind"] = "voice"
+        asset.setdefault("status", "")
+        asset.setdefault("path", "")
+
+
+def _repair_analysis_variant_lineage(assets: list[dict]) -> None:
+    """Re-parent explicit transformations to their direct source state.
+
+    A model often attaches every state to the mother card even when it writes
+    "由雄狮形态重组为人形机甲".  That loses the already established geometry
+    in image-to-image generation.  Only repair an explicit textual source that
+    uniquely matches a sibling state; ambiguous cases remain untouched.
+    """
+    by_id = {str(item.get("id") or ""): item for item in assets if item.get("id")}
+
+    def root_id(item: dict) -> str:
+        cursor = str(item.get("base_asset_id") or "")
+        seen: set[str] = set()
+        while cursor and cursor not in seen:
+            seen.add(cursor)
+            parent = by_id.get(cursor)
+            if not parent or not parent.get("base_asset_id"):
+                return cursor
+            cursor = str(parent.get("base_asset_id") or "")
+        return cursor
+
+    for item in assets:
+        if not item.get("base_asset_id"):
+            continue
+        text = " ".join(str(item.get(key) or "") for key in ("state_changes", "notes"))
+        sources = re.findall(r"由([^，。；;]{2,18}?)(?:重组|变形|转化|变化|直立|展开|切换|进入)", text)
+        if not sources:
+            continue
+        root = root_id(item)
+        matches: list[dict] = []
+        for candidate in assets:
+            if candidate is item or not candidate.get("base_asset_id") or root_id(candidate) != root:
+                continue
+            candidate_text = re.sub(r"[\s·_-]|机械|形态|状态|模式", "", " ".join([
+                str(candidate.get("name") or ""), str(candidate.get("state_name") or "")
+            ]))
+            if any(
+                len(source_key) >= 2 and source_key in candidate_text
+                for source in sources
+                for source_key in [re.sub(r"[\s·_-]|机械|形态|状态|模式", "", source)]
+            ):
+                matches.append(candidate)
+        if len(matches) == 1:
+            item["base_asset_id"] = str(matches[0].get("id"))
+            item["lineage_repair"] = "explicit_source_state"
+
+
+def _repair_analysis_timing_methods(result: dict) -> None:
+    """用结构化时长拆解补齐模型偶发遗漏的文字依据。
+
+    timing_breakdown 才是可计算的真值；当模型已经给出五项合法秒数，却在
+    timing_method 少写“反应/镜头”等类别时，不应让整部长剧本在末端失败。
+    """
+    evidence_re = re.compile(r"对白|台词|反应|停顿|动作|镜头|转场|口型|眼神|运镜|读图")
+    for segment in result.get("segments", []):
+        timing = segment.get("timing_breakdown")
+        if not isinstance(timing, dict):
+            continue
+        values: dict[str, float] = {}
+        valid = True
+        for key in ("dialogue_sec", "pause_reaction_sec", "action_sec", "camera_transition_sec", "safety_buffer_sec"):
+            try:
+                value = float(timing.get(key))
+            except (TypeError, ValueError):
+                valid = False
+                break
+            if value < 0:
+                valid = False
+                break
+            values[key] = value
+        if not valid:
+            continue
+        method = str(segment.get("timing_method") or "").strip()
+        if len(method) >= 12 and len(evidence_re.findall(method)) >= 2:
+            continue
+        segment["timing_method"] = (
+            f"{values['dialogue_sec']:g}秒对白与口型，"
+            f"{values['pause_reaction_sec']:g}秒停顿反应，"
+            f"{values['action_sec']:g}秒动作完成，"
+            f"{values['camera_transition_sec']:g}秒镜头转场，"
+            f"{values['safety_buffer_sec']:g}秒表演安全余量"
+        )
+        segment["timing_method_repaired"] = True
+
+
+def _repair_segment_character_and_voice_refs(assets: list[dict], segments: list[dict]) -> None:
+    """Restore character/voice bindings that a batched analysis omitted.
+
+    Long-script batches occasionally describe a speaker correctly in the
+    original segment but forget to repeat that character in ``asset_ids``.
+    Later prompt generation can still write the dialogue name, leaving an
+    ``@AudioN`` token with no uploaded sample.  The script text and the asset
+    registry are deterministic, so repair only unambiguous name matches.
+    Existing state variants win over their mother card.
+    """
+    by_id = {str(item.get("id") or ""): item for item in assets if item.get("id")}
+    roots: list[dict] = [
+        item for item in assets
+        if item.get("type") in {"character", "vehicle", "prop"}
+        and not item.get("base_asset_id")
+        and len(normalize_asset_name(str(item.get("name") or ""))) >= 2
+    ]
+    voice_by_entity: dict[str, list[str]] = {}
+    for item in assets:
+        if item.get("type") != "sound":
+            continue
+        owner = str(item.get("character_asset_id") or "")
+        if owner:
+            voice_by_entity.setdefault(owner, []).append(str(item.get("id") or ""))
+
+    def root_of(asset_id: str) -> str:
+        cursor = asset_id
+        seen: set[str] = set()
+        while cursor and cursor not in seen:
+            seen.add(cursor)
+            parent = by_id.get(cursor)
+            base = str((parent or {}).get("base_asset_id") or "")
+            if not base:
+                return cursor
+            cursor = base
+        return asset_id
+
+    named_roots = [
+        (str(item.get("name") or "").strip(), str(item.get("id") or ""))
+        for item in roots
+    ]
+    for segment in segments:
+        text = "\n".join(str(segment.get(key) or "") for key in (
+            "original_script_text", "source_anchor", "beat_goal", "director_description"
+        ))
+        speakers: set[str] = set()
+        for name, asset_id in named_roots:
+            if re.search(rf"{re.escape(name)}\s*[：:]", text):
+                speakers.add(asset_id)
+
+        ids = [str(value) for value in segment.get("asset_ids", []) if str(value)]
+        existing_roots = {root_of(asset_id) for asset_id in ids if asset_id in by_id}
+        for root_id in speakers:
+            if root_id not in existing_roots:
+                ids.append(root_id)
+                existing_roots.add(root_id)
+                segment["asset_refs_repaired"] = True
+            for voice_id in voice_by_entity.get(root_id, []):
+                if voice_id and voice_id not in ids:
+                    ids.append(voice_id)
+                    segment["asset_refs_repaired"] = True
+        segment["asset_ids"] = list(dict.fromkeys(ids))
+
+
+def _prior_analysis_asset_registry(results: list[dict], limit: int = 7000) -> str:
+    """给后续批次提供已识别资产注册表，防止同一实体因分批而重复建卡。"""
+    rows: list[str] = []
+    seen: set[tuple[str, str, str]] = set()
+    for result in results:
+        for asset in result.get("assets", []):
+            key = (
+                str(asset.get("type") or ""),
+                normalize_asset_name(str(asset.get("name") or "")),
+                re.sub(r"\s+", "", str(asset.get("state_name") or "").lower()),
+            )
+            if not key[1] or key in seen:
+                continue
+            seen.add(key)
+            rows.append(
+                f"- {asset.get('id', '')}｜{asset.get('type', '')}｜{asset.get('name', '')}｜"
+                f"base={asset.get('base_asset_id', '')}｜state={asset.get('state_name', '')}｜"
+                f"voice_of={asset.get('character_asset_id', '')}"
+            )
+    return "\n".join(rows)[:limit]
+
+
 def _merge_analysis_batches(results: list[dict], original_script: str) -> dict:
     """合并分批结果，去重资产、消除批次内 ID 撞号并统一分段顺序。"""
     assets: list[dict] = []
@@ -1916,6 +2115,10 @@ def _extract_progress(result: dict | None) -> str | None:
     """从 job.result 里提取一行可读的进度摘要，避免把完整 result 塞进列表。"""
     if not result:
         return None
+    progress, total = result.get("progress"), result.get("total")
+    if isinstance(progress, (int, float)) and isinstance(total, (int, float)) and total > 0:
+        message = str(result.get("message") or "").strip()
+        return message or f"已完成 {progress:g}/{total:g}"
     message = result.get("message")
     if message:
         return str(message)
@@ -1996,6 +2199,30 @@ def cancel_job(job_id: str, db: Session = Depends(get_db), user: User = Depends(
         result = {}
     result.update({"stage": "canceled", "message": "用户已取消任务"})
     job.result = json.dumps(result, ensure_ascii=False)
+    # Persistent button/card feedback is stored on the episode document. Clear
+    # only fields owned by this job, otherwise a canceled task leaves cards in
+    # "generating" forever and a later batch will appear stuck after navigation.
+    if job.kind in {"asset_batch_generate", "asset_image_generate", "asset_voice_generate"}:
+        document = db.query(Document).filter_by(project_id=job.project_id, kind="episode").first()
+        if document:
+            try:
+                episode_data = json.loads(document.data or "{}")
+            except (TypeError, json.JSONDecodeError):
+                episode_data = {}
+            changed = False
+            for asset in episode_data.get("assets", []):
+                if asset.get("renderJobId") != job.id:
+                    continue
+                asset.update({
+                    "generation_status": "ready" if asset.get("path") else "idle",
+                    "generation_error": "",
+                    "renderJobId": "",
+                })
+                changed = True
+            if changed:
+                document.data = json.dumps(episode_data, ensure_ascii=False)
+                document.version = int(document.version or 0) + 1
+                document.updated_at = datetime.now().isoformat(timespec="seconds")
     add_operation_log(
         db,
         project_id=job.project_id,
@@ -2071,7 +2298,7 @@ async def _run_analysis(pid: str, job_id: str, script_text: str):
 - 资产类型仅限 character/location/prop/vehicle/sound；基础视觉资产先列普通/干净/默认状态
 - 角色资产的 notes 必须从剧本提炼「身份 / 职业 / 性格 / 爱好 / 习惯」，并给出 1 个故事驱动的可见记忆点锚点（如房东→腰间一串钥匙、游戏宅→随身耳机/掌机、急性子粗心→两只袜子颜色不一样）；禁止写「默认状态描述」式的大众脸概括
 - 场景资产的 notes 必须写明「谁住在这里 / 谁在这里活动」，并给出至少 1 处符合其身份与爱好的生活痕迹（如游戏宅房间→主机手柄/手办/游戏海报、房东→玄关挂满钥匙）；禁止通用漂亮场景
-- 角色只要有对白、旁白、哭笑、喊叫、呼吸声或其他可听表演，就必须为该角色新增角色音色资产：type=sound、sound_kind=voice、character_asset_id=对应角色ID、voice_profile=年龄感/音色质地/语速/情绪尺度/口音或语言特征、sample_text=可用于试音的一句短对白；id 建议 V01、V02
+- 人物、会说话的载具或具备角色性的道具，只要有对白、旁白、哭笑、喊叫、呼吸声或其他可听表演，就必须新增音色资产：type=sound、sound_kind=voice、character_asset_id=对应发声主体ID（允许 character、vehicle、prop）、voice_profile=年龄感/音色质地/语速/情绪尺度/口音或语言特征、sample_text=可用于试音的一句短对白；同一主体的所有形态共用同一个音色资产；id 建议 V01、V02
 - 含对白的分段 asset_ids 必须同时引用可见角色资产和对应角色音色资产，例如 C01 与 V01；没有对白但有明显呼吸/哭笑/喊叫时也引用音色资产
 - 同一角色、地点、道具或载具出现任何会影响画面的可见状态变化时，必须新增状态资产，而不是把多个状态混在同一个资产 notes 里；角色状态包括湿身、服装破损、轻微擦痕、换装、病号服、泳衣、校服、睡衣、制服、战斗服、礼服、防护服、职业装、囚服、妆容/发型变化、年龄阶段变化、表面磨损；场景/道具状态包括修复、破损、发光、雨夜场景、火灾场景、被破坏道具。涉及受伤/划伤时，资产 notes 和 state_changes 必须写成“服装破损、轻微擦痕、疲惫姿态”，禁止写血迹、伤口、流血或暴力过程细节
 - 状态识别必须根据剧本文字里的可见结果推导：如果剧本写住院/手术/病房且角色会入镜，需拆“病号服/住院状态”；写游泳/泳池/泳馆/海边下水/潜水，需拆“泳衣/湿身状态”；“地下水、积水、水位、水雾、雨水、洪水”只能作为环境状态，不得误判为角色游泳/下水状态；写上学/训练/比赛/婚礼/执行任务等，需判断校服、训练服、比赛服、礼服、制服或防护服是否成为当前可见状态
@@ -2101,8 +2328,23 @@ async def _run_analysis(pid: str, job_id: str, script_text: str):
                 }, ensure_ascii=False)
                 db.commit()
 
+            prior_registry = _prior_analysis_asset_registry(batch_results)
+            cross_batch_rules = ""
+            if prior_registry:
+                cross_batch_rules = f"""
+
+## 前序批次已登记资产（跨批唯一注册表）
+{prior_registry}
+
+跨批硬规则：
+- 当前批再次出现同一人物、地点、道具、载具或音色时，直接在 segment.asset_ids 使用注册表中的原 ID；不要再输出一张同义新资产卡。
+- 同一角色的迷你形态、兽形、超人形态、机甲/神将形态、换装、战后或损坏形态必须输出为 state_variant，并用 base_asset_id 指向注册表中的对应身份或明确直接父状态；不得建立第二个母体。
+- 同一角色跨形态共用同一个角色音色 ID；只有剧本明确说明声线发生本质变化时才新增状态音色。
+- 同一地点仅因时间、天气、破坏或战斗阶段变化时建立地点状态资产；名称轻微变化不得另建新地点母体。
+"""
+            batch_system_prompt = system_prompt + cross_batch_rules
             messages = [
-                {"role": "system", "content": system_prompt},
+                {"role": "system", "content": batch_system_prompt},
                 {"role": "user", "content": batch_text},
             ]
             last_error: Exception | None = None
@@ -2110,11 +2352,13 @@ async def _run_analysis(pid: str, job_id: str, script_text: str):
                 try:
                     if attempt:
                         messages = [
-                            {"role": "system", "content": system_prompt + "\n这是纠错重试：只返回完整合法 JSON，绝不复制完整原文或完整对白；每段只给 source_anchor 短锚点。"},
+                            {"role": "system", "content": batch_system_prompt + "\n这是纠错重试：只返回完整合法 JSON，绝不复制完整原文或完整对白；每段只给 source_anchor 短锚点。"},
                             {"role": "user", "content": batch_text},
                         ]
                     result_text = await llm_client.chat(messages, max_tokens=16384, reasoning_effort="low")
                     batch_parsed = _clean_analysis_json(result_text)
+                    _repair_analysis_asset_schema(batch_parsed)
+                    _repair_analysis_timing_methods(batch_parsed)
                     # 无论模型是否使用新协议，完整原文都由本地输入回填，永不信任
                     # 模型“转抄”的长文本。这既避免 JSON 转义失败，也确保原文零丢失。
                     _restore_batch_original_text(batch_parsed, batch_text)
@@ -2160,6 +2404,8 @@ async def _run_analysis(pid: str, job_id: str, script_text: str):
             reusable_assets,
             series_id,
         )
+        _repair_analysis_variant_lineage(merged_assets)
+        _repair_segment_character_and_voice_refs(merged_assets, parsed.get("segments", []))
         _normalize_segment_state_asset_refs(merged_assets, parsed.get("segments", []))
         total_duration = sum(s.get("duration", 0) for s in parsed.get("segments", []))
         validation_payload = {

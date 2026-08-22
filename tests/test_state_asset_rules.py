@@ -39,8 +39,11 @@ def test_state_rules_include_costume_and_mother_image_terms() -> None:
         assert term in ai_source
         assert term in skill_text
 
-    assert "主资产母图" in ai_source
-    assert "禁止状态套状态" in ai_source
+    assert "状态资产默认从角色/场景/道具的主资产母图派生" in ai_source
+    assert "必须引用直接父状态" in ai_source
+    assert "C01_race_dirty" in ai_source
+    assert "禁止循环引用，状态链最多 3 层" in ai_source
+    assert "所有状态资产都必须从主资产母图分叉派生，禁止状态套状态" not in ai_source
     assert "主资产母图" in asset_source
     assert "不得使用任何其他状态变体作为参考" in asset_source
     assert "保守运动训练服" in asset_source
@@ -66,6 +69,15 @@ def test_cumulative_state_chain_preserves_direct_parent() -> None:
     assert assets[2]["base_asset_id"] == "C01_wet"
 
 
+def test_script_analysis_prompt_is_style_neutral_and_uses_legal_example_duration() -> None:
+    ai_source = (ROOT / "backend/app/routers/ai.py").read_text("utf-8")
+
+    assert "你是专业动画剧本分析师与前期拆分规划师" in ai_source
+    assert "你是专业3D动画导演" not in ai_source
+    assert '\"duration\":10' in ai_source
+    assert '\"duration\":30' not in ai_source
+
+
 def test_context_state_asset_is_created_for_hospital_clothes() -> None:
     parsed = {
         "assets": [
@@ -88,6 +100,39 @@ def test_context_state_asset_is_created_for_hospital_clothes() -> None:
     assert state["state_variant"] is True
     assert "病号服" in state["state_name"]
     assert parsed["segments"][0]["asset_ids"] == ["C01_hospital", "V01"]
+
+
+def test_segment_state_reference_replaces_its_base_and_keeps_other_assets() -> None:
+    from backend.app.routers.ai import _normalize_segment_state_asset_refs
+
+    assets = [
+        {"id": "C01", "type": "character", "name": "乐乐"},
+        {"id": "C01_race", "type": "character", "name": "乐乐 赛车服", "base_asset_id": "C01"},
+        {"id": "C01_race_dirty", "type": "character", "name": "乐乐 赛后状态", "base_asset_id": "C01_race"},
+        {"id": "C02", "type": "character", "name": "朵朵"},
+        {"id": "V01", "type": "sound", "name": "乐乐音色", "character_asset_id": "C01"},
+        {"id": "L01", "type": "location", "name": "赛车场"},
+    ]
+    segments = [{"segment_id": "S01", "asset_ids": ["C01", "C01_race", "C01_race_dirty", "C02", "V01", "L01"]}]
+
+    _normalize_segment_state_asset_refs(assets, segments)
+
+    assert segments[0]["asset_ids"] == ["C01_race_dirty", "C02", "V01", "L01"]
+
+
+def test_segment_state_reference_does_not_collapse_sibling_states() -> None:
+    from backend.app.routers.ai import _normalize_segment_state_asset_refs
+
+    assets = [
+        {"id": "C01", "type": "character", "name": "乐乐"},
+        {"id": "C01_wet", "type": "character", "name": "乐乐 湿身", "base_asset_id": "C01"},
+        {"id": "C01_dirty", "type": "character", "name": "乐乐 污损", "base_asset_id": "C01"},
+    ]
+    segments = [{"segment_id": "S01", "asset_ids": ["C01", "C01_wet", "C01_dirty"]}]
+
+    _normalize_segment_state_asset_refs(assets, segments)
+
+    assert segments[0]["asset_ids"] == ["C01_wet", "C01_dirty"]
 
 
 def test_overlong_seedance_segment_is_split_on_natural_boundaries() -> None:

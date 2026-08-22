@@ -11,9 +11,17 @@ def test_directing_skill_is_optional_and_main_skill_stays_first(monkeypatch, tmp
 
     assert settings_router.compose_prompt_skill(base_skill) == base_skill
 
-    combined = settings_router.compose_prompt_skill(base_skill, "kinetic-pursuit")
+    combined = settings_router.compose_prompt_skill(base_skill, "kids-3d-animation-director")
     assert combined.startswith(base_skill)
-    assert "# 动感追踪调度" in combined
+    assert "# 少儿 3D 动画导演 Skill" in combined
+    assert "原因—行动—结果" in combined
+    assert "预备—主动作—结果—恢复" in combined
+    assert "短促快速推近" in combined
+    assert "快速拉远/后撤" in combined
+    assert "倾听、思考和反应" in combined
+    assert "禁止无目的乱瞟或长时间死鱼眼" in combined
+    assert "情绪和疲劳具有惯性" in combined
+    assert "同一分段原则上最多使用一次" in combined
     assert "可选导演方法（次级规则）" in combined
     assert "一律以主 Seedance Skill 和剧情事实为准" in combined
 

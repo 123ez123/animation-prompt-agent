@@ -49,6 +49,15 @@ ASSET_FOLDERS = {
 ALLOWED_IMAGE_EXTENSIONS = {".png", ".jpg", ".jpeg", ".webp"}
 ALLOWED_AUDIO_EXTENSIONS = {".mp3", ".wav", ".m4a", ".aac", ".ogg", ".flac"}
 
+# 剧本分析刚完成时，资产尚未进入用户制图/上传阶段，因此“未提供参考图”
+# 属于后续制作提醒，不能让分析任务失败。未使用资产和总阐述偏短也允许用户
+# 进入页面复核；其余结构、原文、时长和引用问题会污染下游，必须阻断保存。
+ANALYSIS_WARNING_MARKERS = (
+    "尚未提供参考图或明确标记为「无资产」",
+    "未被任何分段引用；若仅为整集资料请设置 episode_level=true",
+    "整集导演总阐述过短",
+)
+
 
 def normalize_text(value: object) -> str:
     return re.sub(r"\s+", "", str(value or "")).lower()
@@ -59,6 +68,16 @@ def as_number(value: object) -> float | None:
         return float(value)
     except (TypeError, ValueError):
         return None
+
+
+def partition_analysis_validation_errors(errors: list[str]) -> tuple[list[str], list[str]]:
+    """将分析结果校验分为阻断错误和允许用户复核的制作提醒。"""
+    blocking: list[str] = []
+    warnings: list[str] = []
+    for error in errors:
+        target = warnings if any(marker in error for marker in ANALYSIS_WARNING_MARKERS) else blocking
+        target.append(error)
+    return blocking, warnings
 
 
 def compose_director_description(fields: dict) -> str:
@@ -261,7 +280,7 @@ def validate_directing(segment: dict, sid: str, errors: list[str]) -> None:
                 errors.append(f"{sid} director_fields.{key} 必须控制在 100 字以内")
         if str(fields.get("performance_scale", "")).strip() and not re.search(r"夸张|克制", str(fields["performance_scale"])):
             errors.append(f"{sid} performance_scale 必须明确写「夸张」或「克制」")
-        if str(fields.get("camera_must_show", "")).strip() and not re.search(r"镜头|特写|近景|中景|全景|远景|俯拍|仰拍|跟拍|推镜|拉镜|固定|手持", str(fields["camera_must_show"])):
+        if str(fields.get("camera_must_show", "")).strip() and not re.search(r"镜头|特写|近景|中景|全景|远景|俯拍|仰拍|跟拍|推镜|拉镜|固定|手持|机位|对切|横移|平移|摇摄|升降|环绕|航拍|广角", str(fields["camera_must_show"])):
             errors.append(f"{sid} camera_must_show 必须明确至少一个必拍镜头或景别")
 
 

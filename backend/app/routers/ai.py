@@ -41,6 +41,20 @@ router = APIRouter(prefix="/api", tags=["ai"])
 
 ANALYSIS_LONG_SCRIPT_THRESHOLD = 3000
 ANALYSIS_BATCH_CHAR_LIMIT = 2000
+DIRECTOR_OVERVIEW_REQUIRED_HEADINGS = (
+    "创作核心与主题",
+    "类型、受众与观看体验",
+    "人物与表演原则",
+    "全片情绪弧",
+    "摄影、构图与运镜语法",
+    "空间与调度",
+    "光线与色彩叙事",
+    "剪辑与节奏",
+    "声音与音乐原则",
+    "连续性要求",
+    "禁止事项",
+    "高潮与关键段落策略",
+)
 
 # 视频提示词的事实裁决规则。它必须同时进入批量和单条重生成功能，
 # 否则同一个项目第一次生成与之后修订的行为会不一致。
@@ -275,10 +289,84 @@ def _merge_analysis_batches(results: list[dict], original_script: str) -> dict:
         raise ValueError(
             f"长剧本分批分析原文闭环失败：原文 {len(original_script)} 字，返回 {len(reconstructed)} 字"
         )
-    overview = "\n".join(overviews)
-    if len(overview) > 500:
-        overview = overview[:500]
-    return {"overview": overview, "assets": assets, "segments": segments}
+    # 批次概述只作为全剧导演综合的中间材料，不能拼接截断后冒充总导演阐述。
+    return {"overview": "", "batch_overviews": overviews, "assets": assets, "segments": segments}
+
+
+def _director_overview_input(project: Project | None, parsed: dict, script_text: str) -> str:
+    """为全剧导演综合构造完整、可控的层级摘要，超长剧本也覆盖全部分段。"""
+    batch_summary = "\n".join(
+        f"- 第{index}批：{text}"
+        for index, text in enumerate(parsed.get("batch_overviews", []), start=1)
+        if str(text).strip()
+    )
+    segment_ledger = "\n".join(
+        f"- {segment.get('segment_id', '')}｜{segment.get('scene', '')}｜{segment.get('duration', '')}秒｜"
+        f"{segment.get('beat_goal', '')}｜{segment.get('starting_state', '')}→{segment.get('ending_beat', '')}｜"
+        f"原文摘录：{str(segment.get('original_script_text', ''))[:240]}"
+        for segment in parsed.get("segments", [])
+    )
+    asset_ledger = "\n".join(
+        f"- {asset.get('id', '')}｜{asset.get('type', '')}｜{asset.get('name', '')}｜"
+        f"{asset.get('notes', '')} {asset.get('state_changes', '')}".strip()
+        for asset in parsed.get("assets", [])
+    )
+    # 常规短/中篇直接附完整剧本；极长剧本依靠逐批摘要和覆盖全部段落的台账，
+    # 避免简单截取前半部导致高潮、结局和人物弧丢失。
+    full_script = script_text if len(script_text) <= 30000 else "（剧本超过30000字符；请依据全部批次摘要和全段落台账综合，不得只概括开头。）"
+    return f"""项目名称：{project.name if project else ''}
+项目视觉风格：{project.visual_style if project else ''}
+目标视频模型：{project.target_model if project else ''}
+
+## 完整剧本
+{full_script}
+
+## 全部批次剧情摘要
+{batch_summary or '（无）'}
+
+## 覆盖全剧的分段台账
+{segment_ledger}
+
+## 全剧资产与状态台账
+{asset_ledger or '（无）'}"""
+
+
+async def _generate_director_overview_draft(project: Project | None, parsed: dict, script_text: str) -> str:
+    """在全部批次合并后，独立生成一份等待导演确认的专业总阐述初稿。"""
+    headings = "\n".join(f"{index}. {heading}" for index, heading in enumerate(DIRECTOR_OVERVIEW_REQUIRED_HEADINGS, start=1))
+    system = f"""你是负责专业故事片、MV与高质量短片的电影导演。你已经收到完整剧本或覆盖全剧的层级分析材料。请写一份能真正指导表演、摄影、调度、剪辑、声音和后续分段导演工作的《整集导演总阐述》初稿。
+
+硬规则：
+- 剧本锁定人物、事件、对白、地点、时间、关系和结果，不得改写剧情。
+- 这是全片统一创作原则，不写逐镜头提示词，不写模型参数，不替代后续美术定调。
+- 必须结合具体人物、关系、场景、高潮和结局，禁止空泛地写“节奏紧凑、情绪丰富、画面电影感”。
+- 项目视觉风格是用户要求，只用于确定媒介和总体表达，不得凭空改变故事类型。
+- 全文建议 900–1800 个中文字符，使用以下固定标题且每项都必须有实际内容：
+{headings}
+
+只返回 JSON：{{"director_overview":"包含以上固定标题的完整中文阐述"}}，不要 Markdown 代码块，不要额外解释。"""
+    user = _director_overview_input(project, parsed, script_text)
+    last_error: Exception | None = None
+    for attempt in range(2):
+        try:
+            correction = "\n这是纠错重试：必须只返回合法 JSON，并完整包含全部固定标题。" if attempt else ""
+            raw = await llm_client.chat(
+                [{"role": "system", "content": system + correction}, {"role": "user", "content": user}],
+                max_tokens=6000,
+                reasoning_effort="low",
+            )
+            result = _clean_analysis_json(raw)
+            overview = str(result.get("director_overview") or "").strip()
+            missing = [heading for heading in DIRECTOR_OVERVIEW_REQUIRED_HEADINGS if heading not in overview]
+            if len(overview) < 600:
+                raise ValueError(f"总导演阐述过短：{len(overview)} 字，至少需要 600 字")
+            if missing:
+                raise ValueError("总导演阐述缺少栏目：" + "、".join(missing))
+            return overview
+        except (json.JSONDecodeError, ValueError) as exc:
+            last_error = exc
+            logger.warning("总导演阐述第 %s 次生成未通过结构校验: %s", attempt + 1, exc)
+    raise last_error or ValueError("总导演阐述生成失败")
 
 
 def _project_video_prompt_skill_id(db: Session, pid: str) -> str:
@@ -535,6 +623,34 @@ def _ensure_context_state_assets(parsed: dict) -> None:
                 if state_id in asset_map:
                     rewritten = [state_id if aid == base_id else aid for aid in rewritten]
         seg["asset_ids"] = list(dict.fromkeys(rewritten))
+
+
+def _normalize_segment_state_asset_refs(assets: list[dict], segments: list[dict]) -> None:
+    """同一画面引用状态资产时，移除它已经继承的祖先资产。
+
+    模型偶尔会同时返回 ``C01`` 与 ``C01_dirty``。这不是缺失资产，而是
+    对“用状态资产替代母体”的执行偏差。这里只处理明确的祖先关系；声音、
+    场景、道具、不同角色和没有继承关系的并列状态均保持原样。
+    """
+    parent_by_id = {
+        str(asset.get("id", "")): str(asset.get("base_asset_id", "")).strip()
+        for asset in assets
+        if str(asset.get("id", "")).strip()
+        and str(asset.get("base_asset_id", "")).strip()
+    }
+    for segment in segments:
+        ids = list(dict.fromkeys(str(value) for value in segment.get("asset_ids", []) if str(value)))
+        referenced = set(ids)
+        inherited_ancestors: set[str] = set()
+        for asset_id in ids:
+            cursor = parent_by_id.get(asset_id, "")
+            visited = {asset_id}
+            while cursor and cursor not in visited:
+                visited.add(cursor)
+                if cursor in referenced:
+                    inherited_ancestors.add(cursor)
+                cursor = parent_by_id.get(cursor, "")
+        segment["asset_ids"] = [asset_id for asset_id in ids if asset_id not in inherited_ancestors]
 
 
 # ═══════════════════════════════════════════════════════
@@ -1160,6 +1276,21 @@ def _normalize_directing_discussion(raw: str) -> dict:
     }
 
 
+def _normalize_generated_director_fields(fields: dict) -> dict[str, str]:
+    """把模型的合规同义表达收敛为下游可稳定校验的四字段结构。"""
+    clean = {
+        key: str(fields.get(key, "")).strip()[:80]
+        for key in ("emotion_intent", "spatial_relationship", "camera_must_show", "performance_scale")
+    }
+    performance = clean["performance_scale"]
+    if performance and not re.search(r"夸张|克制", performance) and re.search(r"自然|细腻|微反应|写实", performance):
+        clean["performance_scale"] = f"自然克制。{performance}"[:80]
+    missing = [key for key, value in clean.items() if not value]
+    if missing:
+        raise ValueError("导演阐述字段为空：" + "、".join(missing))
+    return clean
+
+
 def _build_directing_reference_message(
     *,
     pid: str,
@@ -1255,6 +1386,79 @@ def _save_directing_session(db: Session, pid: str, data: dict) -> Document:
     return doc
 
 
+def _director_overview_confirmation_error(episode_data: dict) -> str:
+    episode = episode_data.get("episode") or {}
+    overview = str(episode.get("director_overview") or "").strip()
+    if not overview:
+        return "总导演阐述为空，请先完成剧本分析并填写总阐述"
+    if episode.get("director_overview_status") != "confirmed":
+        return "总导演阐述尚未确认，请先在导演阐述页面确认并锁定"
+    expected = str(episode.get("director_overview_confirmed_hash") or "")
+    actual = stable_fingerprint({"text": overview})
+    if not expected or expected != actual:
+        return "总导演阐述已发生修改，请重新确认后再生成分段阐述"
+    return ""
+
+
+def _require_confirmed_director_overview(episode_data: dict) -> None:
+    error = _director_overview_confirmation_error(episode_data)
+    if error:
+        raise HTTPException(400, error)
+
+
+@router.post("/projects/{pid}/ai/director-overview/confirm")
+def confirm_director_overview(
+    pid: str,
+    db: Session = Depends(get_db),
+    user: User = Depends(current_user),
+):
+    """导演确认当前总阐述版本；确认哈希是所有分段导演入口的后端门禁。"""
+    doc = db.query(Document).filter_by(project_id=pid, kind="episode").first()
+    if not doc:
+        raise HTTPException(400, "请先完成剧本分析")
+    data = json.loads(doc.data)
+    episode = data.setdefault("episode", {})
+    overview = str(episode.get("director_overview") or "").strip()
+    if len(overview) < 180:
+        raise HTTPException(400, "总导演阐述过短，请完善后再确认")
+    confirmed_at = datetime.now().isoformat(timespec="seconds")
+    confirmed_hash = stable_fingerprint({"text": overview})
+    episode.update({
+        "director_overview_status": "confirmed",
+        "director_overview_confirmed_hash": confirmed_hash,
+        "director_overview_confirmed_text": overview,
+        "director_overview_confirmed_at": confirmed_at,
+        "director_overview_confirmed_by": user.id,
+        "director_overview_confirmed_by_name": user.name,
+        "director_overview_draft_hash": confirmed_hash,
+    })
+    doc.data = json.dumps(data, ensure_ascii=False)
+    doc.version = (doc.version or 0) + 1
+    doc.updated_at = confirmed_at
+    add_operation_log(
+        db,
+        project_id=pid,
+        action="director.overview.confirm",
+        message="确认并锁定总导演阐述",
+        detail={
+            "document_version": doc.version,
+            "director_overview_version": episode.get("director_overview_version", 1),
+            "confirmed_hash": confirmed_hash,
+        },
+        actor_id=user.id,
+        actor_name=user.name,
+    )
+    db.commit()
+    return {
+        "ok": True,
+        "version": doc.version,
+        "status": "confirmed",
+        "confirmed_at": confirmed_at,
+        "confirmed_by": user.name,
+        "confirmed_hash": confirmed_hash,
+    }
+
+
 @router.get("/projects/{pid}/ai/directing-session")
 def get_directing_session(pid: str, db: Session = Depends(get_db)):
     """读取导演讨论草稿；独立保存，不污染普通 Agent 聊天记录。"""
@@ -1272,6 +1476,7 @@ async def start_directing_session(pid: str, body: dict, db: Session = Depends(ge
     if not project or not episode_doc:
         raise HTTPException(400, "请先完成剧本分析")
     episode_data = json.loads(episode_doc.data)
+    _require_confirmed_director_overview(episode_data)
     errors = _directing_asset_errors(episode_data)
     allow_missing_assets = bool(body.get("allow_missing_assets", False))
     if errors and not allow_missing_assets:
@@ -1323,10 +1528,12 @@ async def continue_directing_session(pid: str, body: dict, db: Session = Depends
         raise HTTPException(400, "请先开始导演讨论")
     if not message:
         raise HTTPException(400, "请输入你的想法或对问题的回答")
+    episode_data = json.loads(episode_doc.data)
+    _require_confirmed_director_overview(episode_data)
     session = json.loads(session_doc.data)
     conversation = list(session.get("messages", [])) + [{"role": "user", "content": message[:2000]}]
     messages = _build_directing_reference_message(
-        pid=pid, project=project, episode_data=json.loads(episode_doc.data), conversation=conversation,
+        pid=pid, project=project, episode_data=episode_data, conversation=conversation,
         selected_skill_id=str(session.get("style_skill_id", "")),
         task="回应用户的最新想法。只输出 JSON：{\"summary\":\"一句当前共识\",\"observations\":[{\"asset_id\":\"C01\",\"observation\":\"本轮新增的图片观察；无新增则空数组\"}],\"ideas\":[\"最多4条可执行拍法\"],\"questions\":[\"最多2个仍需确认的问题\"]}。不要生成分段导演阐述。",
     )
@@ -1349,6 +1556,7 @@ async def generate_director_statements(pid: str, db: Session = Depends(get_db)):
     if not project or not episode_doc or not session_doc:
         raise HTTPException(400, "请先完成导演讨论")
     episode_data = json.loads(episode_doc.data)
+    _require_confirmed_director_overview(episode_data)
     errors = _directing_asset_errors(episode_data)
     session = json.loads(session_doc.data)
     if errors and not session.get("allow_missing_assets"):
@@ -1397,6 +1605,14 @@ async def _run_director_statement_generation(pid: str, job_id: str) -> None:
         if not isinstance(statements, list):
             raise ValueError("导演阐述返回缺少 statements")
         by_id = {str(item.get("segment_id", "")): item for item in statements if isinstance(item, dict)}
+        required_ids = [
+            str(segment.get("segment_id", ""))
+            for segment in episode_data.get("segments", [])
+            if not segment.get("director_text_edited")
+        ]
+        missing_ids = [sid for sid in required_ids if sid not in by_id]
+        if missing_ids:
+            raise ValueError("导演阐述未覆盖全部段落：" + "、".join(missing_ids))
         updated = 0
         skipped: list[str] = []
         for segment in episode_data.get("segments", []):
@@ -1409,7 +1625,7 @@ async def _run_director_statement_generation(pid: str, job_id: str) -> None:
                 skipped.append(sid)
                 continue
             fields = incoming.get("director_fields") if isinstance(incoming.get("director_fields"), dict) else {}
-            clean_fields = {key: str(fields.get(key, "")).strip()[:80] for key in ("emotion_intent", "spatial_relationship", "camera_must_show", "performance_scale")}
+            clean_fields = _normalize_generated_director_fields(fields)
             segment["director_fields"] = clean_fields
             # 页面与下游提示词都读取同一套四行结构，避免一段一大坨文字难以审阅。
             segment["director_description"] = compose_director_description(clean_fields)
@@ -1856,13 +2072,15 @@ async def _run_analysis(pid: str, job_id: str, script_text: str):
 - 同一角色、地点、道具或载具出现任何会影响画面的可见状态变化时，必须新增状态资产，而不是把多个状态混在同一个资产 notes 里；角色状态包括湿身、服装破损、轻微擦痕、换装、病号服、泳衣、校服、睡衣、制服、战斗服、礼服、防护服、职业装、囚服、妆容/发型变化、年龄阶段变化、表面磨损；场景/道具状态包括修复、破损、发光、雨夜场景、火灾场景、被破坏道具。涉及受伤/划伤时，资产 notes 和 state_changes 必须写成“服装破损、轻微擦痕、疲惫姿态”，禁止写血迹、伤口、流血或暴力过程细节
 - 状态识别必须根据剧本文字里的可见结果推导：如果剧本写住院/手术/病房且角色会入镜，需拆“病号服/住院状态”；写游泳/泳池/泳馆/海边下水/潜水，需拆“泳衣/湿身状态”；“地下水、积水、水位、水雾、雨水、洪水”只能作为环境状态，不得误判为角色游泳/下水状态；写上学/训练/比赛/婚礼/执行任务等，需判断校服、训练服、比赛服、礼服、制服或防护服是否成为当前可见状态
 - 状态资产仍使用原资产 type，并填写 state_variant=true、base_asset_id=主资产ID、state_name=状态名、state_changes=只变化的服装/发型/妆容/部位/材质/污损/天气/损伤；notes 必须说明“同一身份/脸型/体型比例/基础结构/场地几何，只改变指定状态”
-- 所有状态资产都必须从主资产母图分叉派生，禁止状态套状态；例如 C01_mother -> C01_hospital、C01_mother -> C01_swimsuit、C01_mother -> C01_injured，禁止 C01_wet -> C01_wet_injured 这种连续变体链
+- 状态资产默认从角色/场景/道具的主资产母图派生；互不依赖的平行状态分别引用同一主资产，例如 C01 -> C01_hospital、C01 -> C01_swimsuit
+- 如果新状态必须继承上一状态已经形成的服装、装备或外观变化，必须引用直接父状态，不得退回最初母体；例如 C01 -> C01_race（赛车服和头盔）-> C01_race_dirty（保留赛车服和头盔，只新增赛后污损与疲惫）
+- 累积状态的 state_changes 只描述相对直接父状态新增的变化，不重复改写父状态，不得丢失父状态已确定的服装、头盔、装备和结构；禁止循环引用，状态链最多 3 层
 - 分段 asset_ids 只引用当前画面实际状态：普通状态引用主资产，湿身/受伤/战损画面引用对应状态资产，不要同时引用主资产和状态资产造成状态污染
 - source_anchor 必须是当前段开头的原文短锚点；禁止复制完整剧本或完整对白"""
-        system_prompt = f"""你是专业3D动画导演。分析剧本，输出JSON（不要代码块）。
+        system_prompt = f"""你是专业动画剧本分析师与前期拆分规划师。分析剧本，输出JSON（不要代码块）。
 {compact_rules}
 {reuse_instruction}
-格式: {{"overview":"200-500字总阐述","assets":[{{"id":"C01","type":"character","name":"名","notes":"默认状态描述","state_variant":false,"base_asset_id":"","state_name":"","state_changes":""}},{{"id":"V01","type":"sound","name":"名 音色","notes":"角色音色资产，用于该角色所有对白和可听表演","status":"","path":"","sound_kind":"voice","character_asset_id":"C01","voice_profile":"清亮但克制的少女声线，中速，情绪爆发时略带气声","sample_text":"你把杯子推过来。"}},{{"id":"C01_wet","type":"character","name":"名 湿身状态","notes":"同一身份、脸型、体型比例和服装基础结构，只增加湿发、湿衣和水痕","state_variant":true,"base_asset_id":"C01","state_name":"湿身","state_changes":"头发湿贴、衣服吸水变深、皮肤有水珠"}}],"segments":[{{"segment_id":"S01","order":1,"duration":30,"scene":"场景 内/外 日/夜","source_anchor":"本段开头原文短锚点","beat_goal":"状态变化","starting_state":"起始","ending_beat":"落点","timing_breakdown":{{"dialogue_sec":0,"pause_reaction_sec":0,"action_sec":0,"camera_transition_sec":0,"safety_buffer_sec":0}},"timing_method":"依据","timing_confidence":"medium","director_description":"","director_fields":{{}},"asset_ids":["C01","V01"],"forced_split":false,"split_reason":""}}]}}"""
+格式: {{"overview":"本批剧情摘要150-300字，只总结本批剧情事实、人物变化和悬而未决的信息；不是总导演阐述","assets":[{{"id":"C01","type":"character","name":"名","notes":"默认状态描述","state_variant":false,"base_asset_id":"","state_name":"","state_changes":""}},{{"id":"V01","type":"sound","name":"名 音色","notes":"角色音色资产，用于该角色所有对白和可听表演","status":"","path":"","sound_kind":"voice","character_asset_id":"C01","voice_profile":"清亮但克制的少女声线，中速，情绪爆发时略带气声","sample_text":"你把杯子推过来。"}},{{"id":"C01_wet","type":"character","name":"名 湿身状态","notes":"同一身份、脸型、体型比例和服装基础结构，只增加湿发、湿衣和水痕","state_variant":true,"base_asset_id":"C01","state_name":"湿身","state_changes":"头发湿贴、衣服吸水变深、皮肤有水珠"}}],"segments":[{{"segment_id":"S01","order":1,"duration":10,"scene":"场景 内/外 日/夜","source_anchor":"本段开头原文短锚点","beat_goal":"状态变化","starting_state":"起始","ending_beat":"落点","timing_breakdown":{{"dialogue_sec":3,"pause_reaction_sec":2,"action_sec":3,"camera_transition_sec":1,"safety_buffer_sec":1}},"timing_method":"3秒完整对白、2秒人物反应、3秒动作完成、1秒镜头调整和1秒口型余量","timing_confidence":"medium","director_description":"","director_fields":{{}},"asset_ids":["C01","V01"],"forced_split":false,"split_reason":""}}]}}"""
 
         script_batches = _split_script_for_analysis(script_text)
         batch_results: list[dict] = []
@@ -1909,6 +2127,14 @@ async def _run_analysis(pid: str, job_id: str, script_text: str):
         if _is_job_canceled(db, job_id):
             return
 
+        job = db.query(Job).filter_by(id=job_id).first()
+        if job:
+            job.result = json.dumps({"stage": "directing_overview", "message": "正在综合全剧，起草专业总导演阐述…"}, ensure_ascii=False)
+            db.commit()
+        parsed["overview"] = await _generate_director_overview_draft(project, parsed, script_text)
+        if _is_job_canceled(db, job_id):
+            return
+
         # 更新 job — 正在解析
         job = db.query(Job).filter_by(id=job_id).first()
         if job:
@@ -1930,6 +2156,7 @@ async def _run_analysis(pid: str, job_id: str, script_text: str):
             reusable_assets,
             series_id,
         )
+        _normalize_segment_state_asset_refs(merged_assets, parsed.get("segments", []))
         total_duration = sum(s.get("duration", 0) for s in parsed.get("segments", []))
         validation_payload = {
             **current,
@@ -1941,6 +2168,14 @@ async def _run_analysis(pid: str, job_id: str, script_text: str):
                 **current.get("episode", {}),
                 "series_id": series_id,
                 "director_overview": parsed.get("overview", ""),
+                "director_overview_status": (
+                    "needs_reconfirm"
+                    if current.get("episode", {}).get("director_overview_confirmed_hash")
+                    else "draft"
+                ),
+                "director_overview_source": "ai",
+                "director_overview_version": int(current.get("episode", {}).get("director_overview_version") or 0) + 1,
+                "director_overview_draft_hash": stable_fingerprint({"text": parsed.get("overview", "")}),
                 "target_model": target_model or current.get("episode", {}).get("target_model", "Seedance 2.0"),
             },
             "analysis": {
@@ -1954,9 +2189,43 @@ async def _run_analysis(pid: str, job_id: str, script_text: str):
         }
 
         # 用完整 episode 结构校验，避免扁平 AI 返回导致模型版本/总阐述读取错误。
-        from ..validators import preproduction_errors
+        from ..validators import partition_analysis_validation_errors, preproduction_errors
         errors = preproduction_errors(validation_payload, script_text)
+        blocking_errors, validation_warnings = partition_analysis_validation_errors(errors)
         if _is_job_canceled(db, job_id):
+            return
+
+        # 结构、原文、时长或资产引用错误会污染全部下游。失败候选不得覆盖上一次
+        # 已保存的有效 Episode，也不得写入系列资产库；用户修正后可重新分析。
+        if blocking_errors:
+            summary = f"剧本分析结果未通过制作校验（{len(blocking_errors)} 项）"
+            job = db.query(Job).filter_by(id=job_id).first()
+            if job:
+                job.status = "failed"
+                job.error = summary + "：" + "；".join(blocking_errors[:8])
+                job.result = json.dumps({
+                    "stage": "validation_failed",
+                    "message": summary,
+                    "blocking_errors": blocking_errors,
+                    "warnings": validation_warnings,
+                    "candidate_segment_count": len(parsed.get("segments", [])),
+                    "candidate_asset_count": len(merged_assets),
+                    "preserved_previous_result": True,
+                }, ensure_ascii=False)
+            add_operation_log(
+                db,
+                project_id=pid,
+                action="ai.analyze.validation_failed",
+                status="failed",
+                message=summary,
+                detail={
+                    "job_id": job_id,
+                    "blocking_errors": blocking_errors,
+                    "warnings": validation_warnings,
+                    "preserved_previous_result": True,
+                },
+            )
+            db.commit()
             return
 
         # 保存结果
@@ -1974,13 +2243,20 @@ async def _run_analysis(pid: str, job_id: str, script_text: str):
                                       "asset_count": len(merged_assets),
                                       "reused_asset_count": reuse_meta.get("reused_asset_count", 0),
                                       "segment_count": len(parsed.get("segments", [])),
-                                      "errors": errors}, ensure_ascii=False)
+                                      "errors": validation_warnings,
+                                      "warnings": validation_warnings,
+                                      "blocking_errors": []}, ensure_ascii=False)
         add_operation_log(
             db,
             project_id=pid,
             action="ai.analyze.complete",
-            message=f"剧本分析完成：{len(parsed.get('segments', []))} 段、{len(merged_assets)} 项资产",
-            detail={"job_id": job_id, "segment_count": len(parsed.get("segments", [])), "asset_count": len(merged_assets), "validation_errors": len(errors)},
+            status="warning" if validation_warnings else "success",
+            message=(
+                f"剧本分析完成（{len(validation_warnings)} 项待复核）：{len(parsed.get('segments', []))} 段、{len(merged_assets)} 项资产"
+                if validation_warnings else
+                f"剧本分析完成：{len(parsed.get('segments', []))} 段、{len(merged_assets)} 项资产"
+            ),
+            detail={"job_id": job_id, "segment_count": len(parsed.get("segments", [])), "asset_count": len(merged_assets), "validation_warnings": validation_warnings},
         )
         db.commit()
     except Exception as e:

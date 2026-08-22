@@ -2,7 +2,7 @@ import { useCallback, useEffect, useRef, useState } from "react";
 import { useParams } from "react-router-dom";
 import { Alert, App, Button, Card, Empty, Space, Spin, Tag, Typography } from "antd";
 import { CheckCircleOutlined, EditOutlined, LoadingOutlined, RobotOutlined } from "@ant-design/icons";
-import { getDocument, getProject, saveDocument } from "../api/client";
+import { confirmDirectorOverview, getDocument, getProject, saveDocument } from "../api/client";
 import PageHeader from "../components/layout/PageHeader";
 import ExpandableTextArea from "../components/common/ExpandableTextArea";
 import { useProjectStore } from "../store/projectStore";
@@ -21,6 +21,7 @@ export default function DirectorStatementPage() {
   const [originalSegDirectorMap, setOriginalSegDirectorMap] = useState<Record<string, string>>({});
   const [loading, setLoading] = useState(true);
   const [saving, setSaving] = useState(false);
+  const [confirming, setConfirming] = useState(false);
   const [isDirty, setIsDirty] = useState(false);
   const overviewRef = useRef("");
   const segDirectorMapRef = useRef<Record<string, string>>({});
@@ -72,8 +73,8 @@ export default function DirectorStatementPage() {
     void load();
   }, [directorTaskStatus.latestJob?.id, directorTaskStatus.latestJob?.status, load]);
 
-  const handleSave = async (silent = false) => {
-    if (!pid || !episodeData || saveInFlightRef.current) return;
+  const handleSave = async (silent = false): Promise<boolean> => {
+    if (!pid || !episodeData || saveInFlightRef.current) return false;
     const revisionAtStart = editRevisionRef.current;
     const overviewAtStart = overviewRef.current;
     const directorMapAtStart = { ...segDirectorMapRef.current };
@@ -105,12 +106,38 @@ export default function DirectorStatementPage() {
       // 防抖 effect 会继续提交最新 ref 中的内容。
       setIsDirty(editRevisionRef.current !== revisionAtStart);
       if (!silent) message.success("已保存");
+      return true;
     } catch (error: any) {
       if (error?.response?.status === 409) message.warning("数据已被修改，请刷新后再保存");
       else message.error("保存失败");
+      return false;
     } finally {
       saveInFlightRef.current = false;
       setSaving(false);
+    }
+  };
+
+  const handleConfirmAndStartDirecting = async () => {
+    if (!pid || !overviewRef.current.trim() || saving || confirming) return;
+    if (directorTaskStatus.isRunning) return;
+    if (overviewConfirmed && !isDirty) {
+      openDirectingAssistant();
+      return;
+    }
+    setConfirming(true);
+    try {
+      if (isDirty) {
+        const saved = await handleSave(true);
+        if (!saved) return;
+      }
+      await confirmDirectorOverview(pid);
+      message.success("总导演阐述已确认，正在进入分段阐述");
+      await load();
+      openDirectingAssistant();
+    } catch (error: any) {
+      message.error(error?.response?.data?.detail || "确认总导演阐述失败");
+    } finally {
+      setConfirming(false);
     }
   };
 
@@ -123,6 +150,16 @@ export default function DirectorStatementPage() {
   if (loading) return <Spin size="large" style={{ display: "block", margin: "100px auto" }} />;
 
   const segments = episodeData?.segments || [];
+  const storedOverviewStatus = episodeData?.episode?.director_overview_status || "draft";
+  const overviewStatus = isDirty && storedOverviewStatus === "confirmed" ? "needs_reconfirm" : storedOverviewStatus;
+  const overviewConfirmed = overviewStatus === "confirmed";
+  const directingActionBusy = confirming || directorTaskStatus.isRunning;
+  const overviewStatusMeta: Record<string, { color: string; label: string }> = {
+    draft: { color: "blue", label: "AI 初稿 · 待确认" },
+    needs_reconfirm: { color: "orange", label: "已修改 · 待重新确认" },
+    confirmed: { color: "green", label: "已确认并锁定" },
+  };
+  const overviewMeta = overviewStatusMeta[overviewStatus] || overviewStatusMeta.draft;
 
   return (
     <div className="page-enter workspace-page">
@@ -156,7 +193,26 @@ export default function DirectorStatementPage() {
       )}
 
       <Card
-        title="整集导演总阐述（导演手写）"
+        title="整集导演总阐述"
+        extra={
+          <Space>
+            <Tag color={overviewMeta.color}>{overviewMeta.label}</Tag>
+            <Button
+              className={`director-primary-action${directingActionBusy ? " is-running" : ""}`}
+              type="primary"
+              icon={directorTaskStatus.isRunning ? <LoadingOutlined spin /> : <CheckCircleOutlined />}
+              loading={confirming}
+              disabled={saving || directingActionBusy || !overviewText.trim()}
+              onClick={() => void handleConfirmAndStartDirecting()}
+            >
+              {directorTaskStatus.isRunning
+                ? (directorTaskStatus.runningJob?.progress || "AI 正在写分段阐述…")
+                : overviewConfirmed && !isDirty
+                  ? "AI 帮我写分段阐述"
+                  : "确认并开始写分段阐述"}
+            </Button>
+          </Space>
+        }
         style={{ marginBottom: 14, border: "1px solid var(--border-default)", background: "var(--bg-card)" }}
       >
         <ExpandableTextArea
@@ -174,8 +230,13 @@ export default function DirectorStatementPage() {
           style={{ fontSize: 14, lineHeight: 1.8 }}
         />
         <Typography.Text type="secondary" style={{ display: "block", marginTop: 8, fontSize: 12 }}>
-          整集总阐述由导演自行填写；AI 只会协助生成下方各分段的执行阐述，不会覆盖此处。
+          剧本分析会生成电影级总阐述初稿；确认当前版本后将直接进入 AI 分段阐述流程。
         </Typography.Text>
+        {episodeData?.episode?.director_overview_confirmed_at && overviewConfirmed && (
+          <Typography.Text type="secondary" style={{ display: "block", marginTop: 4, fontSize: 12 }}>
+            确认人：{episodeData.episode.director_overview_confirmed_by_name || "当前导演"} · 确认时间：{episodeData.episode.director_overview_confirmed_at} · 版本 V{episodeData.episode.director_overview_version || 1}
+          </Typography.Text>
+        )}
       </Card>
 
       {segments.length === 0 ? (
@@ -185,12 +246,14 @@ export default function DirectorStatementPage() {
           <Card
             size="small"
             title="分段导演阐述"
-            extra={<Button type="primary" icon={directorTaskStatus.isRunning ? <LoadingOutlined spin /> : <RobotOutlined />} onClick={openDirectingAssistant}>{directorTaskStatus.isRunning ? "查看生成进度" : "AI 帮我写分段阐述"}</Button>}
             style={{ marginBottom: 8, border: "1px solid var(--border-default)", background: "var(--bg-card)" }}
           >
             <Typography.Text type="secondary">
               AI 会先在导演助手中阅读剧本和资产、与你确认创作方向；确认后只回填每个分段的四项执行阐述，已手动编辑的分段会保留。
             </Typography.Text>
+            {!overviewConfirmed && (
+              <Alert type="warning" showIcon message="请先确认并锁定总导演阐述" description="总阐述是所有分段导演决定的统一上游，未确认或修改后未重新确认时，后台也会拒绝生成。" style={{ marginTop: 10 }} />
+            )}
           </Card>
           {segments.map((segment: any) => (
           <Card
@@ -206,21 +269,6 @@ export default function DirectorStatementPage() {
             }
             style={{ marginBottom: 8, border: "1px solid var(--border-default)", background: "var(--bg-card)" }}
           >
-            {segment.director_fields && Object.values(segment.director_fields).some(Boolean) && (
-              <div style={{ display: "grid", gridTemplateColumns: "repeat(2, minmax(0, 1fr))", gap: 8, marginBottom: 12 }}>
-                {[
-                  ["情绪", segment.director_fields.emotion_intent],
-                  ["镜头", segment.director_fields.camera_must_show],
-                  ["调度", segment.director_fields.spatial_relationship],
-                  ["表演", segment.director_fields.performance_scale],
-                ].filter(([, value]) => Boolean(value)).map(([label, value]) => (
-                  <div key={label as string} style={{ padding: "7px 9px", background: "var(--bg-input)", border: "1px solid var(--border-default)", borderRadius: "var(--radius-sm)", minWidth: 0 }}>
-                    <Typography.Text type="secondary" style={{ fontSize: 12 }}>{label}</Typography.Text>
-                    <div style={{ marginTop: 2, fontSize: 13, lineHeight: 1.55, wordBreak: "break-word" }}>{value as string}</div>
-                  </div>
-                ))}
-              </div>
-            )}
             <div style={{ display: "grid", gridTemplateColumns: "1fr 1fr", gap: 16 }}>
               <div>
                 <Typography.Text strong>剧本原文</Typography.Text>
@@ -235,7 +283,7 @@ export default function DirectorStatementPage() {
                 </div>
               </div>
               <div>
-                <Typography.Text strong>导演阐述（四项执行版）</Typography.Text>
+                <Typography.Text strong>导演阐述（可编辑）</Typography.Text>
                 <ExpandableTextArea
                   value={segDirectorMap[segment.segment_id] || ""}
                   onChange={(event) => {

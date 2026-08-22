@@ -47,7 +47,9 @@ export default function ScriptAnalysisPage() {
   const analysisStageText: Record<string, string> = {
     analyzing: "正在读取剧本、估算节拍、拆分镜头段落",
     parsing: "正在解析 AI 返回结果，整理资产和分段",
+    directing_overview: "正在综合全剧，起草专业总导演阐述",
     done: "分析完成",
+    validation_failed: "分析结果未通过制作校验",
     canceled: "任务已取消",
     error: "任务失败",
   };
@@ -82,7 +84,9 @@ export default function ScriptAnalysisPage() {
   // 监听 job 完成
   useEffect(() => {
     if (isCurrentProjectJob && activeJob.status === "success" && activeJob.kind === "analyze") {
-      message.success("AI 分析完成！");
+      const warningCount = activeJob.result?.warnings?.length || 0;
+      if (warningCount) message.warning(`AI 分析完成，有 ${warningCount} 项内容建议复核`);
+      else message.success("AI 分析完成！");
       load();
     } else if (isCurrentProjectJob && activeJob.status === "failed" && activeJob.kind === "analyze") {
       if (!showApiErrorModal(activeJob.error || "未知错误", "llm", "分析失败")) {
@@ -204,7 +208,7 @@ export default function ScriptAnalysisPage() {
               <div style={{ color: "var(--text-secondary)", fontSize: 12, marginTop: 2 }}>{jobMessage}</div>
             )}
             <Progress
-              percent={jobStage === "parsing" ? 75 : 35}
+              percent={jobStage === "directing_overview" ? 82 : jobStage === "parsing" ? 92 : 35}
               status="active"
               strokeColor="var(--color-warning)"
               style={{ marginTop: 6 }}
@@ -217,9 +221,13 @@ export default function ScriptAnalysisPage() {
       )}
 
       {!jobRunning && taskStatus.latestJob?.status === "success" && (
-        <div className="status-banner success">
+        <div className={`status-banner ${taskStatus.latestJob.result?.warnings?.length ? "warning" : "success"}`}>
           <CheckCircleOutlined />
-          <span>最近一次剧本分析已完成，结果已保存到当前项目。</span>
+          <span>
+            {taskStatus.latestJob.result?.warnings?.length
+              ? `最近一次剧本分析已保存，有 ${taskStatus.latestJob.result.warnings.length} 项内容建议复核。`
+              : "最近一次剧本分析已完成，结果已保存到当前项目。"}
+          </span>
         </div>
       )}
 

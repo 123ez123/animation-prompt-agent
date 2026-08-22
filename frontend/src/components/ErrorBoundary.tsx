@@ -23,9 +23,24 @@ export class ErrorBoundary extends React.Component<Props, State> {
 
   componentDidCatch(error: Error, errorInfo: React.ErrorInfo) {
     console.error("ErrorBoundary caught:", error, errorInfo);
+    if (this.isChunkLoadFailure(error)) {
+      const key = "animation-platform:error-boundary-chunk-reload";
+      if (!sessionStorage.getItem(key)) {
+        sessionStorage.setItem(key, Date.now().toString());
+        window.location.reload();
+      }
+    }
   }
 
+  isChunkLoadFailure = (error: Error | null) =>
+    /Failed to fetch dynamically imported module|Importing a module script failed|ChunkLoadError|Loading chunk .* failed/i.test(error?.message || "");
+
   handleReset = () => {
+    if (this.isChunkLoadFailure(this.state.error)) {
+      sessionStorage.removeItem("animation-platform:error-boundary-chunk-reload");
+      window.location.reload();
+      return;
+    }
     this.setState({ hasError: false, error: null });
   };
 
@@ -50,7 +65,7 @@ export class ErrorBoundary extends React.Component<Props, State> {
             subTitle={this.state.error?.message || "未知错误"}
             extra={
               <Button type="primary" onClick={this.handleReset}>
-                重试
+                {this.isChunkLoadFailure(this.state.error) ? "刷新并加载新版" : "重试"}
               </Button>
             }
           />

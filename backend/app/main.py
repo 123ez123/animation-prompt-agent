@@ -177,5 +177,9 @@ if _frontend_ready:
     async def spa_fallback(full_path: str):
         index = frontend_dist / "index.html"
         if index.exists():
-            return FileResponse(index)
+            return FileResponse(index, headers={
+                "Cache-Control": "no-store, no-cache, must-revalidate, max-age=0",
+                "Pragma": "no-cache",
+                "Expires": "0",
+            })
         return {"error": "frontend not built"}

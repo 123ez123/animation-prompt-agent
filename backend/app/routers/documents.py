@@ -13,6 +13,7 @@ from ..database import get_db
 from ..models import Document, Project
 from ..schemas import DocumentResponse, DocumentSave
 from ..services.operation_logs import add_operation_log
+from ..services.provenance import stable_fingerprint
 
 router = APIRouter(prefix="/api/projects/{pid}/documents", tags=["documents"])
 
@@ -82,6 +83,39 @@ def save_document(pid: str, body: DocumentSave, db: Session = Depends(get_db)):
     _check_project(pid, db)
     doc = db.query(Document).filter_by(project_id=pid, kind=body.kind).first()
     payload = body.data
+    if body.kind == "episode" and isinstance(payload, dict):
+        payload = {**payload, "episode": {**(payload.get("episode") or {})}}
+        previous: dict = {}
+        if doc:
+            try:
+                previous = json.loads(doc.data)
+            except (TypeError, json.JSONDecodeError):
+                previous = {}
+        previous_episode = previous.get("episode") or {}
+        next_episode = payload["episode"]
+        previous_overview = str(previous_episode.get("director_overview") or "")
+        next_overview = str(next_episode.get("director_overview") or "")
+        if next_overview != previous_overview:
+            had_confirmation = bool(previous_episode.get("director_overview_confirmed_hash"))
+            next_episode.update({
+                "director_overview_status": "needs_reconfirm" if had_confirmation else "draft",
+                "director_overview_source": (
+                    "ai_edited" if previous_episode.get("director_overview_source") in {"ai", "ai_edited"} else "manual"
+                ),
+                "director_overview_version": int(previous_episode.get("director_overview_version") or 0) + 1,
+                "director_overview_draft_hash": stable_fingerprint({"text": next_overview.strip()}),
+            })
+            # 保留上一版确认快照和确认信息，供审计与后续差异比较；当前文本只有
+            # 重新点击确认后才会获得新的 confirmed_hash。
+            for key in (
+                "director_overview_confirmed_hash",
+                "director_overview_confirmed_text",
+                "director_overview_confirmed_at",
+                "director_overview_confirmed_by",
+                "director_overview_confirmed_by_name",
+            ):
+                if previous_episode.get(key) and key not in next_episode:
+                    next_episode[key] = previous_episode[key]
     # 普通编辑保存提示词时，前端可能只提交 prompts。保留服务端已有的删除墓碑，
     # 避免已删除卡片在无限画布重新加载时被剧本兜底内容“复活”。
     if body.kind == "prompts" and doc and isinstance(payload, dict) and "deleted_segment_ids" not in payload:

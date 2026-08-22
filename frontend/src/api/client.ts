@@ -232,6 +232,15 @@ export const continueDirectingSession = (pid: string, message: string) =>
   api.post(`/projects/${pid}/ai/directing-session/message`, { message }).then((r) => r.data as { session: DirectingSession });
 export const generateDirectorStatements = (pid: string) =>
   api.post(`/projects/${pid}/ai/generate-director-statements`).then((r) => r.data as { job_id: string });
+export const confirmDirectorOverview = (pid: string) =>
+  api.post(`/projects/${pid}/ai/director-overview/confirm`).then((r) => r.data as {
+    ok: boolean;
+    version: number;
+    status: "confirmed";
+    confirmed_at: string;
+    confirmed_by: string;
+    confirmed_hash: string;
+  });
 
 // ── 美术定调 ──
 export const generateArtDirectionAnchor = (pid: string, scene: string, prompt?: string) =>

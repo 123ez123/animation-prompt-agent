@@ -369,6 +369,41 @@ html, body, #root {
   margin: 0 auto;
 }
 
+.director-primary-action.ant-btn {
+  min-width: 280px;
+  height: 44px;
+  padding-inline: 28px;
+  border: 1px solid rgba(194, 255, 91, 0.68);
+  border-radius: 11px;
+  background: linear-gradient(100deg, #b8ff4f 0%, #7bf7a8 52%, #8ad7ff 100%);
+  box-shadow: 0 8px 24px rgba(145, 255, 110, 0.17), inset 0 1px 0 rgba(255, 255, 255, 0.32);
+  color: #0a140d;
+  font-size: 14px;
+  font-weight: 500;
+  transition: transform 160ms ease, box-shadow 160ms ease, filter 160ms ease;
+}
+
+.director-primary-action.ant-btn:not(:disabled):hover {
+  color: #071009;
+  filter: brightness(1.06);
+  transform: translateY(-1px);
+  box-shadow: 0 11px 30px rgba(145, 255, 110, 0.25), inset 0 1px 0 rgba(255, 255, 255, 0.4);
+}
+
+.director-primary-action.ant-btn.is-running,
+.director-primary-action.ant-btn.is-running:disabled {
+  border-color: rgba(164, 255, 112, 0.75);
+  background: linear-gradient(100deg, rgba(166, 255, 79, 0.92), rgba(91, 231, 186, 0.92), rgba(112, 190, 255, 0.92));
+  color: #071009;
+  opacity: 1;
+  animation: director-action-pulse 1.35s ease-in-out infinite;
+}
+
+@keyframes director-action-pulse {
+  0%, 100% { box-shadow: 0 8px 22px rgba(145, 255, 110, 0.2), 0 0 0 0 rgba(154, 255, 105, 0.3); }
+  50% { box-shadow: 0 12px 34px rgba(145, 255, 110, 0.34), 0 0 0 7px rgba(154, 255, 105, 0); }
+}
+
 .art-direction-grid {
   display: grid;
   grid-template-columns: minmax(0, 1fr) minmax(520px, 720px);
@@ -1188,6 +1223,12 @@ html, body, #root {
   background: var(--bg-app) !important;
   position: relative;
   z-index: 1;
+}
+
+.status-banner.warning {
+  border: 1px solid var(--color-warning-border);
+  background: linear-gradient(135deg, #2a2216, #1f1a10);
+  color: var(--color-warning);
 }
 
 .project-card-continue {

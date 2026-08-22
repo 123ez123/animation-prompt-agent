@@ -1,12 +1,22 @@
 from __future__ import annotations
 
+import asyncio
+import json
+
+from sqlalchemy import create_engine
+from sqlalchemy.orm import sessionmaker
+
+from backend.app.models import Base, Document, Job, Project
+from backend.app.routers import ai
 from backend.app.routers.ai import (
     ANALYSIS_BATCH_CHAR_LIMIT,
     ANALYSIS_LONG_SCRIPT_THRESHOLD,
+    DIRECTOR_OVERVIEW_REQUIRED_HEADINGS,
     _merge_analysis_batches,
     _restore_batch_original_text,
     _split_script_for_analysis,
 )
+from backend.app.validators import partition_analysis_validation_errors
 
 
 def test_script_over_3000_chars_is_split_without_changing_text() -> None:
@@ -108,3 +118,87 @@ def test_source_anchors_define_the_start_of_each_segment() -> None:
         "机器人展开机械臂。\n",
     ]
     assert "".join(restored) == source
+
+
+def test_analysis_validation_separates_workflow_warnings_from_blocking_errors() -> None:
+    blocking, warnings = partition_analysis_validation_errors([
+        "C01 主角 尚未提供参考图或明确标记为「无资产」",
+        "P09 临时道具 未被任何分段引用；若仅为整集资料请设置 episode_level=true",
+        "整集导演总阐述过短；必须覆盖完整策略",
+        "S01 时长 20s 超出 Seedance 2.0 的 4–15s",
+        "S02 引用了未知资产：C99",
+    ])
+
+    assert len(warnings) == 3
+    assert len(blocking) == 2
+    assert any("时长 20s" in item for item in blocking)
+    assert any("未知资产" in item for item in blocking)
+
+
+def test_blocking_analysis_validation_preserves_previous_episode(tmp_path, monkeypatch) -> None:
+    engine = create_engine(f"sqlite:///{tmp_path / 'analysis-gate.db'}", connect_args={"check_same_thread": False})
+    Base.metadata.create_all(engine)
+    Session = sessionmaker(bind=engine)
+    script = "连续动作没有自然标点" * 30
+    previous = {
+        "episode": {"director_overview": "上一版有效结果"},
+        "analysis": {"estimated_total_duration_sec": 8},
+        "assets": [],
+        "segments": [{"segment_id": "OLD-S01", "duration": 8}],
+    }
+    with Session() as db:
+        db.add(Project(id="p_gate", owner_id="", name="校验门禁", target_model="Seedance 2.0", script_text=script))
+        db.add(Document(project_id="p_gate", kind="episode", version=7, data=json.dumps(previous, ensure_ascii=False)))
+        db.add(Job(id="job_gate", project_id="p_gate", kind="analyze", status="running"))
+        db.commit()
+
+    class FakeLLM:
+        async def chat(self, messages, **_kwargs):
+            if "《整集导演总阐述》初稿" in messages[0]["content"]:
+                overview = "\n".join(f"{heading}\n结合全剧人物关系与高潮落点制定可执行的电影导演策略。" for heading in DIRECTOR_OVERVIEW_REQUIRED_HEADINGS)
+                return json.dumps({"director_overview": overview * 2}, ensure_ascii=False)
+            return json.dumps({
+                "overview": "专业电影级剧本分析概述" * 20,
+                "assets": [],
+                "segments": [{
+                    "segment_id": "S01",
+                    "order": 1,
+                    "duration": 20,
+                    "scene": "测试空间 内 日",
+                    "source_anchor": script[:12],
+                    "beat_goal": "角色从迟疑转为行动",
+                    "starting_state": "角色仍在观察",
+                    "ending_beat": "角色开始执行动作",
+                    "timing_breakdown": {
+                        "dialogue_sec": 0,
+                        "pause_reaction_sec": 0,
+                        "action_sec": 10,
+                        "camera_transition_sec": 10,
+                        "safety_buffer_sec": 0,
+                    },
+                    "timing_method": "动作完成需要十秒，镜头建立与转场需要十秒",
+                    "timing_confidence": "medium",
+                    "director_description": "",
+                    "director_fields": {},
+                    "asset_ids": [],
+                    "forced_split": False,
+                    "split_reason": "",
+                }],
+            }, ensure_ascii=False)
+
+    monkeypatch.setattr(ai, "llm_client", FakeLLM())
+    monkeypatch.setattr("backend.app.database.SessionLocal", Session)
+
+    asyncio.run(ai._run_analysis("p_gate", "job_gate", script))
+
+    with Session() as db:
+        saved_doc = db.query(Document).filter_by(project_id="p_gate", kind="episode").one()
+        saved_job = db.query(Job).filter_by(id="job_gate").one()
+        result = json.loads(saved_job.result)
+
+        assert json.loads(saved_doc.data) == previous
+        assert saved_doc.version == 7
+        assert saved_job.status == "failed"
+        assert result["stage"] == "validation_failed"
+        assert result["preserved_previous_result"] is True
+        assert any("超出 Seedance 2.0" in item for item in result["blocking_errors"])

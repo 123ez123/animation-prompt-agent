@@ -13,6 +13,7 @@ from backend.app.routers.ai import (
     _build_directing_reference_message,
     _directing_asset_errors,
     _normalize_directing_discussion,
+    _normalize_generated_director_fields,
     _run_director_statement_generation,
     _run_prompt_generation,
 )
@@ -97,6 +98,29 @@ def test_directing_discussion_is_normalized_for_structured_display() -> None:
     assert result["observations"] == [{"asset_id": "C01", "observation": "黄色雨衣在暗处很醒目"}]
     assert result["ideas"] == ["先固定镜头，再缓慢推进"]
     assert result["questions"] == ["是否保留环境雨声？"]
+
+
+def test_generated_director_fields_normalize_natural_acting_to_restrained() -> None:
+    fields = _normalize_generated_director_fields({
+        "emotion_intent": "从紧张转为专注",
+        "spatial_relationship": "孩子站在舞台中央",
+        "camera_must_show": "四分位机位对切",
+        "performance_scale": "自然。眼神先行，随后缓慢放松肩膀。",
+    })
+
+    assert fields["performance_scale"].startswith("自然克制。")
+
+
+def test_generated_director_fields_reject_empty_required_field() -> None:
+    import pytest
+
+    with pytest.raises(ValueError, match="camera_must_show"):
+        _normalize_generated_director_fields({
+            "emotion_intent": "从紧张转为专注",
+            "spatial_relationship": "孩子站在舞台中央",
+            "camera_must_show": "",
+            "performance_scale": "克制",
+        })
 
 
 def test_video_prompt_skills_offer_animation_and_live_action() -> None:

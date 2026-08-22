@@ -812,6 +812,7 @@ def _build_batch_multimodal_prompt(
     asset_map: dict[str, dict],
     pid: str,
     art_anchors: dict[str, dict] | None = None,
+    global_visual_text: str = "",
 ) -> list[dict[str, Any]]:
     """构建批量多模态消息 — 全部段落 + 全部资产图片一次发给 Kimi。
 
@@ -929,6 +930,9 @@ def _build_batch_multimodal_prompt(
 
 ## 视觉风格
 {visual_style}
+
+## 已发布的全局视觉圣经与定调文字
+{global_visual_text or '暂无已发布全局视觉定调；仅按项目视觉风格执行'}
 
 ## 全部资产清单
 {asset_text_block}
@@ -2415,6 +2419,17 @@ async def _run_prompt_generation(pid: str, job_id: str, episode_data: dict):
 
         # 美术定调锚点图（可选）：无文档/无 ready 锚点时为空 dict，本函数行为与改造前一致。
         anchors = _load_art_direction_anchors(db, pid)
+        from ..routers.global_visual_direction import published_visual_direction
+        published_visual = published_visual_direction(db, pid)
+        global_visual_text = ""
+        if published_visual:
+            global_visual_text = json.dumps({
+                "visual_bible": published_visual.get("visual_bible") or {},
+                "cards": [
+                    {"title": item.get("title"), "prompt": item.get("prompt")}
+                    for item in published_visual.get("cards", []) if item.get("prompt")
+                ],
+            }, ensure_ascii=False)
 
         # ── 更新进度 ──
         job = db.query(Job).filter_by(id=job_id).first()
@@ -2470,6 +2485,7 @@ async def _run_prompt_generation(pid: str, job_id: str, episode_data: dict):
                 asset_map=asset_map,
                 pid=pid,
                 art_anchors=anchors,
+                global_visual_text=global_visual_text,
             )
 
             try:

@@ -26,6 +26,40 @@ def test_directing_skill_is_optional_and_main_skill_stays_first(monkeypatch, tmp
     assert "一律以主 Seedance Skill 和剧情事实为准" in combined
 
 
+def test_builtin_directing_skills_include_racing_and_mecha(monkeypatch, tmp_path) -> None:
+    monkeypatch.setattr(settings_router, "DIRECTING_SKILLS_FILE", tmp_path / "directing_skills.json")
+
+    skills = settings_router.list_directing_skills()
+    by_id = {item.id: item for item in skills}
+
+    assert set(by_id) == {
+        "kids-3d-animation-director",
+        "kids-motorcycle-racing-director",
+        "kids-mecha-action-director",
+    }
+    assert "FPV" in by_id["kids-motorcycle-racing-director"].content
+    assert "FOV" in by_id["kids-motorcycle-racing-director"].content
+    assert "前景" in by_id["kids-motorcycle-racing-director"].content
+    assert "重量感" in by_id["kids-mecha-action-director"].content
+    assert "风趣幽默" in by_id["kids-mecha-action-director"].content
+
+
+def test_existing_directing_skill_file_is_migrated_with_new_builtins(monkeypatch, tmp_path) -> None:
+    import json
+
+    path = tmp_path / "directing_skills.json"
+    path.write_text(json.dumps([settings_router._BUILTIN_DIRECTING_SKILLS[0]], ensure_ascii=False), "utf-8")
+    monkeypatch.setattr(settings_router, "DIRECTING_SKILLS_FILE", path)
+
+    skills = settings_router.list_directing_skills()
+
+    assert [item.id for item in skills] == [
+        "kids-3d-animation-director",
+        "kids-motorcycle-racing-director",
+        "kids-mecha-action-director",
+    ]
+
+
 def test_video_prompt_skill_library_reads_custom_skill(monkeypatch, tmp_path) -> None:
     monkeypatch.setattr(settings_router, "VIDEO_PROMPT_SKILLS_FILE", tmp_path / "video_prompt_skills.json")
     settings_router._save_custom_video_prompt_skills([

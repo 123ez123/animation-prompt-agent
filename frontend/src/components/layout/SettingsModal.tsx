@@ -406,7 +406,7 @@ export default function SettingsModal({ open, onClose, initialTab = "basic", pag
       {longTextField(
         "asset_gen_system_prompt",
         "资产提示词系统指令",
-        "ASSET_PROMPT_SYSTEM_V2：固定资产板版式、禁止文字标签、角色左头右身、场景贴合故事空间…",
+        "ASSET_PROMPT_SYSTEM_V3：媒介服从项目风格、固定资产板版式、禁止文字标签、场景贴合故事空间…",
         9,
         true,
       )}

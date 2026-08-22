@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useRef, useState } from "react";
-import { App, Alert, Button, Card, Col, Empty, Image, Input, Popconfirm, Row, Select, Space, Spin, Tag, Tooltip, Typography, Upload } from "antd";
+import { App, Alert, Button, Card, Col, Collapse, Empty, Image, Input, Popconfirm, Row, Select, Space, Spin, Tag, Tooltip, Typography, Upload } from "antd";
 import { BgColorsOutlined, CheckCircleOutlined, CloudUploadOutlined, DeleteOutlined, EditOutlined, InboxOutlined, PictureOutlined, ReloadOutlined, SendOutlined } from "@ant-design/icons";
 import { useParams } from "react-router-dom";
 import PageHeader from "../components/layout/PageHeader";
@@ -15,7 +15,19 @@ type VisualCard = {
   id: string; title: string; purpose?: string; prompt: string; feedback?: string;
   versions?: VisualVersion[]; final_version_id?: string; status?: string;
 };
-type VisualState = { status: "draft" | "published"; visual_skill_id?: string; published_revision?: number; published_snapshot?: any; cards: VisualCard[] };
+type VisualState = {
+  status: "draft" | "published"; visual_skill_id?: string; published_revision?: number; published_snapshot?: any;
+  visual_bible?: Record<string, string>; source_provenance?: Record<string, string>; source_stale_reasons?: string[]; cards: VisualCard[];
+};
+
+const BIBLE_LABELS: Record<string, string> = {
+  visual_thesis: "视觉核心", audience_experience: "受众体验", shape_language: "造型语言",
+  scale_and_silhouette: "比例与轮廓", world_language: "世界语言", character_materials: "角色材质",
+  environment_materials: "环境材质", master_palette: "核心色彩", day_lighting: "日景光线",
+  night_or_crisis_lighting: "夜景/危机光线", climax_and_resolution: "高潮与结局",
+  atmosphere_density: "空气感与密度", subject_background_separation: "主体背景分离",
+  cinematic_texture: "摄影质感", continuity_rules: "连续性", prohibitions: "禁止事项",
+};
 
 const imageUrl = (path: string) => path || "";
 
@@ -32,7 +44,7 @@ export default function GlobalVisualDirectionPage() {
   const [uploadModeCardId, setUploadModeCardId] = useState("");
   const [previewVersionIds, setPreviewVersionIds] = useState<Record<string, string>>({});
   const pollers = useRef<Record<string, number>>({});
-  const resumeJobRef = useRef<(cardId: string, jobId: string, task: "rewrite" | "generate", notify?: boolean) => void>(() => undefined);
+  const resumeJobRef = useRef<(cardId: string, jobId: string, task: "draft" | "rewrite" | "generate", notify?: boolean) => void>(() => undefined);
 
   const load = useCallback(async () => {
     if (!pid) return;
@@ -43,6 +55,12 @@ export default function GlobalVisualDirectionPage() {
       setVisualSkills(skills);
       const recovered: Record<string, boolean> = {};
       jobs.filter((job) => ["pending", "running"].includes(job.status)).forEach((job) => {
+        if (job.kind === "global_visual_direction_draft") {
+          recovered["draft-global"] = true;
+          setDrafting(true);
+          resumeJobRef.current("global", job.id, "draft", false);
+          return;
+        }
         const cardId = String(job.result?.card_id || "");
         const task = job.kind === "global_visual_direction_prompt_rewrite" ? "rewrite" : job.kind === "global_visual_direction_image" ? "generate" : null;
         if (!cardId || !task) return;
@@ -75,11 +93,11 @@ export default function GlobalVisualDirectionPage() {
     setDrafting(true);
     try {
       const result = await draftGlobalVisualPrompts(pid);
-      setState(result.data);
-      message.success("全局视觉提示词初稿已生成，可逐张修改");
+      pollJob("global", result.job_id, "draft", true);
     } catch (error: any) {
       message.error(error?.response?.data?.detail || "提示词起草失败");
-    } finally { setDrafting(false); }
+      setDrafting(false);
+    }
   };
 
   const handleSkillChange = async (skillId: string) => {
@@ -104,7 +122,7 @@ export default function GlobalVisualDirectionPage() {
     }
   };
 
-  const pollJob = (cardId: string, jobId: string, task: "rewrite" | "generate", notify = true) => {
+  const pollJob = (cardId: string, jobId: string, task: "draft" | "rewrite" | "generate", notify = true) => {
     const pollerKey = `${task}-${cardId}`;
     setBusy((prev) => ({ ...prev, [pollerKey]: true }));
     if (pollers.current[pollerKey]) return;
@@ -115,10 +133,11 @@ export default function GlobalVisualDirectionPage() {
           window.clearInterval(pollers.current[pollerKey]);
           delete pollers.current[pollerKey];
           setBusy((prev) => ({ ...prev, [pollerKey]: false }));
+          if (task === "draft") setDrafting(false);
           await load();
           if (notify) {
-            const successText = task === "rewrite" ? "AI 已按客户意见生成新版提示词" : "候选定调图已生成，请确认版本后再发布";
-            const failedText = task === "rewrite" ? "AI 修改提示词失败" : "定调图生成失败";
+            const successText = task === "draft" ? "视觉圣经与整套定调提示词已生成" : task === "rewrite" ? "AI 已按客户意见生成新版提示词" : "候选定调图已生成，请确认版本后再发布";
+            const failedText = task === "draft" ? "视觉圣经起草失败" : task === "rewrite" ? "AI 修改提示词失败" : "定调图生成失败";
             job.status === "success" ? message.success(successText) : message.error(job.error || failedText);
           }
         }
@@ -220,6 +239,24 @@ export default function GlobalVisualDirectionPage() {
       message={state.status === "published" ? `已发布第 ${state.published_revision} 版，资产设定正在读取该快照` : "当前有未发布的视觉定调草稿"}
       description="生成和上传只会新增候选版本；先为全片主视觉选择最终版本，再点击发布。发布后仍可继续修改草稿，不会误改已有下游输入。"
     />
+
+    {!!state.source_stale_reasons?.length && <Alert
+      type="error" showIcon style={{ marginBottom: 16 }}
+      message="当前视觉定调输入已过期，发布前需要重新起草"
+      description={state.source_stale_reasons.join("；")}
+    />}
+
+    {state.visual_bible && Object.keys(state.visual_bible).length > 0 && <Collapse
+      style={{ marginBottom: 16 }}
+      items={[{
+        key: "visual-bible",
+        label: <Space><Tag color="purple">视觉圣经</Tag><Typography.Text type="secondary">后续资产、场景与视频共同继承的光影、材质、色彩和氛围规则</Typography.Text></Space>,
+        children: <Row gutter={[16, 12]}>{Object.entries(state.visual_bible || {}).map(([key, value]) => <Col xs={24} md={12} key={key}>
+          <Typography.Text strong>{BIBLE_LABELS[key] || key}</Typography.Text>
+          <Typography.Paragraph type="secondary" style={{ margin: "4px 0 0", whiteSpace: "pre-wrap" }}>{value}</Typography.Paragraph>
+        </Col>)}</Row>,
+      }]}
+    />}
 
     {state.cards.length === 0 ? <Empty description="暂无定调卡片" /> : state.cards.map((card) => {
       const versions = card.versions || [];

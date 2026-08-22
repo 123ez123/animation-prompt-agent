@@ -19,6 +19,7 @@ import {
   Select,
   Switch,
   Progress,
+  Alert,
 } from "antd";
 import { AppstoreOutlined, AudioOutlined, DeleteOutlined, DownloadOutlined, EditOutlined, FullscreenOutlined, HistoryOutlined, InboxOutlined, CheckCircleOutlined, CloseCircleOutlined, MoreOutlined, RobotOutlined, ArrowLeftOutlined, ArrowRightOutlined, LoadingOutlined } from "@ant-design/icons";
 import type { MenuProps } from "antd";
@@ -91,6 +92,7 @@ interface AssetItem {
   generation_error?: string;
   renderJobId?: string;
   generation_started_at?: string;
+  prompt_stale_reasons?: string[];
 }
 
 const ASSET_TYPE_ORDER: Record<string, number> = {
@@ -1330,6 +1332,14 @@ export default function AssetManagementPage() {
               <Typography.Text strong style={{ color: "var(--text-primary)" }}>
                 提示词
               </Typography.Text>
+              {!!viewAsset.prompt_stale_reasons?.length && (
+                <Alert
+                  type="warning"
+                  showIcon
+                  message="当前提示词的上游依据已变化"
+                  description={`${viewAsset.prompt_stale_reasons.join("；")}。建议先按风格改写，再确认生成。`}
+                />
+              )}
               <ExpandableTextArea
                 value={editPrompt}
                 onChange={(e) => handleAssetPromptChange(e.target.value)}

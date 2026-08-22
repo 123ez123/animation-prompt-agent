@@ -310,11 +310,13 @@ async def _draft_art_prompt(scene: str, segments: list[dict], assets: list[dict]
         for item in (global_visual or {}).get("cards", [])
         if item.get("prompt")
     )
+    global_bible = (global_visual or {}).get("visual_bible") if isinstance((global_visual or {}).get("visual_bible"), dict) else {}
     user = (
         f"场景：{scene}\n\n"
         f"项目视觉风格（项目级创作要求）：\n{project_visual_style or '未填写'}\n\n"
         f"该场景剧本片段：\n{script_snippet or '（无）'}\n\n"
         f"该场景关联资产：\n" + ("\n".join(asset_lines) if asset_lines else "（无）") +
+        f"\n\n已发布的全局视觉圣经（必须继承）：\n{json.dumps(global_bible, ensure_ascii=False) if global_bible else '暂无'}"
         f"\n\n已发布的全局视觉定调（必须继承媒介、材质和总体色彩科学，不得重新定义全片画风）：\n{global_lines or '暂无；使用旧流程兼容模式'}"
         "\n\n请只给出该场景的光位、主色调、色温、对比度、空气感和氛围执行提示词。"
     )

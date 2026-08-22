@@ -240,7 +240,7 @@ def main() -> int:
     status = api("GET", "/settings/status")
     settings = api("GET", "/settings")
     report["service_status"] = status
-    report["asset_prompt_system_v2"] = "ASSET_PROMPT_SYSTEM_V2" in settings.get("asset_gen_system_prompt", "")
+    report["asset_prompt_system_v3"] = "ASSET_PROMPT_SYSTEM_V3" in settings.get("asset_gen_system_prompt", "")
     print(json.dumps(status, ensure_ascii=False))
     if not status.get("llm_ready") or not status.get("image_ready"):
         print("LLM 或图片服务未配置，终止。")

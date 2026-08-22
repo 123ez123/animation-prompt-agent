@@ -18,7 +18,7 @@ from ..models import Document, Job, Project
 from ..services.ai_clients import image_gen_client, llm_client
 from ..services.operation_logs import add_operation_log
 from ..services.project_context import get_project_visual_style
-from ..services.directing_context import episode_director_context
+from ..services.provenance import stable_fingerprint
 from ..routers.settings import load_asset_style_skill
 
 router = APIRouter(prefix="/api/projects/{pid}/global-visual-direction", tags=["global-visual-direction"])
@@ -30,6 +30,25 @@ DEFAULT_CARDS = [
     {"id": "night", "title": "夜景光色", "purpose": "确定夜景明暗层级、冷暖关系与可读性"},
     {"id": "character_world", "title": "角色与环境融合", "purpose": "验证角色材质、比例与环境风格的一致性"},
 ]
+VISUAL_BIBLE_FIELDS = (
+    "visual_thesis", "audience_experience", "shape_language", "scale_and_silhouette",
+    "world_language", "character_materials", "environment_materials", "master_palette",
+    "day_lighting", "night_or_crisis_lighting", "climax_and_resolution", "atmosphere_density",
+    "subject_background_separation", "cinematic_texture", "continuity_rules", "prohibitions",
+)
+VISUAL_DEVELOPMENT_SKILL_ID = "cinematic-global-visual-development-v1"
+VISUAL_DEVELOPMENT_SYSTEM = """你是动画电影全局视觉开发总监。你的任务不是复述剧情、设计分镜或重画资产，而是建立后续资产、场景和视频共同继承的光影、材质、色彩、空气感与渲染母版。
+
+专业规则：
+- 用户填写的项目视觉风格优先级最高；已确认导演总阐述锁定类型、受众、情绪弧和摄影气质；基础视觉模板只补充执行规则，不得覆盖前两者。
+- 从全剧梗概、场景台账、核心资产摘要和关键视觉节点提炼视觉母题，不得新增人物、地点、事件、装备或剧情结果。
+- 建立统一的造型语言、比例与轮廓、世界与建筑、角色/环境材质、色彩母盘、日夜光线、危机/高潮变化、空气透视、主体背景分离和连续性规则。
+- 五张定调卡必须属于同一部影片，但各自完成独立验证目的；不得把卡片写成逐镜头分镜或具体表演指令。
+- 面向儿童时保持信息清晰、轮廓可读、危险可理解，不用恐怖写实、血腥材质或长期压抑的低照度。
+- 每张生图提示词必须明确主体、环境、构图层次、光源方向、光比、色温、主辅色、材质、空气感、主体背景关系和禁止事项。
+
+只返回合法 JSON，不要 Markdown。结构必须为：
+{"visual_bible":{"visual_thesis":"...","audience_experience":"...","shape_language":"...","scale_and_silhouette":"...","world_language":"...","character_materials":"...","environment_materials":"...","master_palette":"...","day_lighting":"...","night_or_crisis_lighting":"...","climax_and_resolution":"...","atmosphere_density":"...","subject_background_separation":"...","cinematic_texture":"...","continuity_rules":"...","prohibitions":"..."},"cards":{"master":"...","world":"...","day":"...","night":"...","character_world":"..."}}"""
 _locks: dict[str, threading.Lock] = {}
 _locks_guard = threading.Lock()
 _MAX_UPLOAD_BYTES = 30 * 1024 * 1024
@@ -51,8 +70,99 @@ def _empty_state() -> dict:
         "revision": 0,
         "published_revision": 0,
         "visual_skill_id": "cinematic-stylized-3d",
+        "visual_bible": {},
+        "source_provenance": {},
         "cards": [{**item, "prompt": "", "feedback": "", "prompt_versions": [], "versions": [], "final_version_id": "", "status": ""} for item in DEFAULT_CARDS],
         "published_snapshot": None,
+    }
+
+
+def _confirmed_overview(episode_data: dict) -> tuple[str, str]:
+    episode = episode_data.get("episode") or {}
+    overview = str(episode.get("director_overview") or "").strip()
+    expected = str(episode.get("director_overview_confirmed_hash") or "")
+    actual = stable_fingerprint({"text": overview}) if overview else ""
+    if not overview:
+        raise HTTPException(400, "总导演阐述为空，请先完成剧本分析")
+    if episode.get("director_overview_status") != "confirmed" or not expected or expected != actual:
+        raise HTTPException(400, "请先确认并锁定当前总导演阐述，再进行全局视觉定调")
+    return overview, actual
+
+
+def _bounded_ledger(rows: list[str], max_chars: int) -> str:
+    """在上下文受限时均匀保留全剧首、中、尾信息，避免只截取前半段。"""
+    rows = [row for row in rows if row.strip()]
+    joined = "\n".join(rows)
+    if len(joined) <= max_chars:
+        return joined
+    if not rows:
+        return ""
+    average = max(1, len(joined) // len(rows))
+    keep_count = max(2, min(len(rows), (max_chars - 80) // (average + 1)))
+    if keep_count >= len(rows):
+        return joined[:max_chars]
+    indexes = sorted({round(index * (len(rows) - 1) / (keep_count - 1)) for index in range(keep_count)})
+    sampled = [rows[index] for index in indexes]
+    note = f"- （全剧共 {len(rows)} 条，受上下文限制均匀保留 {len(sampled)} 条，覆盖首中尾）"
+    result = note + "\n" + "\n".join(sampled)
+    return result[:max_chars]
+
+
+def _visual_development_context(episode_data: dict) -> dict[str, str]:
+    """从完整分析台账提炼稳定输入，避免把超长剧本原文再次截断交给视觉模型。"""
+    segments = sorted(episode_data.get("segments", []), key=lambda item: item.get("order", 0))
+    assets = episode_data.get("assets", [])
+    episode = episode_data.get("episode") or {}
+    synopsis = str(episode.get("summary") or episode.get("overview") or "").strip()
+    if not synopsis:
+        synopsis = _bounded_ledger([
+            f"- {segment.get('segment_id', '')}｜{segment.get('beat_goal') or segment.get('ending_beat') or ''}"
+            for segment in segments if segment.get("beat_goal") or segment.get("ending_beat")
+        ], 5000)
+    scene_rows: dict[str, list[dict]] = {}
+    for segment in segments:
+        scene_rows.setdefault(str(segment.get("scene") or "未命名场景"), []).append(segment)
+    scenes = _bounded_ledger([
+        f"- {scene}｜{len(rows)}段｜{rows[0].get('starting_state', '')}→{rows[-1].get('ending_beat', '')}"
+        for scene, rows in scene_rows.items()
+    ], 5000)
+    core_assets = _bounded_ledger([
+        f"- {asset.get('id', '')}｜{asset.get('type', '')}｜{asset.get('name', '')}｜{str(asset.get('notes') or asset.get('state_changes') or '')[:180]}"
+        for asset in assets
+        if asset.get("type") in {"character", "location", "vehicle", "prop"}
+    ], 5000)
+    visual_beats = _bounded_ledger([
+        f"- {segment.get('segment_id', '')}｜{segment.get('scene', '')}｜{segment.get('beat_goal', '')}｜{segment.get('starting_state', '')}→{segment.get('ending_beat', '')}"
+        for segment in segments
+    ], 7000)
+    return {
+        "synopsis": synopsis[:5000],
+        "scenes": scenes,
+        "assets": core_assets,
+        "visual_beats": visual_beats,
+    }
+
+
+def _validate_visual_bible(value: object) -> dict:
+    if not isinstance(value, dict):
+        raise ValueError("视觉圣经格式无效")
+    bible = {key: str(value.get(key) or "").strip() for key in VISUAL_BIBLE_FIELDS}
+    missing = [key for key, text in bible.items() if len(text) < 8]
+    if missing:
+        raise ValueError("视觉圣经缺少有效栏目：" + "、".join(missing))
+    return bible
+
+
+def _visual_source_provenance(project_style: str, overview_hash: str, visual_skill_id: str, visual_skill: str, context: dict) -> dict:
+    return {
+        "project_visual_style_hash": stable_fingerprint(project_style),
+        "director_overview_hash": overview_hash,
+        "visual_skill_id": visual_skill_id,
+        "visual_skill_hash": stable_fingerprint(visual_skill),
+        "visual_development_skill_id": VISUAL_DEVELOPMENT_SKILL_ID,
+        "visual_development_skill_hash": stable_fingerprint(VISUAL_DEVELOPMENT_SYSTEM),
+        "context_hash": stable_fingerprint(context),
+        "created_at": _now(),
     }
 
 
@@ -127,41 +237,88 @@ def published_visual_direction(db: Session, pid: str) -> dict | None:
     return snapshot if isinstance(snapshot, dict) else None
 
 
+def _source_stale_reasons(db: Session, pid: str, data: dict) -> list[str]:
+    source = data.get("source_provenance") if isinstance(data.get("source_provenance"), dict) else {}
+    if not source:
+        return ["当前草稿尚未使用结构化视觉圣经起草"]
+    reasons: list[str] = []
+    ep_doc = db.query(Document).filter_by(project_id=pid, kind="episode").first()
+    if not ep_doc:
+        return ["项目缺少剧本分析数据"]
+    episode_data = json.loads(ep_doc.data or "{}")
+    episode = episode_data.get("episode") or {}
+    overview = str(episode.get("director_overview") or "").strip()
+    overview_hash = stable_fingerprint({"text": overview}) if overview else ""
+    if episode.get("director_overview_status") != "confirmed" or source.get("director_overview_hash") != overview_hash:
+        reasons.append("总导演阐述已变化或尚未确认")
+    project_style = get_project_visual_style(db, pid)
+    if source.get("project_visual_style_hash") != stable_fingerprint(project_style):
+        reasons.append("项目视觉风格已变化")
+    skill_id = str(data.get("visual_skill_id") or "cinematic-stylized-3d")
+    skill = load_asset_style_skill(skill_id)
+    if source.get("visual_skill_id") != skill_id or source.get("visual_skill_hash") != stable_fingerprint(skill):
+        reasons.append("基础视觉模板已变化")
+    if source.get("visual_development_skill_id") != VISUAL_DEVELOPMENT_SKILL_ID or source.get("visual_development_skill_hash") != stable_fingerprint(VISUAL_DEVELOPMENT_SYSTEM):
+        reasons.append("全局视觉开发 Skill 已更新")
+    context = _visual_development_context(episode_data)
+    if source.get("context_hash") != stable_fingerprint(context):
+        reasons.append("剧本梗概、场景、资产或视觉节点已变化")
+    return reasons
+
+
 @router.get("")
 def get_state(pid: str, db: Session = Depends(get_db)):
     if not db.query(Project).filter_by(id=pid).first():
         raise HTTPException(404, "项目不存在")
     doc, data = _read(db, pid)
+    data["source_stale_reasons"] = _source_stale_reasons(db, pid, data)
     return {"data": data, "version": doc.version if doc else 0}
 
 
-@router.post("/draft")
-async def draft_prompts(pid: str, db: Session = Depends(get_db)):
+async def _draft_prompts_now(pid: str, db: Session):
     ep_doc = db.query(Document).filter_by(project_id=pid, kind="episode").first()
     if not ep_doc:
         raise HTTPException(400, "请先完成剧本分析")
     episode = json.loads(ep_doc.data or "{}")
-    script = "\n".join(str(s.get("original_script_text") or "") for s in episode.get("segments", []))[:12000]
-    director = episode_director_context(episode, max_chars=6000)
+    overview, overview_hash = _confirmed_overview(episode)
+    context = _visual_development_context(episode)
     _, current_data = _read(db, pid)
     visual_skill_id = str(current_data.get("visual_skill_id") or "cinematic-stylized-3d")
     visual_skill = load_asset_style_skill(visual_skill_id)
     project_visual_style = get_project_visual_style(db, pid)
-    system = """你是动画电影视觉开发总监。根据项目视觉风格、基础视觉模板、剧本与导演阐述，为五类全局视觉母版分别写可直接生图的中文提示词。项目视觉风格是用户明确的项目级要求，优先于基础模板中的通用媒介或默认风格；基础模板用于补充造型、材质和执行规范，不得覆盖项目视觉风格。你需要结合故事建立统一的世界观、材质、色彩科学和摄影气质，同时让每张图完成自己的验证目的。只返回 JSON 对象，键必须是 master、world、day、night、character_world，值为提示词。不要 Markdown。"""
     user = (
-        f"项目视觉风格（用户的项目级创作要求，必须落实）：\n"
+        f"项目视觉风格（最高优先级）：\n"
         f"{project_visual_style or '未填写；按基础视觉模板与剧本推导'}\n\n"
-        f"基础视觉模板：\n{visual_skill}\n\n"
-        f"剧本：\n{script}\n\n导演阐述：\n{director or '暂无，请从剧本推导'}"
+        f"已确认导演总阐述：\n{overview}\n\n"
+        f"全剧梗概：\n{context['synopsis']}\n\n"
+        f"场景环境台账：\n{context['scenes']}\n\n"
+        f"核心资产摘要：\n{context['assets'] or '暂无已提取视觉资产'}\n\n"
+        f"全剧关键视觉节点：\n{context['visual_beats']}\n\n"
+        f"基础视觉执行模板（只补充媒介、材质与渲染规范）：\n{visual_skill}"
     )
     try:
-        raw = (await llm_client.chat([{"role": "system", "content": system}, {"role": "user", "content": user}], max_tokens=3000)).strip()
+        raw = (await llm_client.chat([{"role": "system", "content": VISUAL_DEVELOPMENT_SYSTEM}, {"role": "user", "content": user}], max_tokens=6000)).strip()
         raw = raw.removeprefix("```json").removeprefix("```").removesuffix("```").strip()
-        prompts = json.loads(raw)
+        result = json.loads(raw)
+        bible = _validate_visual_bible(result.get("visual_bible"))
+        prompts = result.get("cards")
+        if not isinstance(prompts, dict):
+            raise ValueError("全局视觉定调缺少 cards")
+        missing_cards = [item["id"] for item in DEFAULT_CARDS if not str(prompts.get(item["id"]) or "").strip()]
+        if missing_cards:
+            raise ValueError("全局视觉定调缺少卡片：" + "、".join(missing_cards))
     except Exception as exc:
         raise HTTPException(500, f"全局定调提示词起草失败：{exc}")
     with _lock(pid):
         doc, data = _read(db, pid)
+        has_night = any(
+            token in f"{context['synopsis']}\n{context['scenes']}\n{context['visual_beats']}"
+            for token in ("夜", "黄昏", "傍晚", "午夜", "月光")
+        )
+        night_card = next((item for item in data.get("cards", []) if item.get("id") == "night"), None)
+        if night_card:
+            night_card["title"] = "夜景光色" if has_night else "危机与高潮光色"
+            night_card["purpose"] = "确定夜景明暗层级、冷暖关系与可读性" if has_night else "确定危险升级、高潮释放与结局恢复的光色变化"
         for item in data["cards"]:
             prompt = str(prompts.get(item["id"]) or "").strip()
             if not prompt:
@@ -169,9 +326,64 @@ async def draft_prompts(pid: str, db: Session = Depends(get_db)):
             pv = {"id": f"pv_{secrets.token_hex(5)}", "prompt": prompt, "feedback": "AI 初稿", "source": "ai", "created_at": _now()}
             item["prompt"] = prompt
             item.setdefault("prompt_versions", []).append(pv)
+        data["visual_bible"] = bible
+        data["source_provenance"] = _visual_source_provenance(
+            project_visual_style, overview_hash, visual_skill_id, visual_skill, context
+        )
         data["status"] = "draft"
         doc = _write(db, pid, doc, data)
     return {"data": data, "version": doc.version}
+
+
+@router.post("/draft")
+def draft_prompts(pid: str, db: Session = Depends(get_db)):
+    if not db.query(Project).filter_by(id=pid).first():
+        raise HTTPException(404, "项目不存在")
+    active = db.query(Job).filter(
+        Job.project_id == pid,
+        Job.kind == "global_visual_direction_draft",
+        Job.status.in_(["pending", "running"]),
+    ).order_by(Job.created_at.desc(), Job.id.desc()).first()
+    if active:
+        return {"job_id": active.id, "resumed": True}
+    job = Job(
+        id=f"job_{secrets.token_hex(6)}",
+        project_id=pid,
+        kind="global_visual_direction_draft",
+        status="running",
+        result=json.dumps({"stage": "analyzing", "message": "正在整理全剧视觉开发上下文…"}, ensure_ascii=False),
+    )
+    db.add(job)
+    add_operation_log(db, project_id=pid, action="global_visual_direction.draft.submit", status="running", message="提交全局视觉圣经起草", detail={"job_id": job.id})
+    db.commit()
+    asyncio.create_task(_run_draft(pid, job.id))
+    return {"job_id": job.id}
+
+
+async def _run_draft(pid: str, job_id: str) -> None:
+    db = SessionLocal()
+    try:
+        job = db.query(Job).filter_by(id=job_id).first()
+        if job:
+            job.result = json.dumps({"stage": "drafting", "message": "正在建立光影、材质、色彩与氛围视觉圣经…"}, ensure_ascii=False)
+            db.commit()
+        result = await _draft_prompts_now(pid, db)
+        job = db.query(Job).filter_by(id=job_id).first()
+        if job:
+            job.status = "success"
+            job.result = json.dumps({"stage": "done", "message": "全局视觉圣经与定调提示词已生成", "version": result["version"]}, ensure_ascii=False)
+        add_operation_log(db, project_id=pid, action="global_visual_direction.draft.complete", message="全局视觉圣经起草完成", detail={"job_id": job_id})
+        db.commit()
+    except Exception as exc:
+        job = db.query(Job).filter_by(id=job_id).first()
+        if job:
+            job.status = "failed"
+            job.error = str(getattr(exc, "detail", exc))
+            job.result = json.dumps({"stage": "failed", "message": "全局视觉圣经起草失败"}, ensure_ascii=False)
+        add_operation_log(db, project_id=pid, action="global_visual_direction.draft.failed", status="failed", message="全局视觉圣经起草失败", detail={"job_id": job_id, "error": str(exc)[:300]})
+        db.commit()
+    finally:
+        db.close()
 
 
 @router.post("/select-skill")
@@ -224,11 +436,25 @@ async def rewrite_prompt(pid: str, body: dict, db: Session = Depends(get_db)):
 async def _run_rewrite(pid: str, job_id: str, card_id: str, current: str, feedback: str):
     db = SessionLocal()
     try:
-        system = """你是动画电影视觉开发总监。根据客户意见修改生图提示词。保留未被客户否定的世界观与视觉约束，消除冲突，输出一段可直接生图的中文提示词；不要解释，不要标题。"""
+        project_style = get_project_visual_style(db, pid)
+        _, state = _read(db, pid)
+        bible = _validate_visual_bible(state.get("visual_bible"))
+        sibling_cards = "\n".join(
+            f"- {item.get('title', item.get('id', ''))}: {str(item.get('prompt') or '')[:500]}"
+            for item in state.get("cards", []) if item.get("id") != card_id and item.get("prompt")
+        )
+        system = """你是动画电影全局视觉开发总监。根据客户意见修改一张视觉定调卡，但必须保持已确认视觉圣经、项目视觉风格和其他卡片的媒介、造型、材质、色彩科学与摄影气质一致。只改变客户明确要求的部分，不得新增剧情、人物、地点或资产，不得把提示词改成分镜。输出一段可直接生图的中文提示词，不要解释和标题。"""
         rewritten = (await llm_client.chat([
             {"role": "system", "content": system},
-            {"role": "user", "content": f"当前提示词：\n{current}\n\n客户意见：\n{feedback}"},
+            {"role": "user", "content": (
+                f"项目视觉风格：\n{project_style or '未填写'}\n\n"
+                f"已确认视觉圣经：\n{json.dumps(bible, ensure_ascii=False)}\n\n"
+                f"其他定调卡（只用于保持一致）：\n{sibling_cards or '无'}\n\n"
+                f"当前提示词：\n{current}\n\n客户意见：\n{feedback}"
+            )},
         ], max_tokens=1200)).strip()
+        if len(rewritten) < 60:
+            raise ValueError("修改后的视觉提示词过短")
         with _lock(pid):
             doc, data = _read(db, pid)
             item = _card(data, card_id)
@@ -412,13 +638,34 @@ def delete_version(pid: str, body: dict, db: Session = Depends(get_db)):
 def publish(pid: str, db: Session = Depends(get_db)):
     with _lock(pid):
         doc, data = _read(db, pid)
+        try:
+            bible = _validate_visual_bible(data.get("visual_bible"))
+        except ValueError as exc:
+            raise HTTPException(400, f"请先重新执行 AI 起草，生成完整视觉圣经：{exc}") from exc
+        stale_reasons = _source_stale_reasons(db, pid, data)
+        if stale_reasons:
+            raise HTTPException(400, "当前视觉定调输入已经过期，请重新起草：" + "；".join(stale_reasons))
+        active_jobs = db.query(Job).filter(
+            Job.project_id == pid,
+            Job.kind.in_(["global_visual_direction_draft", "global_visual_direction_prompt_rewrite", "global_visual_direction_image"]),
+            Job.status.in_(["pending", "running"]),
+        ).count()
+        if active_jobs:
+            raise HTTPException(409, f"当前还有 {active_jobs} 个视觉定调任务运行中，请等待完成后再发布")
         selected = []
         for item in data.get("cards", []):
             final = next((v for v in item.get("versions", []) if v.get("id") == item.get("final_version_id")), None)
             if final:
                 selected.append({"card_id": item["id"], "title": item["title"], "purpose": item.get("purpose", ""), "prompt": final.get("prompt") or item.get("prompt", ""), "image_path": final["image_path"], "version_id": final["id"]})
-        if not selected or not any(item["card_id"] == "master" for item in selected):
-            raise HTTPException(400, "请至少为“全片主视觉”选择一个最终图片版本")
+        missing_final = [
+            item.get("title") or item.get("id")
+            for item in data.get("cards", [])
+            if not item.get("final_version_id")
+        ]
+        if missing_final:
+            raise HTTPException(400, "以下视觉定调卡尚未选择最终图片版本：" + "、".join(missing_final))
+        if len(selected) != len(data.get("cards", [])):
+            raise HTTPException(400, "存在失效的最终图片版本，请重新选择后再发布")
         next_revision = int(data.get("published_revision") or 0) + 1
         visual_skill_id = str(data.get("visual_skill_id") or "cinematic-stylized-3d")
         data["published_snapshot"] = {
@@ -426,6 +673,8 @@ def publish(pid: str, db: Session = Depends(get_db)):
             "published_at": _now(),
             "visual_skill_id": visual_skill_id,
             "visual_skill": load_asset_style_skill(visual_skill_id),
+            "visual_bible": bible,
+            "source_provenance": dict(data.get("source_provenance") or {}),
             "cards": selected,
         }
         data["published_revision"] = next_revision

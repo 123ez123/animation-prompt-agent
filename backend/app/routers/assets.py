@@ -27,6 +27,7 @@ from ..services.storage import asset_disk_path, project_data_dir, safe_file_path
 from ..services.asset_library import project_series_id, save_assets_to_series_library
 from ..services.operation_logs import add_operation_log
 from ..services.project_context import get_project_visual_style
+from ..services.provenance import stable_fingerprint
 from ..validators import ALLOWED_AUDIO_EXTENSIONS, ALLOWED_IMAGE_EXTENSIONS, safe_name
 
 logger = logging.getLogger(__name__)
@@ -46,6 +47,16 @@ _MIME_MAP = {
     ".ogg": "audio/ogg",
     ".flac": "audio/flac",
 }
+
+ASSET_DESIGN_METHOD_VERSION = "cinematic-asset-design-method-v1"
+ASSET_DESIGN_METHOD = """专业资产设计方法（不改变上方既定构图版式）：
+- 先拆解资产的叙事功能、主体身份、故事阶段、固定锚点和本次可变项；信息不足时保持克制，不凭空添加抢戏设计。
+- 再诊断可能导致生成失败的歧义：主体数量、身份、比例、材质、色彩、光位、背景、视图一致性必须明确；删掉重复、空泛和互相冲突的形容词。
+- 用连贯、紧凑的中文描述具体可见事实，不堆砌“杰作、最佳、超高质量”等空泛质量词。
+- 材质写清基材与表面处理；灯光写清主光方向、软硬、色温和光比；配色采用主色/辅色/点缀色层级。只有上游已有依据时才使用约 60/30/10 的比例，不得凭空覆盖项目配色。
+- 生成主资产时强化可复用身份锚点和稳定剪影；生成状态资产时执行“最小变化、完整保留”，只改变 state_changes，明确保留父级身份、结构、服装/装备、材质、比例、光线逻辑和既定版式。
+- 尽量用正面可见结果表达限制，例如“空旷的纯色棚拍背景”“朴素无品牌的哑光表面”；安全、无人、无文字等平台硬门禁仍必须保留。
+- 不使用真实人物姓名、品牌或影视 IP 作为风格捷径；把需要的视觉特征写成可执行描述。"""
 
 
 def _get_episode_data(pid: str, db: Session) -> tuple[dict, Document]:
@@ -265,7 +276,25 @@ def _asset_reference_uri(pid: str, asset: dict) -> str:
     return f"data:{mime};base64,{base64.b64encode(raw).decode()}"
 
 
-def _asset_story_context(data: dict, aid: str, limit: int = 1200) -> str:
+def _bounded_asset_ledger(rows: list[str], limit: int) -> str:
+    """均匀覆盖资产在全剧的首、中、尾用途，避免长剧本只取前段。"""
+    rows = [row for row in rows if row.strip()]
+    joined = "\n".join(rows)
+    if len(joined) <= limit:
+        return joined
+    if not rows:
+        return ""
+    average = max(1, len(joined) // len(rows))
+    keep_count = max(2, min(len(rows), (limit - 90) // (average + 1)))
+    if keep_count >= len(rows):
+        return joined[:limit]
+    indexes = sorted({round(index * (len(rows) - 1) / (keep_count - 1)) for index in range(keep_count)})
+    sampled = [rows[index] for index in indexes]
+    note = f"（该资产全剧关联 {len(rows)} 段，受上下文限制均匀保留 {len(sampled)} 段，覆盖首中尾）"
+    return (note + "\n" + "\n".join(sampled))[:limit]
+
+
+def _asset_story_context(data: dict, aid: str, limit: int = 3200) -> str:
     """提取引用该资产的剧本上下文，用于让场景/角色资产贴合故事。"""
     chunks: list[str] = []
     for segment in data.get("segments", []):
@@ -276,13 +305,126 @@ def _asset_story_context(data: dict, aid: str, limit: int = 1200) -> str:
         text = str(segment.get("original_script_text", "")).strip()
         line = f"{segment.get('segment_id', '')}｜{scene}｜{goal}｜{text}"
         chunks.append(line)
-    joined = "\n".join(chunks)
-    return joined[:limit]
+    return _bounded_asset_ledger(chunks, limit)
+
+
+def _confirmed_director_overview(data: dict, limit: int = 4000) -> tuple[str, str]:
+    """只采用已确认且内容未变化的总导演阐述，草稿不得静默进入资产链路。"""
+    episode = data.get("episode") or {}
+    overview = str(episode.get("director_overview") or "").strip()
+    expected = str(episode.get("director_overview_confirmed_hash") or "")
+    actual = stable_fingerprint({"text": overview}) if overview else ""
+    if episode.get("director_overview_status") != "confirmed" or not expected or expected != actual:
+        return "", ""
+    return overview[:limit], actual
+
+
+def _asset_prompt_provenance(
+    data: dict,
+    asset: dict,
+    story_context: str,
+    project_visual_style: str,
+    style_skill_id: str,
+    style_skill: str,
+    global_visual: dict | None,
+) -> dict:
+    overview, overview_hash = _confirmed_director_overview(data)
+    return {
+        "method_version": ASSET_DESIGN_METHOD_VERSION,
+        "asset_definition_hash": stable_fingerprint({
+            "name": asset.get("name"), "type": asset.get("type"),
+            "notes": asset.get("source_notes") or asset.get("notes"),
+            "base_asset_id": asset.get("base_asset_id"), "state_name": asset.get("state_name"),
+            "state_changes": asset.get("state_changes"),
+        }),
+        "story_context_hash": stable_fingerprint(story_context),
+        "director_overview_hash": overview_hash,
+        "project_visual_style_hash": stable_fingerprint(project_visual_style),
+        "asset_style_skill_id": style_skill_id,
+        "asset_style_skill_hash": stable_fingerprint(style_skill),
+        "global_visual_revision": int((global_visual or {}).get("revision") or 0),
+        "global_visual_hash": stable_fingerprint({
+            "visual_bible": (global_visual or {}).get("visual_bible") or {},
+            "cards": (global_visual or {}).get("cards") or [],
+        }) if global_visual else "",
+        "created_at": datetime.now().isoformat(timespec="seconds"),
+        "director_overview_used": bool(overview),
+    }
+
+
+def _asset_prompt_stale_reasons(
+    data: dict,
+    asset: dict,
+    project_visual_style: str,
+    style_skill_id: str,
+    style_skill: str,
+    global_visual: dict | None,
+) -> list[str]:
+    saved = asset.get("prompt_provenance")
+    if not isinstance(saved, dict) or not saved:
+        return []
+    current = _asset_prompt_provenance(
+        data, asset, _asset_story_context(data, str(asset.get("id") or "")),
+        project_visual_style, style_skill_id, style_skill, global_visual,
+    )
+    checks = (
+        ("method_version", "资产设计方法已升级"),
+        ("asset_definition_hash", "资产设定已修改"),
+        ("story_context_hash", "资产关联剧情已修改"),
+        ("director_overview_hash", "已确认导演总阐述已修改"),
+        ("project_visual_style_hash", "项目视觉风格已修改"),
+        ("asset_style_skill_id", "资产风格 Skill 已切换"),
+        ("asset_style_skill_hash", "资产风格 Skill 内容已修改"),
+        ("global_visual_revision", "全局视觉定调发布版本已更新"),
+        ("global_visual_hash", "全局视觉定调内容已修改"),
+    )
+    return [message for key, message in checks if saved.get(key) != current.get(key)]
 
 
 def _default_asset_prompt_system() -> str:
-    from ..routers.settings import ASSET_GEN_SYSTEM_PROMPT_V2
-    return ASSET_GEN_SYSTEM_PROMPT_V2
+    from ..routers.settings import ASSET_GEN_SYSTEM_PROMPT_V3
+    return ASSET_GEN_SYSTEM_PROMPT_V3
+
+
+def _adapt_layout_render_language(type_layout: str, project_visual_style: str) -> str:
+    """只替换媒介执行语言，绝不改变资产板构图、视图数量和位置。"""
+    if not _visual_style_prefers_2d(project_visual_style):
+        return type_layout
+    replacements = {
+        "高端 3D 动画电影": "专业二维动画电影",
+        "高端 3D 动画": "专业二维动画",
+        "PBR 金属、玻璃、橡胶材质，真实倒角、接触阴影、电影级棚拍光，清晰三维体积": "清晰稳定的轮廓线、金属/玻璃/橡胶材质色块、结构转折阴影与统一二维棚拍光色",
+        "PBR 金属/玻璃/橡胶材质，真实体积、倒角、反射和接触阴影": "金属/玻璃/橡胶的二维材质区分、稳定高光形状、结构转折和接触阴影",
+        "PBR 玻璃/金属/塑料材质，真实折射、反射、厚度和接触阴影": "玻璃/金属/塑料的二维材质区分、可读透明层次、高光形状、厚度和接触阴影",
+        "PBR 金属/混凝土/水面材质，体积光，全局光照，真实阴影和景深": "金属/混凝土/水面的二维材质区分、分层光影、空气透视、稳定投影和清晰空间纵深",
+        "PBR 布料材质、真实皮肤次表面散射、清晰三维体积、电影动画角色质感": "可制作的布料色块、稳定肤色层次、清晰轮廓和统一二维动画角色质感",
+        "PBR 布料、湿润材质、真实皮肤和电影级棚拍光": "布料与湿润表面的二维材质层次、稳定肤色和统一二维棚拍光色",
+        "真实体积光": "分层光影",
+        "真实三维体积": "清晰二维结构体积",
+        "绝对不要二维、赛璐璐、漫画、手绘插画或扁平卡通。": "严格服从项目指定的二维动画媒介、线条、色块与阴影规则，不得转成照片写实或默认三维渲染。",
+        "绝对不要二维、赛璐璐、漫画、手绘、厚涂插画、水彩、油画、平面卡通、Q版、低多边形玩具感。": "严格服从项目指定的二维动画媒介、线条、色块与阴影规则，不得转成照片写实、默认三维渲染或塑料玩具感。",
+        "不要二维图标、插画或平面设计。": "保持项目二维动画资产的结构清晰度，不得退化成图标、标志或无体积的平面符号。",
+        "不要二维插画、线稿或玩具塑料感。": "保持项目二维动画线条和材质规则，不得转成照片写实、默认三维或塑料玩具感。",
+    }
+    adapted = type_layout
+    for source, target in replacements.items():
+        adapted = adapted.replace(source, target)
+    return adapted
+
+
+def _global_visual_reference_cards(global_visual: dict | None, asset_type: str) -> list[dict]:
+    """按资产职责选择定调图，避免把角色内容污染进道具/载具或场景结构。"""
+    if not global_visual:
+        return []
+    allowed = {
+        "character": ("character_world",),
+        "location": ("world", "day", "night"),
+        # 道具和载具只继承视觉圣经文字；通用定调图里的角色/环境容易污染其纯资产板。
+        "prop": (),
+        "vehicle": (),
+    }.get(asset_type, ())
+    by_id = {str(card.get("card_id") or card.get("id") or ""): card for card in global_visual.get("cards", [])}
+    return [by_id[card_id] for card_id in allowed if card_id in by_id][:2]
 
 
 def _soften_image_safety_terms(prompt: str) -> str:
@@ -346,7 +488,20 @@ def _normalize_voice_preview_text(text: str) -> str:
 @router.get("/api/projects/{pid}/assets")
 def list_assets(pid: str, db: Session = Depends(get_db)):
     data, _ = _get_episode_data(pid, db)
-    return data.get("assets", [])
+    from ..routers.global_visual_direction import published_visual_direction
+    from ..routers.settings import load_asset_style_skill
+    global_visual = published_visual_direction(db, pid)
+    project_visual_style = get_project_visual_style(db, pid)
+    style_id = str((global_visual or {}).get("visual_skill_id") or data.get("asset_style_skill_id") or "cinematic-stylized-3d")
+    style_skill = load_asset_style_skill(style_id)
+    result = []
+    for source in data.get("assets", []):
+        asset = dict(source)
+        asset["prompt_stale_reasons"] = _asset_prompt_stale_reasons(
+            data, source, project_visual_style, style_id, style_skill, global_visual,
+        )
+        result.append(asset)
+    return result
 
 
 @router.get("/api/projects/{pid}/assets/download-final")
@@ -1009,11 +1164,15 @@ async def rewrite_asset_prompt_by_style(pid: str, aid: str, db: Session = Depend
     current_prompt = str(asset.get("gen_prompt") or "").strip()
     asset_type = {"character": "角色", "location": "场景", "prop": "道具", "vehicle": "载具"}.get(asset.get("type"), "资产")
     story_context = _asset_story_context(data, aid)
+    director_overview, _ = _confirmed_director_overview(data)
     prompt = f"""资产类型：{asset_type}
 资产名称：{asset.get("name", aid)}
 资产设定：{asset.get("notes", "")}
 相关剧情上下文（只用于理解身份和用途，不得重新设计）：
 {story_context or "无"}
+
+已确认的导演总阐述（只提取与资产身份、受众、表演定位和美术执行有关的约束，不得把镜头调度画进资产板）：
+{director_overview or "暂无已确认总导演阐述；不得使用未确认草稿"}
 
 当前提示词：
 {current_prompt or "无；请根据资产设定补全一条可生成的资产提示词"}
@@ -1026,6 +1185,8 @@ async def rewrite_asset_prompt_by_style(pid: str, aid: str, db: Session = Depend
 
 已发布的全局视觉定调（如有，优先级高于通用模板）：
 {global_prompt or "暂无；沿用兼容模式"}
+
+{ASSET_DESIGN_METHOD}
 """
     instruction = """你是资产提示词编辑器。只输出一条可直接生图的中文提示词，不要解释。
 任务是按项目视觉风格、项目资产风格 Skill 和已发布的全局视觉定调共同改写当前提示词；项目视觉风格优先于通用默认模板，已发布母版是其具体执行版本。绝不是重新分析剧本或重新设计资产。
@@ -1044,14 +1205,20 @@ async def rewrite_asset_prompt_by_style(pid: str, aid: str, db: Session = Depend
     rewritten = _prepend_asset_style_skill(rewritten, style_skill)
     if project_visual_style and project_visual_style not in rewritten:
         rewritten = f"{rewritten.strip()}\n\n【项目视觉风格】\n{project_visual_style}"
-    return {"prompt": rewritten, "asset_id": aid, "style_skill_id": style_id}
+    return {
+        "prompt": rewritten,
+        "asset_id": aid,
+        "style_skill_id": style_id,
+        "director_overview_used": bool(director_overview),
+        "method_version": ASSET_DESIGN_METHOD_VERSION,
+    }
 
 
 @router.post("/api/projects/{pid}/assets/{aid}/generate")
 async def generate_asset_image(pid: str, aid: str, body: dict | None = None, db: Session = Depends(get_db)):
     """兼容旧同步接口。
 
-    状态资产仍由 helper 执行“主资产母图”派生规则；不得使用任何其他状态变体作为参考；
+    平行状态从主资产母图独立派生；明确的累积状态只读取直接父状态；
     并允许病号服、泳衣、校服、睡衣、制服、战斗服、防护服等状态服装变化；
     儿童或青少年下水状态仍会被安全改写为保守运动训练服。
     """
@@ -1102,6 +1269,7 @@ async def _generate_asset_image_now(pid: str, aid: str, body: dict, db: Session,
     project_visual_style = get_project_visual_style(db, pid)
     asset_style_skill_id = str((published_global_visual or {}).get("visual_skill_id") or data.get("asset_style_skill_id") or "cinematic-stylized-3d")
     asset_style_skill = load_asset_style_skill(asset_style_skill_id)
+    director_overview, _director_overview_hash = _confirmed_director_overview(data, limit=1800)
 
     if custom_prompt:
         # 用户手动编辑了提示词 → 跳过 LLM，直发 Runninghub
@@ -1180,10 +1348,16 @@ async def _generate_asset_image_now(pid: str, aid: str, body: dict, db: Session,
         # 加载用户自定义的系统提示词模板
         default_system_prompt = _default_asset_prompt_system()
         system_template = saved_settings.get("asset_gen_system_prompt") or default_system_prompt
-        if "ASSET_PROMPT_SYSTEM_V2" not in system_template:
+        if "ASSET_PROMPT_SYSTEM_V3" not in system_template:
             system_template = default_system_prompt
 
-        prompt_system = system_template.format(style=style, type_layout=type_layout)
+        type_layout = _adapt_layout_render_language(type_layout, project_visual_style)
+
+        prompt_system = (
+            system_template.format(style=style, type_layout=type_layout)
+            + "\n\n"
+            + ASSET_DESIGN_METHOD
+        )
         story_context = _asset_story_context(data, aid)
 
         if is_state_variant:
@@ -1193,6 +1367,16 @@ async def _generate_asset_image_now(pid: str, aid: str, body: dict, db: Session,
             state_story_context = story_context or base_context or "无"
             if asset_type == "character":
                 state_story_context = "仅用于理解状态来源；生成图必须是纯色棚拍资产板，不允许出现剧情场景。"
+            if is_cumulative_variant:
+                state_reference_rule = (
+                    "参考图是本状态的直接父状态，必须完整保留父状态已经确定的身份、脸型、体型比例、结构、"
+                    "服装、头盔、装备和材质；本次只增加 state_changes 指定的新变化。不得退回最初母体，也不得重新设计。"
+                )
+            else:
+                state_reference_rule = (
+                    "参考图是主资产母图，只用于锁定基础身份、脸型、体型比例、结构或场景几何；"
+                    "本次只增加 state_changes 指定的新变化，不使用无关状态变体作为参考。"
+                )
             prompt_user = f"""资产类型: {type_cn}状态资产
 状态资产名称: {asset_name}
 基础资产: {asset.get("base_asset_id", "")} {base_name}
@@ -1202,9 +1386,11 @@ async def _generate_asset_image_now(pid: str, aid: str, body: dict, db: Session,
 补充描述: {asset_notes}
 故事上下文:
 {state_story_context}
+已确认的导演总阐述（只用于锁定受众、人物定位、美术和材质气质，不得改变父级身份与版式）:
+{director_overview or "暂无已确认总导演阐述；不得使用未确认草稿"}
 视觉风格: {style}
 
-请写一条中文 image-to-image prompt。必须明确：参考图是主资产母图，只用于锁定基础身份/脸型/体型比例/结构/场景几何；本次只把“状态变化”加到指定部位。允许改变当前状态需要的服装或装备，例如病号服、泳衣/下水训练服、校服、睡衣、制服、战斗服、礼服、防护服、职业装；但如果角色可能是儿童或青少年，泳池/游泳/下水状态必须写成保守运动训练服或下水训练服，只描述湿发、衣物水痕、发梢水滴，不强调皮肤、裸露、身体曲线或性感。不要换脸、不要改变身高体型比例、不要改变角色核心辨识特征、不要换地点结构或重新设计。禁止描述为“基于上一个状态变体继续变化”。"""
+请写一条中文 image-to-image prompt。必须明确：{state_reference_rule}允许改变当前状态需要的服装或装备，例如病号服、泳衣/下水训练服、校服、睡衣、制服、战斗服、礼服、防护服、职业装；但如果角色可能是儿童或青少年，泳池/游泳/下水状态必须写成保守运动训练服或下水训练服，只描述湿发、衣物水痕、发梢水滴，不强调皮肤、裸露、身体曲线或性感。不要换脸、不要改变身高体型比例、不要改变角色核心辨识特征、不要换地点结构或重新设计。"""
         else:
             memory_hook = ""
             if asset_type == "character":
@@ -1233,6 +1419,8 @@ async def _generate_asset_image_now(pid: str, aid: str, body: dict, db: Session,
 描述: {asset_notes}
 故事上下文:
 {story_context or "无"}
+已确认的导演总阐述（只用于锁定叙事功能、受众、人物定位和美术气质，不得把镜头调度或剧情动作画进资产板）:
+{director_overview or "暂无已确认总导演阐述；不得使用未确认草稿"}
 视觉风格: {style}
 {memory_hook}
 请写一条中文 text-to-image prompt:"""
@@ -1267,6 +1455,13 @@ async def _generate_asset_image_now(pid: str, aid: str, body: dict, db: Session,
     # model. Built-in style skills are reusable suggestions and may never turn a human
     # into a robot or force a 2D project back to the legacy 3D default.
     image_prompt = f"{_asset_identity_lock(asset, project_visual_style)}\n\n{image_prompt}".strip()
+    if director_overview:
+        image_prompt = (
+            f"{image_prompt.strip()}\n\n"
+            "【已确认导演资产约束】仅继承其中与受众、资产身份、角色定位、材质和美术气质有关的要求；"
+            "不得把镜头运动、表演过程或剧情场面画进生产资产板。\n"
+            f"{director_overview}"
+        )
     prompt_core = image_prompt.strip()
     image_prompt = _soften_image_safety_terms(image_prompt)
     fixed_negative_rules = (
@@ -1342,11 +1537,13 @@ async def _generate_asset_image_now(pid: str, aid: str, body: dict, db: Session,
     if global_visual:
         global_cards = global_visual.get("cards", [])
         global_prompts = [str(item.get("prompt") or "").strip() for item in global_cards if item.get("prompt")]
-        if global_prompts:
+        visual_bible = global_visual.get("visual_bible") if isinstance(global_visual.get("visual_bible"), dict) else {}
+        if global_prompts or visual_bible:
             image_prompt = (
                 f"{image_prompt.strip()}\n\n"
                 "【已发布的全局视觉母版约束】以下内容只统一画风、材质、色彩与摄影气质，"
                 "不得改变本资产身份、结构、服装、状态与既定版式：\n"
+                + (f"视觉圣经：{json.dumps(visual_bible, ensure_ascii=False)}\n" if visual_bible else "")
                 + "\n".join(f"- {text}" for text in global_prompts[:3])
             )
 
@@ -1359,15 +1556,13 @@ async def _generate_asset_image_now(pid: str, aid: str, body: dict, db: Session,
         )
 
     reference_images: list[str] = []
-    # 普通主资产可读取最多两张全局母版；状态派生仍严格只读直属母资产。
+    # 普通主资产按类型读取定调图；状态派生仍严格只读直属母资产。
     if global_visual and not is_state_variant:
         from ..routers.ai import _asset_to_data_uri
-        for visual in global_visual.get("cards", []):
+        for visual in _global_visual_reference_cards(global_visual, asset_type):
             uri = _asset_to_data_uri(pid, {"path": visual.get("image_path", "")})
             if uri:
                 reference_images.append(uri)
-            if len(reference_images) >= 2:
-                break
     if is_state_variant:
         if not base_asset:
             raise HTTPException(400, f"状态资产 {aid} 缺少有效 base_asset_id，无法从主资产派生")
@@ -1484,6 +1679,16 @@ async def _generate_asset_image_now(pid: str, aid: str, body: dict, db: Session,
 
     # ── 原子写入（持锁 + 重读 DB 最新版本，避免并发覆盖）──
     final_prompt = image_prompt
+    generation_story_context = _asset_story_context(data, aid)
+    prompt_provenance = _asset_prompt_provenance(
+        data,
+        asset,
+        generation_story_context,
+        project_visual_style,
+        asset_style_skill_id,
+        asset_style_skill,
+        published_global_visual,
+    )
 
     def _apply(asset_latest: dict) -> str:
         # 旧图 + 旧 prompt 推入 gen_history（基于 DB 最新数据）
@@ -1501,6 +1706,7 @@ async def _generate_asset_image_now(pid: str, aid: str, body: dict, db: Session,
             "status": "ready",
             "original_filename": f"{asset_name}.png",
             "gen_prompt": prompt_core,
+            "prompt_provenance": prompt_provenance,
             "generation_status": "ready",
             "generation_error": "",
         })

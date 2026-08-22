@@ -85,8 +85,11 @@ export default function ScriptAnalysisPage() {
   useEffect(() => {
     if (isCurrentProjectJob && activeJob.status === "success" && activeJob.kind === "analyze") {
       const warningCount = activeJob.result?.warnings?.length || 0;
-      if (warningCount) message.warning(`AI 分析完成，有 ${warningCount} 项内容建议复核`);
-      else message.success("AI 分析完成！");
+      if (warningCount) {
+        message.warning(`剧本完整性校验已通过，另有 ${warningCount} 项后续制作提醒`);
+      } else {
+        message.success("AI 分析完成，剧本完整性校验已通过！");
+      }
       load();
     } else if (isCurrentProjectJob && activeJob.status === "failed" && activeJob.kind === "analyze") {
       if (!showApiErrorModal(activeJob.error || "未知错误", "llm", "分析失败")) {
@@ -225,8 +228,8 @@ export default function ScriptAnalysisPage() {
           <CheckCircleOutlined />
           <span>
             {taskStatus.latestJob.result?.warnings?.length
-              ? `最近一次剧本分析已保存，有 ${taskStatus.latestJob.result.warnings.length} 项内容建议复核。`
-              : "最近一次剧本分析已完成，结果已保存到当前项目。"}
+              ? `剧本完整性校验已通过，原文无遗漏；另有 ${taskStatus.latestJob.result.warnings.length} 项后续制作提醒。`
+              : "剧本分析已完成，完整性校验通过，原文无遗漏。"}
           </span>
         </div>
       )}

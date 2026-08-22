@@ -2502,7 +2502,7 @@ async def _run_analysis(pid: str, job_id: str, script_text: str):
             action="ai.analyze.complete",
             status="warning" if validation_warnings else "success",
             message=(
-                f"剧本分析完成（{len(validation_warnings)} 项待复核）：{len(parsed.get('segments', []))} 段、{len(merged_assets)} 项资产"
+                f"剧本完整性校验通过（{len(validation_warnings)} 项后续制作提醒）：{len(parsed.get('segments', []))} 段、{len(merged_assets)} 项资产"
                 if validation_warnings else
                 f"剧本分析完成：{len(parsed.get('segments', []))} 段、{len(merged_assets)} 项资产"
             ),

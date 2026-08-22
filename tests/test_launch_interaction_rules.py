@@ -55,3 +55,11 @@ def test_asset_batch_feedback_uses_real_progress_not_placeholder() -> None:
     assert '<Progress percent={35}' not in frontend
     assert "asyncio.as_completed" in backend
     assert 'progress=completed' in backend
+
+
+def test_script_analysis_distinguishes_integrity_from_production_reminders() -> None:
+    source = read("frontend/src/pages/ScriptAnalysisPage.tsx")
+
+    assert "剧本完整性校验已通过，原文无遗漏" in source
+    assert "后续制作提醒" in source
+    assert "内容建议复核" not in source

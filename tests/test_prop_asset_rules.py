@@ -27,13 +27,14 @@ def test_generation_keeps_source_notes_separate_from_visual_observation() -> Non
     assert 'asset_latest["notes"] = detailed_note' not in source
 
 
-def test_prop_generation_forbids_people_and_humanoid_scale_references() -> None:
+def test_prop_generation_forbids_people_and_all_scale_references() -> None:
     source = (ROOT / "backend/app/routers/assets.py").read_text("utf-8")
 
     assert '\u9053\u5177\u65e0\u4eba\u786c\u7ea6\u675f' in source
-    assert '\u7981\u6b62\u4f7f\u7528\u4eba\u5f62\u6bd4\u4f8b\u53c2\u7167' in source
+    assert '\u7981\u6b62\u4f7f\u7528\u4efb\u4f55\u6bd4\u4f8b\u53c2\u7167\u7269' in source
     assert '\u624b\u3001\u624b\u81c2\u3001\u8138' in source
-    assert '\u7eaf\u7070\u7acb\u65b9\u4f53\u3001\u957f\u65b9\u4f53\u6216\u5706\u67f1\u4f53' in source
+    assert '\u4e0d\u5f97\u51fa\u73b0\u7eaf\u7070\u7acb\u65b9\u4f53\u3001\u957f\u65b9\u4f53\u3001\u5706\u67f1\u4f53' in source
+    assert '\u6bd4\u4f8b\u5c3a\u3001\u5c3a\u5bf8\u6807\u8bb0\u6216\u5176\u4ed6\u5360\u4f4d\u51e0\u4f55\u4f53' in source
 
 
 def test_talking_motorcycle_uses_vehicle_character_rules() -> None:

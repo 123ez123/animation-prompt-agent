@@ -96,22 +96,21 @@ export default function PromptGenerationPage() {
     return () => window.removeEventListener("beforeunload", handler);
   }, [isDirty]);
 
-  // 全局 job store
-  const activeJob = useJobStore((s) => s.active);
+  // 按项目和任务类型取状态，其他任务不能覆盖本页的进度。
+  const trackedJob = useJobStore((s) => s.getJob(pid, "generate_prompts"));
   const startTracking = useJobStore((s) => s.startTracking);
   const refreshStatus = useJobStore((s) => s.refreshStatus);
-  const setActiveJob = useJobStore((s) => s.setActive);
+  const updateJob = useJobStore((s) => s.updateJob);
   const taskStatus = useProjectTaskStatus(pid, ["generate_prompts"]);
   const operationReceipt = usePersistentOperationReceipt(pid, "prompts");
 
-  const isCurrentProjectJob = activeJob.projectId === pid;
-  const legacyJobRunning = isCurrentProjectJob && activeJob.status === "running" && activeJob.kind === "generate_prompts";
+  const legacyJobRunning = trackedJob?.status === "pending" || trackedJob?.status === "running";
   const jobRunning = taskStatus.isRunning || legacyJobRunning;
-  const progress = activeJob.result?.progress || 0;
-  const total = activeJob.result?.total || 0;
-  const currentSeg = activeJob.result?.current_segment || "";
-  const jobStage = activeJob.result?.stage || "";
-  const jobMessage = activeJob.result?.message || taskStatus.runningJob?.progress || "";
+  const progress = trackedJob?.result?.progress || 0;
+  const total = trackedJob?.result?.total || 0;
+  const currentSeg = trackedJob?.result?.current_segment || "";
+  const jobStage = trackedJob?.result?.stage || "";
+  const jobMessage = trackedJob?.result?.message || taskStatus.runningJob?.progress || "";
   const promptStageText: Record<string, string> = {
     generating: "正在读取剧本、导演阐述和资产参考，生成视频提示词",
     done: "提示词生成完成",
@@ -147,32 +146,32 @@ export default function PromptGenerationPage() {
 
   // 页面挂载时恢复轮询
   useEffect(() => {
-    if (isCurrentProjectJob && activeJob.jobId && activeJob.status === "running" && activeJob.kind === "generate_prompts") {
-      refreshStatus();
+    if (trackedJob?.jobId && (trackedJob.status === "pending" || trackedJob.status === "running")) {
+      void refreshStatus(trackedJob.jobId);
     }
-  }, []);
+  }, [refreshStatus, trackedJob?.jobId, trackedJob?.status]);
 
   // 监听 job 完成
   useEffect(() => {
-    if (isCurrentProjectJob && activeJob.status === "success" && activeJob.kind === "generate_prompts") {
-      const skipped = activeJob.result?.skipped || [];
+    if (trackedJob?.status === "success") {
+      const skipped = trackedJob.result?.skipped || [];
       if (skipped.length > 0) {
         message.warning(
-          `已生成 ${activeJob.result?.count || activeJob.result?.progress || 0} 条，${skipped.length} 段跳过: ${skipped.map((s: any) => s.segment_id).join(", ")}`,
+          `已生成 ${trackedJob.result?.count || trackedJob.result?.progress || 0} 条，${skipped.length} 段跳过: ${skipped.map((s: any) => s.segment_id).join(", ")}`,
           8,
         );
       } else {
-        message.success(`已生成 ${activeJob.result?.count || activeJob.result?.progress || 0} 条提示词`);
+        message.success(`已生成 ${trackedJob.result?.count || trackedJob.result?.progress || 0} 条提示词`);
       }
       load();
-    } else if (isCurrentProjectJob && activeJob.status === "failed" && activeJob.kind === "generate_prompts") {
-      if (!showApiErrorModal(activeJob.error || "未知错误", "llm", "生成失败")) {
-        message.error(`生成失败: ${activeJob.error || "未知错误"}`);
+    } else if (trackedJob?.status === "failed") {
+      if (!showApiErrorModal(trackedJob.error || "未知错误", "llm", "生成失败")) {
+        message.error(`生成失败: ${trackedJob.error || "未知错误"}`);
       }
-    } else if (isCurrentProjectJob && activeJob.status === "canceled" && activeJob.kind === "generate_prompts") {
+    } else if (trackedJob?.status === "canceled") {
       message.warning("已取消提示词生成任务");
     }
-  }, [activeJob.status]);
+  }, [trackedJob?.status]);
 
   const handleGenerate = async () => {
     if (!pid) return;
@@ -204,13 +203,13 @@ export default function PromptGenerationPage() {
   };
 
   const handleCancelGenerate = async () => {
-    const jobId = taskStatus.runningJob?.id || activeJob.jobId;
+    const jobId = taskStatus.runningJob?.id || trackedJob?.jobId;
     if (!jobId) return;
     try {
       await cancelJob(jobId);
-      setActiveJob({
+      updateJob(jobId, {
         status: "canceled",
-        result: { ...(activeJob.result || {}), stage: "canceled", message: "用户已取消任务" },
+        result: { ...(trackedJob?.result || {}), stage: "canceled", message: "用户已取消任务" },
         error: "用户取消任务",
       });
       void taskStatus.refresh();
@@ -387,37 +386,37 @@ export default function PromptGenerationPage() {
         </div>
       )}
 
-      {!jobRunning && isCurrentProjectJob && activeJob.status === "canceled" && activeJob.kind === "generate_prompts" && (
+      {!jobRunning && trackedJob?.status === "canceled" && (
         <div className="status-banner failed">
           <span>已取消提示词生成，已有内容不会被覆盖。</span>
         </div>
       )}
 
       {/* Success banner */}
-      {!jobRunning && isCurrentProjectJob && activeJob.status === "success" && activeJob.kind === "generate_prompts" && prompts.length > 0 && (
+      {!jobRunning && trackedJob?.status === "success" && prompts.length > 0 && (
         <div className="status-banner success">
           <CheckCircleOutlined />
           <span>提示词已全部生成完成（{prompts.length} 段）</span>
         </div>
       )}
 
-      {!jobRunning && taskStatus.latestJob?.status === "success" && !isCurrentProjectJob && prompts.length > 0 && (
+      {!jobRunning && taskStatus.latestJob?.status === "success" && !trackedJob && prompts.length > 0 && (
         <div className="status-banner success">
           <CheckCircleOutlined />
           <span>最近一次提示词生成已完成，{prompts.length} 个分段的结果已保存。</span>
         </div>
       )}
 
-      {!jobRunning && taskStatus.latestJob?.status === "failed" && !isCurrentProjectJob && (
+      {!jobRunning && taskStatus.latestJob?.status === "failed" && !trackedJob && (
         <div className="status-banner failed">
           <span>最近一次提示词生成失败：{taskStatus.latestJob.error || "未知错误"}</span>
         </div>
       )}
 
       {/* Failed banner */}
-      {!jobRunning && isCurrentProjectJob && activeJob.status === "failed" && activeJob.kind === "generate_prompts" && (
+      {!jobRunning && trackedJob?.status === "failed" && (
         <div className="status-banner failed">
-          <span>❌ 生成失败: {activeJob.error || "未知错误"}</span>
+          <span>❌ 生成失败: {trackedJob.error || "未知错误"}</span>
           {prompts.length > 0 && (
             <span style={{ color: "var(--text-secondary)", fontSize: 12 }}>
               已有 {prompts.length} 段部分结果，可继续编辑或重新生成
@@ -447,7 +446,7 @@ export default function PromptGenerationPage() {
             <div className="prompt-segment-strip">
               {prompts.map((item, idx) => {
                 const isCurrent = jobRunning && currentSeg === item.segment_id;
-                const wasJustDone = !jobRunning && activeJob.result?.progress && idx < activeJob.result.progress;
+                const wasJustDone = !jobRunning && trackedJob?.result?.progress && idx < trackedJob.result.progress;
                 const isSelected = (activePromptId || prompts[0]?.segment_id) === item.segment_id;
                 return (
                   <button
@@ -478,7 +477,7 @@ export default function PromptGenerationPage() {
             {prompts.filter((item) => item.segment_id === (activePromptId || prompts[0]?.segment_id)).map((item) => {
               const idx = prompts.findIndex((prompt) => prompt.segment_id === item.segment_id);
               const isCurrent = jobRunning && currentSeg === item.segment_id;
-              const wasJustDone = !jobRunning && activeJob.result?.progress && idx < activeJob.result.progress;
+              const wasJustDone = !jobRunning && trackedJob?.result?.progress && idx < trackedJob.result.progress;
               const isCopied = copiedId === item.segment_id;
 
               return (

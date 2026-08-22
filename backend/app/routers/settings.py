@@ -313,7 +313,27 @@ class AppSettings(BaseModel):
 def _load_from_file() -> dict:
     if SETTINGS_FILE.exists():
         try:
-            return json.loads(SETTINGS_FILE.read_text("utf-8"))
+            saved = json.loads(SETTINGS_FILE.read_text("utf-8"))
+            if not isinstance(saved, dict):
+                return {}
+
+            # 某些旧版 Windows 环境曾把 UTF-8 中文再次按 Latin-1 解读后保存，
+            # 例如“电影”会变成“çµå½±”。只迁移用户可见的中文设置，绝不处理密钥。
+            changed = False
+            for key in ("prompt_detail_mode", "asset_gen_style", "asset_gen_system_prompt"):
+                value = saved.get(key)
+                if not isinstance(value, str) or not any("\x80" <= char <= "\x9f" for char in value):
+                    continue
+                try:
+                    repaired = value.encode("latin-1").decode("utf-8")
+                except UnicodeError:
+                    continue
+                if repaired != value:
+                    saved[key] = repaired
+                    changed = True
+            if changed:
+                _save_to_file(saved)
+            return saved
         except (json.JSONDecodeError, OSError):
             pass
     return {}

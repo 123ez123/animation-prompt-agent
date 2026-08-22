@@ -1,146 +1,193 @@
 import { create } from "zustand";
 import { getJob } from "../api/client";
 
-const JOB_STORAGE_KEY = "animation_prompt_agent_active_job";
+const JOB_STORAGE_KEY = "animation_prompt_agent_active_jobs";
+const LEGACY_JOB_STORAGE_KEY = "animation_prompt_agent_active_job";
+const TERMINAL_STATUSES = new Set(["success", "failed", "canceled"]);
 
 export interface JobState {
-  jobId: string | null;
-  projectId: string | null;
-  kind: string | null;
+  jobId: string;
+  projectId: string;
+  kind: string;
   status: "pending" | "running" | "success" | "failed" | "canceled" | null;
   result: any;
   error: string | null;
+  trackedAt: number;
 }
 
 interface JobStore {
-  // 当前活跃的 job（全局唯一，同一时间只有一个 AI 任务在跑）
-  active: JobState;
-  // 轮询定时器
-  _timer: ReturnType<typeof setInterval> | null;
+  // 任务必须按 ID 独立保存：不同项目或不同类型的 AI 任务可以同时运行。
+  activeById: Record<string, JobState>;
+  // 每个任务各自轮询，不能让后启动的任务取消先启动的任务。
+  _timers: Record<string, ReturnType<typeof setInterval>>;
 
-  // 开始追踪一个 job
   startTracking: (jobId: string, kind: string, projectId: string) => void;
-  // 停止追踪（job 完成或失败时自动调用）
-  stopTracking: () => void;
-  // 刷新 job 状态（供页面挂载时调用，检查是否有遗留的 running job）
-  refreshStatus: () => Promise<void>;
-  // 直接设置状态（页面 mount 时恢复）
-  setActive: (state: Partial<JobState>) => void;
+  stopTracking: (jobId?: string) => void;
+  refreshStatus: (jobId?: string) => Promise<void>;
+  updateJob: (jobId: string, state: Partial<JobState>) => void;
+  getJob: (projectId: string | undefined, kind: string) => JobState | null;
 }
 
-function loadStoredJob(): JobState {
+function isTrackable(job: JobState): boolean {
+  return Boolean(job.jobId) && !TERMINAL_STATUSES.has(job.status || "");
+}
+
+function normalizeJob(value: any): JobState | null {
+  if (!value?.jobId || !value?.projectId || !value?.kind) return null;
+  const job: JobState = {
+    jobId: value.jobId,
+    projectId: value.projectId,
+    kind: value.kind,
+    status: value.status || "running",
+    result: value.result ?? null,
+    error: value.error ?? null,
+    trackedAt: typeof value.trackedAt === "number" ? value.trackedAt : Date.now(),
+  };
+  return isTrackable(job) ? job : null;
+}
+
+function loadStoredJobs(): Record<string, JobState> {
   try {
-    const raw = window.localStorage.getItem(JOB_STORAGE_KEY);
-    if (!raw) return { jobId: null, projectId: null, kind: null, status: null, result: null, error: null };
-    const parsed = JSON.parse(raw);
-    const restored = {
-      jobId: parsed.jobId || null,
-      projectId: parsed.projectId || null,
-      kind: parsed.kind || null,
-      status: parsed.status || null,
-      result: parsed.result || null,
-      error: parsed.error || null,
-    };
-    // 只恢复真正仍在执行的任务。历史成功/失败任务应留在任务中心，不能在
-    // 用户重新进入项目时再次弹窗打断工作。
-    if (["success", "failed", "canceled"].includes(restored.status || "")) {
+    const stored = window.localStorage.getItem(JOB_STORAGE_KEY);
+    const legacy = window.localStorage.getItem(LEGACY_JOB_STORAGE_KEY);
+    const parsed = stored ? JSON.parse(stored) : legacy ? [JSON.parse(legacy)] : [];
+    const values = Array.isArray(parsed) ? parsed : Object.values(parsed || {});
+    const jobs = values.reduce<Record<string, JobState>>((all, value) => {
+      const job = normalizeJob(value);
+      if (job) all[job.jobId] = job;
+      return all;
+    }, {});
+
+    // 旧版本只保存一个任务；读取后立刻升级为多任务格式，避免之后覆盖它。
+    if (legacy) window.localStorage.removeItem(LEGACY_JOB_STORAGE_KEY);
+    if (Object.keys(jobs).length) {
+      window.localStorage.setItem(JOB_STORAGE_KEY, JSON.stringify(jobs));
+    } else {
       window.localStorage.removeItem(JOB_STORAGE_KEY);
-      return { jobId: null, projectId: null, kind: null, status: null, result: null, error: null };
     }
-    return restored;
+    return jobs;
   } catch {
-    return { jobId: null, projectId: null, kind: null, status: null, result: null, error: null };
+    return {};
   }
 }
 
-function saveStoredJob(state: JobState) {
+function saveStoredJobs(jobs: Record<string, JobState>) {
   try {
-    if (!state.jobId || ["success", "failed", "canceled"].includes(state.status || "")) {
+    const running = Object.fromEntries(
+      Object.entries(jobs).filter(([, job]) => isTrackable(job)),
+    );
+    if (Object.keys(running).length) {
+      window.localStorage.setItem(JOB_STORAGE_KEY, JSON.stringify(running));
+    } else {
       window.localStorage.removeItem(JOB_STORAGE_KEY);
-      return;
     }
-    window.localStorage.setItem(JOB_STORAGE_KEY, JSON.stringify(state));
+    window.localStorage.removeItem(LEGACY_JOB_STORAGE_KEY);
   } catch {
     // 本地存储不可用时不影响任务本身，页面内状态仍然可用。
   }
 }
 
-export const useJobStore = create<JobStore>((set, get) => ({
-  active: loadStoredJob(),
-  _timer: null,
+export const useJobStore = create<JobStore>((set, get) => {
+  const stopTimer = (jobId: string) => {
+    const timer = get()._timers[jobId];
+    if (!timer) return;
+    clearInterval(timer);
+    set((state) => {
+      const { [jobId]: _removed, ...timers } = state._timers;
+      return { _timers: timers };
+    });
+  };
 
-  startTracking: (jobId: string, kind: string, projectId: string) => {
-    // 清除旧定时器
-    const old = get()._timer;
-    if (old) clearInterval(old);
-
-    const active = { jobId, projectId, kind, status: "running" as const, result: null, error: null };
-    saveStoredJob(active);
-    set({ active });
-
-    // 立即轮询一次
-    get().refreshStatus();
-
-    // 每 3 秒轮询
+  const ensurePolling = (jobId: string) => {
+    if (get()._timers[jobId]) return;
     const timer = setInterval(() => {
-      const { active } = get();
-      if (!active.jobId || active.status === "success" || active.status === "failed" || active.status === "canceled") {
-        clearInterval(timer);
-        set({ _timer: null });
+      const job = get().activeById[jobId];
+      if (!job || !isTrackable(job)) {
+        stopTimer(jobId);
         return;
       }
-      get().refreshStatus();
+      void get().refreshStatus(jobId);
     }, 3000);
+    set((state) => ({ _timers: { ...state._timers, [jobId]: timer } }));
+  };
 
-    set({ _timer: timer });
-  },
+  return {
+    activeById: loadStoredJobs(),
+    _timers: {},
 
-  stopTracking: () => {
-    const timer = get()._timer;
-    if (timer) {
-      clearInterval(timer);
-      set({ _timer: null });
-    }
-    // 不清除 active，让页面能看到最后的状态
-  },
-
-  refreshStatus: async () => {
-    const { active } = get();
-    if (!active.jobId) return;
-
-    try {
-      const job = await getJob(active.jobId);
-      const nextActive = {
-        ...active,
-        status: job.status as JobState["status"],
-        result: job.result,
-        error: job.error,
+    startTracking: (jobId, kind, projectId) => {
+      const active: JobState = {
+        jobId,
+        projectId,
+        kind,
+        status: "running",
+        result: null,
+        error: null,
+        trackedAt: Date.now(),
       };
-      saveStoredJob(nextActive);
-      set({ active: nextActive });
-      if (job.status === "success" || job.status === "failed" || job.status === "canceled") {
-        get().stopTracking();
-      } else if (!get()._timer) {
-        const timer = setInterval(() => {
-          const { active } = get();
-          if (!active.jobId || active.status === "success" || active.status === "failed" || active.status === "canceled") {
-            clearInterval(timer);
-            set({ _timer: null });
-            return;
-          }
-          get().refreshStatus();
-        }, 3000);
-        set({ _timer: timer });
-      }
-    } catch {
-      // 查询失败不计为错误，等待下次轮询
-    }
-  },
+      set((state) => {
+        const activeById = { ...state.activeById, [jobId]: active };
+        saveStoredJobs(activeById);
+        return { activeById };
+      });
+      void get().refreshStatus(jobId);
+      ensurePolling(jobId);
+    },
 
-  setActive: (state: Partial<JobState>) => {
-    set((prev) => ({
-      active: { ...prev.active, ...state },
-    }));
-    saveStoredJob({ ...get().active, ...state });
-  },
-}));
+    stopTracking: (jobId) => {
+      if (jobId) {
+        stopTimer(jobId);
+        return;
+      }
+      Object.keys(get()._timers).forEach(stopTimer);
+    },
+
+    refreshStatus: async (jobId) => {
+      const ids = jobId ? [jobId] : Object.keys(get().activeById);
+      await Promise.all(ids.map(async (id) => {
+        const tracked = get().activeById[id];
+        if (!tracked || !isTrackable(tracked)) return;
+        try {
+          const job = await getJob(id);
+          const current = get().activeById[id];
+          // 取消等终态是用户刚做出的操作，不能被一个较早发出的轮询响应回写。
+          if (!current || TERMINAL_STATUSES.has(current.status || "")) return;
+          const next: JobState = {
+            ...current,
+            status: job.status as JobState["status"],
+            result: job.result,
+            error: job.error,
+          };
+          set((state) => {
+            const activeById = { ...state.activeById, [id]: next };
+            saveStoredJobs(activeById);
+            return { activeById };
+          });
+          if (!isTrackable(next)) stopTimer(id);
+          else ensurePolling(id);
+        } catch {
+          // 查询失败不计为错误，等待该任务自己的下一次轮询。
+        }
+      }));
+    },
+
+    updateJob: (jobId, state) => {
+      const current = get().activeById[jobId];
+      if (!current) return;
+      const next = { ...current, ...state };
+      set((store) => {
+        const activeById = { ...store.activeById, [jobId]: next };
+        saveStoredJobs(activeById);
+        return { activeById };
+      });
+      if (!isTrackable(next)) stopTimer(jobId);
+    },
+
+    getJob: (projectId, kind) => {
+      if (!projectId) return null;
+      return Object.values(get().activeById)
+        .filter((job) => job.projectId === projectId && job.kind === kind)
+        .sort((a, b) => b.trackedAt - a.trackedAt)[0] || null;
+    },
+  };
+});

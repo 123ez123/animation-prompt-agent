@@ -1482,12 +1482,25 @@ html, body, #root {
     margin-left: 0;
   }
 
-  .page-header > div:last-child,
-  .page-header > div:last-child > .ant-space {
+  .page-header-left,
+  .page-header-actions,
+  .page-header-actions > .ant-space {
+    min-width: 0;
     width: 100%;
   }
 
-  .page-header > div:last-child .ant-btn {
+  .page-header-actions > .ant-space {
+    display: flex;
+    flex-wrap: wrap;
+  }
+
+  .page-header-actions .ant-space-item {
+    min-width: 0;
+    max-width: 100%;
+    overflow-wrap: anywhere;
+  }
+
+  .page-header-actions .ant-btn {
     flex: 1;
   }
 

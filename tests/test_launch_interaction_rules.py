@@ -32,19 +32,23 @@ def test_canvas_video_jobs_resume_after_returning_to_page() -> None:
     assert "saveCanvasNow(pid, updated, currentEdges, saveTimerRef)" in source
 
 
-def test_global_jobs_persist_in_local_storage_and_resume_polling() -> None:
+def test_global_jobs_persist_independently_and_resume_polling() -> None:
     source = read("frontend/src/store/jobStore.ts")
 
-    assert "animation_prompt_agent_active_job" in source
-    assert "loadStoredJob()" in source
-    assert "saveStoredJob(nextActive)" in source
-    assert "else if (!get()._timer)" in source
+    assert "animation_prompt_agent_active_jobs" in source
+    assert "animation_prompt_agent_active_job" in source  # migration from the old single-job key
+    assert "loadStoredJobs()" in source
+    assert "activeById: Record<string, JobState>" in source
+    assert "_timers: Record<string, ReturnType<typeof setInterval>>" in source
+    assert "ensurePolling(jobId)" in source
 
 
 def test_prompt_page_only_tracks_prompt_generation_jobs() -> None:
     source = read("frontend/src/pages/PromptGenerationPage.tsx")
 
-    assert source.count('activeJob.status === "running" && activeJob.kind === "generate_prompts"') >= 2
+    assert 'getJob(pid, "generate_prompts")' in source
+    assert 'trackedJob?.status === "pending" || trackedJob?.status === "running"' in source
+    assert "useJobStore((s) => s.active)" not in source
 
 
 def test_asset_batch_feedback_uses_real_progress_not_placeholder() -> None:

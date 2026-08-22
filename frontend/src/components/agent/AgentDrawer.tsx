@@ -39,12 +39,10 @@ export default function AgentDrawer({ pid }: { pid: string }) {
   const queryClient = useQueryClient();
   const navigate = useNavigate();
   const startTracking = useJobStore((s) => s.startTracking);
-  const activeJob = useJobStore((s) => s.active);
+  const trackedJob = useJobStore((s) => s.getJob(pid, "generate_director_statements"));
   const directingTaskStatus = useProjectTaskStatus(pid, ["generate_director_statements"]);
   const directingRunning = directingTaskStatus.isRunning || (
-    activeJob.projectId === pid
-    && activeJob.kind === "generate_director_statements"
-    && (activeJob.status === "pending" || activeJob.status === "running")
+    trackedJob?.status === "pending" || trackedJob?.status === "running"
   );
 
   const loadDirectingData = useCallback(async () => {

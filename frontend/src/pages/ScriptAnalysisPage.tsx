@@ -32,18 +32,17 @@ export default function ScriptAnalysisPage() {
   const [episodeData, setEpisodeData] = useState<any>(null);
   const [loading, setLoading] = useState(true);
 
-  // 全局 job store
-  const activeJob = useJobStore((s) => s.active);
+  // 按项目和任务类型取状态，其他任务不能覆盖本页的进度。
+  const trackedJob = useJobStore((s) => s.getJob(pid, "analyze"));
   const startTracking = useJobStore((s) => s.startTracking);
   const refreshStatus = useJobStore((s) => s.refreshStatus);
-  const setActiveJob = useJobStore((s) => s.setActive);
+  const updateJob = useJobStore((s) => s.updateJob);
   const taskStatus = useProjectTaskStatus(pid, ["analyze"]);
 
-  const isCurrentProjectJob = activeJob.projectId === pid;
-  const legacyJobRunning = isCurrentProjectJob && activeJob.status === "running" && activeJob.kind === "analyze";
+  const legacyJobRunning = trackedJob?.status === "pending" || trackedJob?.status === "running";
   const jobRunning = taskStatus.isRunning || legacyJobRunning;
-  const jobMessage = activeJob.result?.message || taskStatus.runningJob?.progress || "";
-  const jobStage = activeJob.result?.stage || "";
+  const jobMessage = trackedJob?.result?.message || taskStatus.runningJob?.progress || "";
+  const jobStage = trackedJob?.result?.stage || "";
   const analysisStageText: Record<string, string> = {
     analyzing: "正在读取剧本、估算节拍、拆分镜头段落",
     parsing: "正在解析 AI 返回结果，整理资产和分段",
@@ -76,29 +75,29 @@ export default function ScriptAnalysisPage() {
 
   // 页面挂载时恢复轮询
   useEffect(() => {
-    if (isCurrentProjectJob && activeJob.jobId && activeJob.status === "running" && activeJob.kind === "analyze") {
-      refreshStatus();
+    if (trackedJob?.jobId && (trackedJob.status === "pending" || trackedJob.status === "running")) {
+      void refreshStatus(trackedJob.jobId);
     }
-  }, []);
+  }, [refreshStatus, trackedJob?.jobId, trackedJob?.status]);
 
   // 监听 job 完成
   useEffect(() => {
-    if (isCurrentProjectJob && activeJob.status === "success" && activeJob.kind === "analyze") {
-      const warningCount = activeJob.result?.warnings?.length || 0;
+    if (trackedJob?.status === "success") {
+      const warningCount = trackedJob.result?.warnings?.length || 0;
       if (warningCount) {
         message.warning(`剧本完整性校验已通过，另有 ${warningCount} 项后续制作提醒`);
       } else {
         message.success("AI 分析完成，剧本完整性校验已通过！");
       }
       load();
-    } else if (isCurrentProjectJob && activeJob.status === "failed" && activeJob.kind === "analyze") {
-      if (!showApiErrorModal(activeJob.error || "未知错误", "llm", "分析失败")) {
-        message.error(`分析失败: ${activeJob.error || "未知错误"}`);
+    } else if (trackedJob?.status === "failed") {
+      if (!showApiErrorModal(trackedJob.error || "未知错误", "llm", "分析失败")) {
+        message.error(`分析失败: ${trackedJob.error || "未知错误"}`);
       }
-    } else if (isCurrentProjectJob && activeJob.status === "canceled" && activeJob.kind === "analyze") {
+    } else if (trackedJob?.status === "canceled") {
       message.warning("已取消剧本分析任务");
     }
-  }, [activeJob.status]);
+  }, [trackedJob?.status]);
 
   const handleAnalyze = async () => {
     if (!pid) return;
@@ -114,13 +113,13 @@ export default function ScriptAnalysisPage() {
   };
 
   const handleCancelAnalyze = async () => {
-    const jobId = taskStatus.runningJob?.id || activeJob.jobId;
+    const jobId = taskStatus.runningJob?.id || trackedJob?.jobId;
     if (!jobId) return;
     try {
       await cancelJob(jobId);
-      setActiveJob({
+      updateJob(jobId, {
         status: "canceled",
-        result: { ...(activeJob.result || {}), stage: "canceled", message: "用户已取消任务" },
+        result: { ...(trackedJob?.result || {}), stage: "canceled", message: "用户已取消任务" },
         error: "用户取消任务",
       });
       void taskStatus.refresh();
@@ -240,7 +239,7 @@ export default function ScriptAnalysisPage() {
         </div>
       )}
 
-      {!jobRunning && isCurrentProjectJob && activeJob.status === "canceled" && activeJob.kind === "analyze" && (
+      {!jobRunning && trackedJob?.status === "canceled" && (
         <div className="status-banner failed">
           <span>已取消剧本分析，当前页面数据不会被新的分析结果覆盖。</span>
         </div>

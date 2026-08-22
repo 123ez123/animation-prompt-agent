@@ -10,15 +10,21 @@ def read(path: str) -> str:
 
 def test_global_job_tracking_is_scoped_to_project() -> None:
     store = read("frontend/src/store/jobStore.ts")
-    assert "projectId: string | null" in store
+    assert "activeById: Record<string, JobState>" in store
+    assert "_timers: Record<string, ReturnType<typeof setInterval>>" in store
+    assert "getJob: (projectId: string | undefined, kind: string) => JobState | null" in store
+    assert "updateJob: (jobId: string, state: Partial<JobState>) => void" in store
+    assert "const JOB_STORAGE_KEY = \"animation_prompt_agent_active_jobs\"" in store
     assert "startTracking: (jobId: string, kind: string, projectId: string)" in store
 
-    for path in (
-        "frontend/src/pages/ScriptAnalysisPage.tsx",
-        "frontend/src/pages/PromptGenerationPage.tsx",
-        "frontend/src/components/agent/AgentDrawer.tsx",
+    for path, kind in (
+        ("frontend/src/pages/ScriptAnalysisPage.tsx", "analyze"),
+        ("frontend/src/pages/PromptGenerationPage.tsx", "generate_prompts"),
+        ("frontend/src/components/agent/AgentDrawer.tsx", "generate_director_statements"),
     ):
-        assert "activeJob.projectId === pid" in read(path)
+        page = read(path)
+        assert f'getJob(pid, "{kind}")' in page
+        assert "useJobStore((s) => s.active)" not in page
 
 
 def test_expired_session_returns_frontend_to_login_gate() -> None:

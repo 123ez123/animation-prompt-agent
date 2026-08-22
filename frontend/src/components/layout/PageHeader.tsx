@@ -61,7 +61,7 @@ export default function PageHeader({ icon, title, subtitle, breadcrumb, extra }:
       </div>
 
       {/* Actions */}
-      {extra && <div>{extra}</div>}
+      {extra && <div className="page-header-actions">{extra}</div>}
     </div>
   );
 }

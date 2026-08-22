@@ -149,6 +149,14 @@ animation-prompt-agent/
 - 生成图片结果在 Runninghub 服务器上仅保留 24 小时，系统会自动下载到本地
 - 不要将 8866 端口暴露到公网（无登录鉴权）
 
+## 发布前门禁
+
+发布前可执行以下命令，依次验证后端回归、Python 编译、前端生产构建、生产依赖审计和正在运行服务的健康状态：
+
+```powershell
+python scripts/release_preflight.py --service-url http://127.0.0.1:8866/api/health
+```
+
 ## 换电脑使用
 
 代码可以通过 Git 拉取；第一次在新电脑上需要按上面的步骤安装 Python/Node 依赖，并在设置页重新填写各服务 API Key。密钥不会随 Git 同步。

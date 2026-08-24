@@ -61,6 +61,14 @@ def test_asset_batch_feedback_uses_real_progress_not_placeholder() -> None:
     assert 'progress=completed' in backend
 
 
+def test_asset_autosave_does_not_clear_newer_edits() -> None:
+    source = read("frontend/src/pages/AssetManagementPage.tsx")
+
+    assert "editRevisionRef.current += 1" in source
+    assert "const savingRevision = editRevisionRef.current" in source
+    assert "if (editRevisionRef.current === savingRevision)" in source
+
+
 def test_script_analysis_distinguishes_integrity_from_production_reminders() -> None:
     source = read("frontend/src/pages/ScriptAnalysisPage.tsx")
 

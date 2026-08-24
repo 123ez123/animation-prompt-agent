@@ -174,6 +174,9 @@ export default function AssetManagementPage() {
   const [saving, setSaving] = useState(false);
   const [downloadingFinalAssets, setDownloadingFinalAssets] = useState(false);
   const [isDirty, setIsDirty] = useState(false);
+  // 保存请求期间仍可能继续输入。用修订号区分“本次已保存的快照”和
+  // 请求发出后产生的新编辑，避免旧请求成功时误清除新改动。
+  const editRevisionRef = useRef(0);
 
   const load = useCallback(async () => {
     if (!pid) return;
@@ -193,6 +196,7 @@ export default function AssetManagementPage() {
       setAssets(asts);
       setAssetStyleSkills(styles);
       setGlobalVisual(visual.data || null);
+      editRevisionRef.current = 0;
       setIsDirty(false);
     } catch {}
     setLoading(false);
@@ -201,6 +205,7 @@ export default function AssetManagementPage() {
   useEffect(() => { load(); }, [load]);
 
   const handleNameChange = (aid: string, name: string) => {
+    editRevisionRef.current += 1;
     setAssets((prev) =>
       prev.map((a) => (a.id === aid ? { ...a, name, name_edited: true } : a))
     );
@@ -306,6 +311,7 @@ export default function AssetManagementPage() {
     setEditPrompt(prompt);
     if (!viewAsset) return;
     const updated = { ...viewAsset, gen_prompt: prompt };
+    editRevisionRef.current += 1;
     setViewAsset(updated);
     setAssets((prev) => prev.map((asset) => (asset.id === updated.id ? updated : asset)));
     setIsDirty(true);
@@ -713,6 +719,7 @@ export default function AssetManagementPage() {
 
   const handleSave = async (silent = false) => {
     if (!pid || !episodeData) return;
+    const savingRevision = editRevisionRef.current;
     setSaving(true);
     const data = { ...episodeData };
     // 资产设定页只更新资产清单；导演阐述已经拆到独立页面，避免在这里误覆盖。
@@ -759,7 +766,9 @@ export default function AssetManagementPage() {
     try {
       const res = await saveDocument(pid, "episode", data, docVersion);
       setDocVersion(res.version);
-      setIsDirty(false);
+      if (editRevisionRef.current === savingRevision) {
+        setIsDirty(false);
+      }
       if (!silent) {
         operationReceipt.recordSuccess("资产设定已保存", "名称、说明和提示词修改已经写入项目");
         message.success("已保存");

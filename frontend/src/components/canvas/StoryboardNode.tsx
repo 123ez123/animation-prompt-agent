@@ -589,9 +589,13 @@ function StoryboardNode({ data, selected, id }: NodeProps) {
             {mentionMenuOpen && connectedImages.length > 0 && (
               <div className="canvas-mention-menu">
                 {connectedImages.map((img, i) => (
-                  <button key={img.nodeId} onMouseDown={(event) => event.preventDefault()} onClick={(event) => {
+                  <button key={img.nodeId} onPointerDown={(event) => {
+                    event.preventDefault();
                     event.stopPropagation();
                     insertMentionAtCursor(formatStableMention(img.assetId ? "asset" : "node", img.assetId || img.nodeId));
+                  }} onMouseDown={(event) => { event.preventDefault(); event.stopPropagation(); }} onClick={(event) => {
+                    event.preventDefault();
+                    event.stopPropagation();
                   }}>
                     <span>@图{i + 1}</span>{img.name || img.nodeId}
                   </button>
@@ -608,10 +612,13 @@ function StoryboardNode({ data, selected, id }: NodeProps) {
                 {connectedImages.map((img, i) => (
                   <button
                     key={img.nodeId}
-                    onClick={(e) => {
+                    onPointerDown={(e) => {
+                      e.preventDefault();
                       e.stopPropagation();
                       insertAtCursor(`${formatStableMention(img.assetId ? "asset" : "node", img.assetId || img.nodeId)} `);
                     }}
+                    onMouseDown={(e) => { e.preventDefault(); e.stopPropagation(); }}
+                    onClick={(e) => { e.preventDefault(); e.stopPropagation(); }}
                     title={`${img.role || "参考"} — ${img.name || img.nodeId}`}
                     style={{
                       background: "rgba(112,167,255,0.08)",

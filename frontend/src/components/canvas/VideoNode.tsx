@@ -95,10 +95,10 @@ function VideoNode({ data, selected, id }: NodeProps) {
   const minimal = canvasDetail === "minimal";
   const videoVersions = versions.filter((item) => item.kind === "video" && item.url);
   const referenceMedia: InputMedia[] = useMemo(() => {
-    if (!promptExpanded) return [];
-    return collectInputMedia(String((data as any)?._nodeId || segmentId), getNodes(), getEdges());
+    if (!promptExpanded && !selected) return [];
+    return collectInputMedia(id, getNodes(), getEdges());
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [data, segmentId, getNodes, getEdges, promptExpanded]);
+  }, [id, getNodes(), getEdges(), promptExpanded, selected]);
   const referenceMediaWithTokens = useMemo(() => {
     let imageCount = 0;
     let audioCount = 0;
@@ -134,11 +134,11 @@ function VideoNode({ data, selected, id }: NodeProps) {
     (newPrompt: string) => {
       window.dispatchEvent(
         new CustomEvent("storyboard-prompt-change", {
-          detail: { nodeId: String((data as any)?._nodeId || segmentId), prompt: newPrompt },
+          detail: { nodeId: id, prompt: newPrompt },
         }),
       );
     },
-    [data, segmentId],
+    [id],
   );
 
   const commitEdit = useCallback(() => {
@@ -193,9 +193,9 @@ function VideoNode({ data, selected, id }: NodeProps) {
       e.stopPropagation();
       const textToUse = editingPrompt ? draftPrompt : savedPrompt;
       if (editingPrompt) commitEdit();
-      onGenerateVideo?.(String((data as any)?._nodeId || segmentId), textToUse);
+      onGenerateVideo?.(id, textToUse);
     },
-    [editingPrompt, draftPrompt, savedPrompt, commitEdit, onGenerateVideo, data, segmentId],
+    [editingPrompt, draftPrompt, savedPrompt, commitEdit, onGenerateVideo, id],
   );
   const patchNode = useCallback((patch: Record<string, unknown>) => {
     window.dispatchEvent(new CustomEvent("canvas-node-data-change", { detail: { nodeId: id, patch } }));
@@ -589,9 +589,13 @@ function VideoNode({ data, selected, id }: NodeProps) {
                 <div className="canvas-mention-menu">
                   {referenceMediaWithTokens.map(({ item, token, displayToken }) => {
                     return (
-                      <button key={item.nodeId} onMouseDown={(event) => event.preventDefault()} onClick={(event) => {
+                      <button key={item.nodeId} onPointerDown={(event) => {
+                        event.preventDefault();
                         event.stopPropagation();
                         insertMentionAtCursor(token);
+                      }} onMouseDown={(event) => { event.preventDefault(); event.stopPropagation(); }} onClick={(event) => {
+                        event.preventDefault();
+                        event.stopPropagation();
                       }}><span>{displayToken}</span>{item.name || item.nodeId}</button>
                     );
                   })}
@@ -603,10 +607,13 @@ function VideoNode({ data, selected, id }: NodeProps) {
                     return (
                       <button
                         key={item.nodeId}
-                        onClick={(e) => {
+                        onPointerDown={(e) => {
+                          e.preventDefault();
                           e.stopPropagation();
                           insertAtCursor(`${token} `);
                         }}
+                        onMouseDown={(e) => { e.preventDefault(); e.stopPropagation(); }}
+                        onClick={(e) => { e.preventDefault(); e.stopPropagation(); }}
                         title={`${item.role || "参考素材"} — ${item.name || item.nodeId}`}
                         style={{
                           background: item.mediaType === "audio" ? "rgba(45,212,191,0.10)" : "rgba(167,139,250,0.10)",

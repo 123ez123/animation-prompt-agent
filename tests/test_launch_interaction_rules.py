@@ -75,3 +75,22 @@ def test_script_analysis_distinguishes_integrity_from_production_reminders() -> 
     assert "剧本完整性校验已通过，原文无遗漏" in source
     assert "后续制作提醒" in source
     assert "内容建议复核" not in source
+
+
+def test_canvas_mentions_use_pointer_down_before_textarea_blur() -> None:
+    storyboard = read("frontend/src/components/canvas/StoryboardNode.tsx")
+    video = read("frontend/src/components/canvas/VideoNode.tsx")
+
+    assert 'onPointerDown={(event) => {' in storyboard
+    assert 'insertMentionAtCursor(formatStableMention' in storyboard
+    assert 'onPointerDown={(event) => {' in video
+    assert 'insertMentionAtCursor(token)' in video
+
+
+def test_video_node_resolves_inputs_and_generation_by_its_canvas_id() -> None:
+    source = read("frontend/src/components/canvas/VideoNode.tsx")
+
+    assert 'collectInputMedia(id, getNodes(), getEdges())' in source
+    assert 'detail: { nodeId: id, prompt: newPrompt }' in source
+    assert 'onGenerateVideo?.(id, textToUse)' in source
+    assert '_nodeId || segmentId' not in source

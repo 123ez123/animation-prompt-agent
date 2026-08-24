@@ -16,16 +16,36 @@ export interface InputImage {
   url: string;
   name?: string;
   role?: string; // "角色参考" | "场景参考" | "道具参考" | "载具参考" | "构图参考" ...
+  /** 资产节点的稳定素材 ID；非资产节点没有此字段。 */
+  assetId?: string;
 }
 
 export interface InputMedia extends InputImage {
   mediaType: "image" | "audio" | "video";
-  assetId?: string;
 }
 
 export type NodeKind = "storyboard" | "asset" | "video" | "text" | "exportImage";
 
 export const IMG_REF_TOKEN = "__img_ref__";
+
+/** 可持久化的参考素材标记。它们使用节点/资产的真实 ID，不受画布连线排序影响。 */
+export type StableMentionKind = "node" | "asset";
+
+export interface StableMention {
+  kind: StableMentionKind;
+  id: string;
+  /** 原始 token，可直接呈现在「找不到的参考」提示中。 */
+  token: string;
+}
+
+export interface StableReferenceSelection<T extends InputImage> {
+  /** 是否写入过至少一个稳定标记；false 时 items 保持全部有效输入的原始顺序。 */
+  hasExplicitMentions: boolean;
+  /** 已按稳定标记首次出现的顺序解析，重复标记只保留一次。 */
+  items: T[];
+  /** 未能解析的稳定标记；调用方应提示用户修正，而不是尝试按临时编号重映射。 */
+  missing: StableMention[];
+}
 
 // ═══════════════════════════════════════════════════════
 // 角色映射
@@ -88,6 +108,7 @@ export function collectInputImages(
       url,
       name: String(d?.name || d?.segmentId || d?.assetId || n.id),
       role: roleForNode(n),
+      assetId: n.type === "assetNode" ? String(d?.assetId || n.id.replace(/^asset-/, "")) : undefined,
     });
   }
   return results;
@@ -170,30 +191,161 @@ export function stripAutoReferenceText(prompt: string): string {
   return (prompt || "")
     // 后端会把声音参考转成火山方舟识别的 @AudioN；编辑器必须一并清掉旧编号，
     // 再依据当前连线重新编号，避免删除/换线后文字与真正提交的素材错位。
-    .replace(/^@(图|image|voice|audio)\d+[：:].*(?:\n|$)/gim, "")
+    .replace(/^@(图|图片|image|voice|audio)\d+[：:].*(?:\n|$)/gim, "")
     .replace(/^@资产[：:].*(?:\n|$)/gm, "")
-    .replace(/当前参考素材\s*\n(?:^@(图|image|voice|audio)\d+[：:].*(?:\n|$)|^@资产[：:].*(?:\n|$))+/gim, "")
+    .replace(/当前参考素材\s*\n(?:^@(图|图片|image|voice|audio)\d+[：:].*(?:\n|$)|^@资产[：:].*(?:\n|$))+/gim, "")
     .replace(/^当前参考素材\s*$/gm, "")
     .replace(/\n{3,}/g, "\n\n")
     .trim();
 }
 
-export function prepareVideoPromptForRender(prompt: string, inputMedia: InputMedia[]): string {
-  const cleaned = stripAutoReferenceText(prompt || "");
-  const refs = buildVideoReferenceText(inputMedia);
-  return [cleaned, refs ? `当前参考素材\n${refs}` : ""].filter(Boolean).join("\n\n");
-}
-
 /** 从 prompt 中解析所有 @图N 引用，返回去重排序的索引数组。 */
 export function parseImageRefs(prompt: string): number[] {
   const seen = new Set<number>();
-  const re = /@图(\d+)/g;
+  const re = /@(?:图|图片)(\d+)/g;
   let m: RegExpExecArray | null;
   while ((m = re.exec(prompt)) !== null) {
     const n = Number(m[1]);
     if (n >= 1 && n <= 14) seen.add(n);
   }
   return [...seen].sort((a, b) => a - b);
+}
+
+// ═══════════════════════════════════════════════════════
+// 稳定引用（@[node:<id>] / @[asset:<id>]）
+// ═══════════════════════════════════════════════════════
+
+/** 创建可写入提示词的稳定引用 token。 */
+export function formatStableMention(kind: StableMentionKind, id: string): string {
+  return `@[${kind}:${id}]`;
+}
+
+/**
+ * 按文本出现顺序读取稳定引用。此函数刻意不处理 @图N / @imageN 等临时编号：
+ * 临时编号由当前连线决定，不能作为跨编辑的稳定定位依据。
+ */
+export function parseStableMentions(prompt: string): StableMention[] {
+  const mentions: StableMention[] = [];
+  const re = /@\[(node|asset):([^\]\r\n]*)\]/g;
+  let match: RegExpExecArray | null;
+  while ((match = re.exec(prompt || "")) !== null) {
+    mentions.push({
+      kind: match[1] as StableMentionKind,
+      id: match[2].trim(),
+      token: match[0],
+    });
+  }
+  return mentions;
+}
+
+/** 提示词中是否明确指定了稳定引用。 */
+export function hasExplicitStableMentions(prompt: string): boolean {
+  return parseStableMentions(prompt).length > 0;
+}
+
+/**
+ * 依稳定 token 首次出现的顺序选择输入素材。
+ *
+ * 没有稳定 token 时，保留全部有效输入及其原顺序，以继续兼容已有的 @图N、@图片N、
+ * @imageN、@voiceN 提示词工作流。存在稳定 token 时不会退回临时编号，因此失效 token
+ * 会明确保留在 missing 中，而不会被悄悄重映射到另一张图或另一段音频。
+ */
+export function selectInputsByStableMentions<T extends InputImage>(
+  prompt: string,
+  inputs: T[],
+): StableReferenceSelection<T> {
+  const mentions = parseStableMentions(prompt);
+  const validInputs = inputs.filter((item) => Boolean(item?.nodeId && item?.url));
+  if (mentions.length === 0) {
+    return { hasExplicitMentions: false, items: validInputs, missing: [] };
+  }
+
+  const items: T[] = [];
+  const missing: StableMention[] = [];
+  const seenMentions = new Set<string>();
+  const seenNodes = new Set<string>();
+
+  for (const mention of mentions) {
+    const mentionKey = `${mention.kind}:${mention.id}`;
+    if (seenMentions.has(mentionKey)) continue;
+    seenMentions.add(mentionKey);
+
+    const item = validInputs.find((candidate) =>
+      mention.kind === "node"
+        ? candidate.nodeId === mention.id
+        : candidate.assetId === mention.id,
+    );
+    if (!item) {
+      missing.push(mention);
+      continue;
+    }
+    // 同一输入可同时写作 node 和 asset token；传给模型时只保留一次。
+    if (seenNodes.has(item.nodeId)) continue;
+    seenNodes.add(item.nodeId);
+    items.push(item);
+  }
+
+  return { hasExplicitMentions: true, items, missing };
+}
+
+/** 为图片参考提供语义化别名，方便调用侧保持类型清晰。 */
+export function selectImagesByStableMentions(
+  prompt: string,
+  inputImages: InputImage[],
+): StableReferenceSelection<InputImage> {
+  return selectInputsByStableMentions(prompt, inputImages);
+}
+
+/** 为视频输入（图片、音频、视频）提供语义化别名。 */
+export function selectMediaByStableMentions(
+  prompt: string,
+  inputMedia: InputMedia[],
+): StableReferenceSelection<InputMedia> {
+  return selectInputsByStableMentions(prompt, inputMedia);
+}
+
+/** 将持久化稳定 token 编译为模型能理解的临时标签，仅在提交请求时使用。 */
+export function compileStableMentionText<T extends InputImage>(
+  prompt: string,
+  selectedInputs: T[],
+  labelForInput: (input: T, index: number) => string,
+): string {
+  if (!hasExplicitStableMentions(prompt)) return prompt || "";
+  return (prompt || "").replace(/@\[(node|asset):([^\]\r\n]*)\]/g, (token, kind: StableMentionKind, rawId: string) => {
+    const id = rawId.trim();
+    const index = selectedInputs.findIndex((input) =>
+      kind === "node" ? input.nodeId === id : input.assetId === id,
+    );
+    return index >= 0 ? labelForInput(selectedInputs[index], index) : token;
+  });
+}
+
+export interface PreparedVideoRender {
+  prompt: string;
+  referenceMedia: InputMedia[];
+  missingStableMentions: StableMention[];
+}
+
+export function prepareVideoPromptContext(prompt: string, inputMedia: InputMedia[]): PreparedVideoRender {
+  const selection = selectMediaByStableMentions(prompt, inputMedia);
+  let imageIndex = 0;
+  let voiceIndex = 0;
+  const labels = selection.items.map((item) =>
+    item.mediaType === "audio" ? `@voice${++voiceIndex}` : `@image${++imageIndex}`,
+  );
+  const compiled = compileStableMentionText(prompt || "", selection.items, (_item, index) => labels[index]);
+  const cleaned = stripAutoReferenceText(compiled);
+  const refs = buildVideoReferenceText(selection.items);
+  return {
+    prompt: [cleaned, refs ? `当前参考素材\n${refs}` : ""].filter(Boolean).join("\n\n"),
+    referenceMedia: selection.items,
+    missingStableMentions: selection.missing,
+  };
+}
+
+/** 兼容旧调用方；新生成链路应使用 prepareVideoPromptContext。 */
+export function prepareVideoPromptForRender(prompt: string, inputMedia: InputMedia[]): string {
+  return prepareVideoPromptContext(prompt, inputMedia).prompt;
 }
 
 // ═══════════════════════════════════════════════════════
@@ -241,6 +393,8 @@ export function resolveRefs(text: string, imagePool?: string[]): string {
 export interface PreparedRender {
   prompt: string;
   referenceImages: InputImage[];
+  missingStableMentions: StableMention[];
+  referenceLimitExceeded: boolean;
 }
 
 /** 为渲染做准备：清理旧自动引用 → 拼接当前连线生成的新鲜 Ace 块 → 收集参考图。 */
@@ -249,13 +403,17 @@ export function preparePromptForRender(
   inputImages: InputImage[],
   imagePool?: string[],
 ): PreparedRender {
-  const imgs = inputImages.slice(0, 14); // Runninghub API 最多 14 张参考图
   const base = resolveRefs(prompt, imagePool);
-  const cleaned = stripAutoReferenceText(base);
+  const selection = selectImagesByStableMentions(base, inputImages);
+  const imgs = selection.items.slice(0, 14); // Runninghub API 最多 14 张参考图
+  const compiled = compileStableMentionText(base, imgs, (_image, index) => `@图${index + 1}`);
+  const cleaned = stripAutoReferenceText(compiled);
   const ace = buildAceText(imgs);
   return {
     prompt: [cleaned, ace].filter(Boolean).join("\n\n"),
     referenceImages: imgs,
+    missingStableMentions: selection.missing,
+    referenceLimitExceeded: selection.items.length > 14,
   };
 }
 

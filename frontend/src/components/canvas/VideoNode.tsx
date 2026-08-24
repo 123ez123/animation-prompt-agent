@@ -2,8 +2,9 @@ import { memo, useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { Handle, Position, useReactFlow, type NodeProps } from "@xyflow/react";
 import { Button, Modal, Space, Tooltip } from "antd";
 import { AudioOutlined, DownloadOutlined, EditOutlined, FullscreenOutlined, HistoryOutlined, PictureOutlined, PlayCircleOutlined, StarFilled, VideoCameraOutlined } from "@ant-design/icons";
-import { buildVideoReferenceText, collectInputMedia, type InputMedia } from "../../utils/canvasUtils";
+import { buildVideoReferenceText, collectInputMedia, formatStableMention, type InputMedia } from "../../utils/canvasUtils";
 import { startQuickConnectGesture } from "../../utils/quickConnectGesture";
+import { CANVAS_MODEL_CAPABILITIES, evaluateGenerationSpec, type GenerationOperation } from "../../utils/canvasGenerationSpec";
 
 interface VideoNodeData {
   segmentId?: string;
@@ -98,7 +99,36 @@ function VideoNode({ data, selected, id }: NodeProps) {
     return collectInputMedia(String((data as any)?._nodeId || segmentId), getNodes(), getEdges());
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [data, segmentId, getNodes, getEdges, promptExpanded]);
+  const referenceMediaWithTokens = useMemo(() => {
+    let imageCount = 0;
+    let audioCount = 0;
+    return referenceMedia.map((item) => ({
+      item,
+      displayToken: item.mediaType === "audio" ? `@voice${++audioCount}` : `@image${++imageCount}`,
+      token: formatStableMention(item.assetId ? "asset" : "node", item.assetId || item.nodeId),
+    }));
+  }, [referenceMedia]);
   const referenceText = useMemo(() => buildVideoReferenceText(referenceMedia), [referenceMedia]);
+  const referenceCounts = useMemo(() => referenceMedia.reduce((counts, item) => {
+    counts[item.mediaType] += 1;
+    return counts;
+  }, { image: 0, video: 0, audio: 0 }), [referenceMedia]);
+  const videoOperation: GenerationOperation = referenceCounts.video || referenceCounts.audio || referenceCounts.image > 1
+    ? "reference_to_video"
+    : referenceCounts.image === 1 ? "image_to_video" : "text_to_video";
+  const videoCompatibility = useMemo(() => evaluateGenerationSpec({
+    modelId: model === "default" ? undefined : model,
+    input: { text: editingPrompt ? draftPrompt : savedPrompt, images: referenceCounts.image, videos: referenceCounts.video, audios: referenceCounts.audio },
+    operation: videoOperation,
+    parameters: { duration: duration || undefined, resolution: "480p", ratio },
+  }, CANVAS_MODEL_CAPABILITIES), [draftPrompt, duration, editingPrompt, model, ratio, referenceCounts, savedPrompt, videoOperation]);
+  const videoCompatibilityReason = videoCompatibility.reasons.find((reason) => !reason.startsWith("缺少文本输入"));
+  const arkCompatibility = useMemo(() => evaluateGenerationSpec({
+    modelId: "ark",
+    input: { text: "模型选择", images: referenceCounts.image, videos: referenceCounts.video, audios: referenceCounts.audio },
+    operation: videoOperation,
+    parameters: { duration: duration || undefined, resolution: "480p", ratio },
+  }, CANVAS_MODEL_CAPABILITIES), [duration, ratio, referenceCounts, videoOperation]);
 
   const firePromptChange = useCallback(
     (newPrompt: string) => {
@@ -234,6 +264,7 @@ function VideoNode({ data, selected, id }: NodeProps) {
           key={side}
           type="button"
           className="nodrag nopan"
+          aria-label={`${side === "left" ? "上游" : "下游"}新建节点`}
           title={`拖动新建${side === "left" ? "上游" : "下游"}节点；点击打开菜单`}
           onMouseDown={(event) => startQuickConnectGesture(event, id, side)}
           onClick={(event) => {
@@ -306,6 +337,7 @@ function VideoNode({ data, selected, id }: NodeProps) {
           {videoVersions.length > 0 && (
             <Tooltip title="查看视频版本">
               <button
+                aria-label="查看视频生成版本"
                 onClick={(e) => {
                   e.stopPropagation();
                   setVersionOpen(true);
@@ -445,8 +477,8 @@ function VideoNode({ data, selected, id }: NodeProps) {
         )}
         {videoUrl && (
           <div className="canvas-media-actions">
-            <Tooltip title="放大播放"><button onClick={(event) => { event.stopPropagation(); setVideoPlayerOpen(true); }}><FullscreenOutlined /></button></Tooltip>
-            <Tooltip title="下载当前版本"><button onClick={downloadCurrentVideo}><DownloadOutlined /></button></Tooltip>
+            <Tooltip title="放大播放"><button aria-label="放大播放视频" onClick={(event) => { event.stopPropagation(); setVideoPlayerOpen(true); }}><FullscreenOutlined /></button></Tooltip>
+            <Tooltip title="下载当前版本"><button aria-label="下载当前视频版本" onClick={downloadCurrentVideo}><DownloadOutlined /></button></Tooltip>
           </div>
         )}
       </div>
@@ -512,6 +544,7 @@ function VideoNode({ data, selected, id }: NodeProps) {
             <div style={{ padding: "2px 10px 8px" }}>
               <textarea
                 ref={textareaRef}
+                aria-label="视频提示词"
                 autoFocus
                 value={draftPrompt}
                 onChange={(e) => {
@@ -554,24 +587,19 @@ function VideoNode({ data, selected, id }: NodeProps) {
                 />
               {mentionMenuOpen && referenceMedia.length > 0 && (
                 <div className="canvas-mention-menu">
-                  {referenceMedia.map((item, index) => {
-                    const token = item.mediaType === "audio" ? `@voice${index + 1}` : `@image${index + 1}`;
+                  {referenceMediaWithTokens.map(({ item, token, displayToken }) => {
                     return (
                       <button key={item.nodeId} onMouseDown={(event) => event.preventDefault()} onClick={(event) => {
                         event.stopPropagation();
                         insertMentionAtCursor(token);
-                      }}><span>{token}</span>{item.name || item.nodeId}</button>
+                      }}><span>{displayToken}</span>{item.name || item.nodeId}</button>
                     );
                   })}
                 </div>
               )}
               {!mentionMenuOpen && referenceMedia.length > 0 && (
                 <div style={{ marginTop: 5, display: "flex", flexWrap: "wrap", gap: 4 }}>
-                  {referenceMedia.map((item) => {
-                    const index = referenceMedia
-                      .slice(0, referenceMedia.indexOf(item) + 1)
-                      .filter((m) => m.mediaType === item.mediaType).length;
-                    const token = item.mediaType === "audio" ? `@voice${index}` : `@image${index}`;
+                  {referenceMediaWithTokens.map(({ item, token, displayToken }) => {
                     return (
                       <button
                         key={item.nodeId}
@@ -591,7 +619,7 @@ function VideoNode({ data, selected, id }: NodeProps) {
                           whiteSpace: "nowrap",
                         }}
                       >
-                        {item.mediaType === "audio" ? <AudioOutlined /> : <PictureOutlined />} {token} {item.name?.slice(0, 8) || item.nodeId.slice(0, 6)}
+                        {item.mediaType === "audio" ? <AudioOutlined /> : <PictureOutlined />} {displayToken} {item.name?.slice(0, 8) || item.nodeId.slice(0, 6)}
                       </button>
                     );
                   })}
@@ -658,13 +686,17 @@ function VideoNode({ data, selected, id }: NodeProps) {
         }}
       >
         <div className="nodrag nowheel" style={{ display: "grid", gridTemplateColumns: "1fr 72px", gap: 6, width: "100%" }}>
-          <select value={model} onChange={(event) => patchNode({ model: event.target.value })} style={{ minWidth: 0, background: "#151121", color: "#c4b5fd", border: "1px solid #3c3150", borderRadius: 5, padding: "3px 5px", fontSize: 9 }}>
-            <option value="default">默认视频模型</option><option value="ark">方舟视频</option><option value="runninghub">RunningHub</option>
+          <select aria-label="视频生成模型" value={model} onChange={(event) => patchNode({ model: event.target.value })} style={{ minWidth: 0, background: "#151121", color: "#c4b5fd", border: "1px solid #3c3150", borderRadius: 5, padding: "3px 5px", fontSize: 9 }}>
+            <option value="default">默认视频模型</option><option value="ark" disabled={!arkCompatibility.compatible} title={arkCompatibility.reasons[0]}>方舟视频</option><option value="runninghub">RunningHub</option>
           </select>
-          <select value={ratio} onChange={(event) => patchNode({ ratio: event.target.value })} style={{ background: "#151121", color: "#c4b5fd", border: "1px solid #3c3150", borderRadius: 5, padding: "3px 5px", fontSize: 9 }}>
+          <select aria-label="视频生成比例" value={ratio} onChange={(event) => patchNode({ ratio: event.target.value })} style={{ background: "#151121", color: "#c4b5fd", border: "1px solid #3c3150", borderRadius: 5, padding: "3px 5px", fontSize: 9 }}>
             <option>16:9</option><option>9:16</option><option>1:1</option>
           </select>
         </div>
+        {(referenceMedia.length > 0 || selected) && <div style={{ color: "#81749e", fontSize: 9, marginTop: 4 }}>
+          {referenceCounts.image} 图{referenceCounts.video ? ` · ${referenceCounts.video} 视频` : ""}{referenceCounts.audio ? ` · ${referenceCounts.audio} 音频` : ""} · {videoOperation === "text_to_video" ? "文生视频" : videoOperation === "image_to_video" ? "图生视频" : "参考生视频"}
+        </div>}
+        {videoCompatibilityReason && <div role="alert" style={{ color: "#fca5a5", fontSize: 9, marginTop: 4 }}>{videoCompatibilityReason}</div>}
         <span>🎥 视频节点</span>
         <button
           disabled={isGen || !savedPrompt}

@@ -2,9 +2,10 @@ import { memo, useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { Handle, Position, useReactFlow, type NodeProps } from "@xyflow/react";
 import { Button, Modal, Space, Tag, Tooltip } from "antd";
 import { PictureOutlined, CaretDownOutlined, CaretRightOutlined, DownloadOutlined, EditOutlined, FullscreenOutlined, HistoryOutlined, StarFilled } from "@ant-design/icons";
-import { collectInputImages, type InputImage } from "../../utils/canvasUtils";
+import { collectInputImages, formatStableMention, type InputImage } from "../../utils/canvasUtils";
 import { canvasPreviewUrl } from "../../api/utils";
 import { startQuickConnectGesture } from "../../utils/quickConnectGesture";
+import { CANVAS_MODEL_CAPABILITIES, evaluateGenerationSpec } from "../../utils/canvasGenerationSpec";
 
 interface StoryboardNodeData {
   segmentId: string;
@@ -87,10 +88,10 @@ function StoryboardNode({ data, selected, id }: NodeProps) {
 
   // Only compute connectedImages when prompt is expanded (avoids work during drag)
   const connectedImages: InputImage[] = useMemo(() => {
-    if (!promptExpanded) return [];
+    if (!promptExpanded && !selected) return [];
     return collectInputImages(id, getNodes(), getEdges());
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [id, getNodes(), getEdges(), promptExpanded]);
+  }, [id, getNodes(), getEdges(), promptExpanded, selected]);
   const textareaRef = useRef<HTMLTextAreaElement>(null);
 
   // ── Fire prompt change via window event (avoids per-keystroke state sync) ──
@@ -197,6 +198,19 @@ function StoryboardNode({ data, selected, id }: NodeProps) {
   const imageVersions = versions.filter((item) => item.kind === "image" && item.url);
   const displayLines = promptText.substring(0, promptExpanded ? 3000 : 120);
   const promptTruncated = promptText.length > (promptExpanded ? 3000 : 120);
+  const imageCompatibility = useMemo(() => evaluateGenerationSpec({
+    modelId: model === "default" ? undefined : model,
+    input: { text: editingPrompt ? draftPrompt : promptText, images: connectedImages },
+    operation: connectedImages.length ? "image_to_image" : "text_to_image",
+    parameters: { ratio },
+  }, CANVAS_MODEL_CAPABILITIES), [connectedImages, draftPrompt, editingPrompt, model, promptText, ratio]);
+  const imageCompatibilityReason = imageCompatibility.reasons.find((reason) => !reason.startsWith("缺少文本输入"));
+  const openAiCompatibility = useMemo(() => evaluateGenerationSpec({
+    modelId: "openai",
+    input: { text: "模型选择", images: connectedImages },
+    operation: connectedImages.length ? "image_to_image" : "text_to_image",
+    parameters: { ratio },
+  }, CANVAS_MODEL_CAPABILITIES), [connectedImages, ratio]);
 
   return (
     <div
@@ -326,6 +340,7 @@ function StoryboardNode({ data, selected, id }: NodeProps) {
           {imageVersions.length > 0 && (
             <Tooltip title="查看生成版本">
               <button
+                aria-label="查看图片生成版本"
                 onClick={(e) => {
                   e.stopPropagation();
                   setVersionOpen(true);
@@ -458,8 +473,8 @@ function StoryboardNode({ data, selected, id }: NodeProps) {
         </span>
         {imageUrl && (
           <div className="canvas-media-actions">
-            <Tooltip title="放大查看"><button onClick={(event) => { event.stopPropagation(); onImageClick?.(imageUrl, segmentId); }}><FullscreenOutlined /></button></Tooltip>
-            <Tooltip title="下载当前版本"><button onClick={downloadCurrentImage}><DownloadOutlined /></button></Tooltip>
+            <Tooltip title="放大查看"><button aria-label="放大查看图片" onClick={(event) => { event.stopPropagation(); onImageClick?.(imageUrl, segmentId); }}><FullscreenOutlined /></button></Tooltip>
+            <Tooltip title="下载当前版本"><button aria-label="下载当前图片版本" onClick={downloadCurrentImage}><DownloadOutlined /></button></Tooltip>
           </div>
         )}
       </div>
@@ -529,6 +544,7 @@ function StoryboardNode({ data, selected, id }: NodeProps) {
           <div style={{ padding: "2px 10px 6px" }}>
             <textarea
               ref={textareaRef}
+              aria-label="图片提示词"
               autoFocus
               value={draftPrompt}
               onChange={(e) => {
@@ -575,9 +591,9 @@ function StoryboardNode({ data, selected, id }: NodeProps) {
                 {connectedImages.map((img, i) => (
                   <button key={img.nodeId} onMouseDown={(event) => event.preventDefault()} onClick={(event) => {
                     event.stopPropagation();
-                    insertMentionAtCursor(`@图片${i + 1}`);
+                    insertMentionAtCursor(formatStableMention(img.assetId ? "asset" : "node", img.assetId || img.nodeId));
                   }}>
-                    <span>@图片{i + 1}</span>{img.name || img.nodeId}
+                    <span>@图{i + 1}</span>{img.name || img.nodeId}
                   </button>
                 ))}
               </div>
@@ -594,7 +610,7 @@ function StoryboardNode({ data, selected, id }: NodeProps) {
                     key={img.nodeId}
                     onClick={(e) => {
                       e.stopPropagation();
-                      insertAtCursor(`@图${i + 1} `);
+                      insertAtCursor(`${formatStableMention(img.assetId ? "asset" : "node", img.assetId || img.nodeId)} `);
                     }}
                     title={`${img.role || "参考"} — ${img.name || img.nodeId}`}
                     style={{
@@ -696,13 +712,15 @@ function StoryboardNode({ data, selected, id }: NodeProps) {
       {selected && !compact && onRender && (
         <div style={{ position: "relative", zIndex: 1, padding: "6px 10px" }}>
           <div className="nodrag nowheel" style={{ display: "grid", gridTemplateColumns: "1fr 78px", gap: 6, marginBottom: 6 }}>
-            <select value={model} onChange={(event) => patchNode({ model: event.target.value })} style={{ minWidth: 0, background: "#111821", color: "#aeb8c6", border: "1px solid #303947", borderRadius: 6, padding: "4px 6px", fontSize: 10 }}>
-              <option value="default">默认图片模型</option><option value="runninghub">RunningHub</option><option value="openai">OpenAI Image</option>
+            <select aria-label="图片生成模型" value={model} onChange={(event) => patchNode({ model: event.target.value })} style={{ minWidth: 0, background: "#111821", color: "#aeb8c6", border: "1px solid #303947", borderRadius: 6, padding: "4px 6px", fontSize: 10 }}>
+              <option value="default">默认图片模型</option><option value="runninghub">RunningHub</option><option value="openai" disabled={!openAiCompatibility.compatible} title={openAiCompatibility.reasons[0]}>OpenAI Image</option>
             </select>
-            <select value={ratio} onChange={(event) => patchNode({ ratio: event.target.value })} style={{ background: "#111821", color: "#aeb8c6", border: "1px solid #303947", borderRadius: 6, padding: "4px 6px", fontSize: 10 }}>
+            <select aria-label="图片生成比例" value={ratio} onChange={(event) => patchNode({ ratio: event.target.value })} style={{ background: "#111821", color: "#aeb8c6", border: "1px solid #303947", borderRadius: 6, padding: "4px 6px", fontSize: 10 }}>
               <option>16:9</option><option>9:16</option><option>1:1</option><option>4:3</option>
             </select>
           </div>
+          {connectedImages.length > 0 && <div style={{ color: "#708098", fontSize: 9, marginBottom: 5 }}>{connectedImages.length} 图 · {connectedImages.length ? "参考生图" : "文生图"}</div>}
+          {imageCompatibilityReason && <div role="alert" style={{ color: "#fca5a5", fontSize: 9, marginBottom: 5 }}>{imageCompatibilityReason}</div>}
           <Button
             block
             size="small"

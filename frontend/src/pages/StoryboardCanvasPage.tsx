@@ -72,11 +72,12 @@ import {
 } from "../api/client";
 import { resolveUrl } from "../api/utils";
 import ExpandableTextArea from "../components/common/ExpandableTextArea";
+import { CANVAS_MODEL_CAPABILITIES, evaluateGenerationSpec, type GenerationOperation } from "../utils/canvasGenerationSpec";
 import {
   collectInputImages,
   collectInputMedia,
   preparePromptForRender,
-  prepareVideoPromptForRender,
+  prepareVideoPromptContext,
   resolveRefs,
   tokenizeRefs,
   createNode as createCanvasNode,
@@ -3867,9 +3868,17 @@ export default function StoryboardCanvasPage() {
           sourceData.scene === "手动添加" &&
           Number(sourceData.duration || 0) === 0
         );
-        const { prompt: finalPrompt, referenceImages } = preparePromptForRender(
+        const { prompt: finalPrompt, referenceImages, missingStableMentions, referenceLimitExceeded } = preparePromptForRender(
           prompt, images, imagePool,
         );
+        if (missingStableMentions.length) {
+          message.error(`找不到引用素材：${missingStableMentions.map((item) => item.token).join("、")}`);
+          return;
+        }
+        if (referenceLimitExceeded) {
+          message.error("当前构图引用超过 14 张图片，请减少连接或显式 @ 需要的素材");
+          return;
+        }
 
         setCanvasNodes((nds) =>
           nds.map((n: any) =>
@@ -3884,6 +3893,16 @@ export default function StoryboardCanvasPage() {
           role: img.role,
           name: img.name,
         }));
+        const imageCompatibility = evaluateGenerationSpec({
+          modelId: _model,
+          input: { text: isFreeform ? prompt : finalPrompt, images: refs },
+          operation: refs.length ? "image_to_image" : "text_to_image",
+          parameters: { ratio: String(sourceData.ratio || "16:9") },
+        }, CANVAS_MODEL_CAPABILITIES);
+        if (!imageCompatibility.compatible) {
+          message.error(imageCompatibility.reasons[0]);
+          return;
+        }
 
         const res = await renderStoryboard(
           pid,
@@ -4011,12 +4030,36 @@ export default function StoryboardCanvasPage() {
       const currentEdges = canvasEdgesRef.current;
       const sourceNode = currentNodes.find((n) => n.id === nodeId);
       const media = collectInputMedia(nodeId, currentNodes, currentEdges);
-      const finalPrompt = prepareVideoPromptForRender(prompt, media);
+      const preparedVideo = prepareVideoPromptContext(prompt, media);
+      if (preparedVideo.missingStableMentions.length) {
+        message.error(`找不到引用素材：${preparedVideo.missingStableMentions.map((item) => item.token).join("、")}`);
+        return;
+      }
+      const finalPrompt = preparedVideo.prompt;
+      const selectedMedia = preparedVideo.referenceMedia;
       const segmentId = String((sourceNode?.data as any)?.segmentId || "");
       const matchedFrame = frames.find((f) => f.segmentId === segmentId || f.segmentId === nodeId);
       const duration = Number((sourceNode?.data as any)?.duration || matchedFrame?.duration || 5) || 5;
+      const videoCounts = selectedMedia.reduce((counts, item) => {
+        counts[item.mediaType] += 1;
+        return counts;
+      }, { image: 0, video: 0, audio: 0 });
+      const videoOperation: GenerationOperation = videoCounts.video || videoCounts.audio || videoCounts.image > 1
+        ? "reference_to_video"
+        : videoCounts.image === 1 ? "image_to_video" : "text_to_video";
+      const selectedVideoModel = String((sourceNode?.data as any)?.model || "") || undefined;
+      const videoCompatibility = evaluateGenerationSpec({
+        modelId: selectedVideoModel === "default" ? undefined : selectedVideoModel,
+        input: { text: finalPrompt, images: videoCounts.image, videos: videoCounts.video, audios: videoCounts.audio },
+        operation: videoOperation,
+        parameters: { duration, resolution: "480p", ratio: String((sourceNode?.data as any)?.ratio || "16:9") },
+      }, CANVAS_MODEL_CAPABILITIES);
+      if (!videoCompatibility.compatible) {
+        message.error(videoCompatibility.reasons[0]);
+        return;
+      }
 
-      const requestMedia = media.map((item) => ({
+      const requestMedia = selectedMedia.map((item) => ({
         url: item.url,
         role: item.role,
         name: item.name,
@@ -4058,7 +4101,7 @@ export default function StoryboardCanvasPage() {
       setCanvasNodes((nds) =>
         nds.map((n: any) =>
           n.id === nodeId
-            ? { ...n, data: { ...n.data, status: "generating", prompt: finalPrompt } }
+            ? { ...n, data: { ...n.data, status: "generating", prompt } }
             : n,
         ),
       );
@@ -4070,7 +4113,7 @@ export default function StoryboardCanvasPage() {
           finalPrompt,
           requestMedia,
           {
-            model: String((sourceNode?.data as any)?.model || "") || undefined,
+            model: selectedVideoModel,
             duration,
             resolution: "480p",
             ratio: String((sourceNode?.data as any)?.ratio || "16:9"),
@@ -4410,21 +4453,42 @@ export default function StoryboardCanvasPage() {
           const segmentId = String(item.data.segmentId || "");
           const matchedFrame = frames.find((f) => f.segmentId === segmentId || f.segmentId === item.node.id);
           const duration = Number(item.data.duration || matchedFrame?.duration || 5) || 5;
-          const finalPrompt = prepareVideoPromptForRender(item.prompt, item.media);
+          const preparedVideo = prepareVideoPromptContext(item.prompt, item.media);
+          if (preparedVideo.missingStableMentions.length) {
+            throw new Error(`${item.node.id} 找不到引用素材：${preparedVideo.missingStableMentions.map((mention) => mention.token).join("、")}`);
+          }
+          const finalPrompt = preparedVideo.prompt;
+          const selectedMedia = preparedVideo.referenceMedia;
+          const counts = selectedMedia.reduce((summary, mediaItem) => {
+            summary[mediaItem.mediaType] += 1;
+            return summary;
+          }, { image: 0, video: 0, audio: 0 });
+          const operation: GenerationOperation = counts.video || counts.audio || counts.image > 1
+            ? "reference_to_video"
+            : counts.image === 1 ? "image_to_video" : "text_to_video";
+          const selectedModel = String(item.data.model || "") || undefined;
+          const ratio = String(item.data.ratio || "16:9");
+          const compatibility = evaluateGenerationSpec({
+            modelId: selectedModel === "default" ? undefined : selectedModel,
+            input: { text: finalPrompt, images: counts.image, videos: counts.video, audios: counts.audio },
+            operation,
+            parameters: { duration, resolution: "480p", ratio },
+          }, CANVAS_MODEL_CAPABILITIES);
+          if (!compatibility.compatible) throw new Error(`${item.node.id}：${compatibility.reasons[0]}`);
           const res = await renderVideo(
             pid,
             item.node.id,
             finalPrompt,
-            item.media.map((mediaItem) => ({
+            selectedMedia.map((mediaItem) => ({
               url: mediaItem.url,
               role: mediaItem.role,
               name: mediaItem.name,
               media_type: mediaItem.mediaType,
               asset_id: mediaItem.assetId,
             })),
-            { duration, resolution: "480p", segment_id: segmentId },
+            { model: selectedModel, duration, resolution: "480p", ratio, segment_id: segmentId },
           );
-          return { nodeId: item.node.id, jobId: String(res.job_id), finalPrompt };
+          return { nodeId: item.node.id, jobId: String(res.job_id), finalPrompt, userPrompt: item.prompt };
         }),
       );
 
@@ -4432,7 +4496,7 @@ export default function StoryboardCanvasPage() {
         const updated = nds.map((n: any) => {
           const submittedJob = submitted.find((job) => job.nodeId === n.id);
           return submittedJob
-            ? { ...n, data: { ...n.data, status: "generating", prompt: submittedJob.finalPrompt, renderJobId: submittedJob.jobId } }
+            ? { ...n, data: { ...n.data, status: "generating", prompt: submittedJob.userPrompt, renderJobId: submittedJob.jobId } }
             : n;
         });
         saveCanvasNow(pid, updated, currentEdges, saveTimerRef).catch(() => {

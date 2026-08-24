@@ -2008,6 +2008,10 @@ function InnerCanvas({
     // 坐标变化不会改变输入参考图，避免拖动时反复遍历节点/连线。
     [selectedNode?.id, selectedNode?.data, edges],
   );
+  const selectedMedia = useMemo(
+    () => (selectedNode?.type === "videoNode" ? collectInputMedia(selectedNode.id, nodes, edges) : []),
+    [selectedNode?.id, selectedNode?.data, edges, nodesVersion],
+  );
 
   // ── Inspector TextArea local state (debounced to avoid per-keystroke sync) ──
   const [inspectorPromptDraft, setInspectorPromptDraft] = useState<string | null>(null);
@@ -2390,9 +2394,16 @@ function InnerCanvas({
                   onChange={(e) => updateNodeData(selectedNode.id, { prompt: e.target.value })}
                 />
               </div>
-              <div style={{ color: "#546072", fontSize: 11 }}>
-                上游参考素材：{collectInputMedia(selectedNode.id, nodes, edges).length} 个
+              <div style={{ color: selectedMedia.length ? "#86d6a8" : "#d8a36f", fontSize: 11 }}>
+                {selectedMedia.length
+                  ? `上游参考素材：${selectedMedia.filter((item) => item.mediaType === "image").length} 图 · ${selectedMedia.length === 1 && selectedMedia[0].mediaType === "image" ? "图生视频" : `${selectedMedia.length} 个参考`}`
+                  : "上游参考素材：0 个 · 将按文生视频"}
               </div>
+              {selectedData.startFrameNodeId && (
+                <div style={{ color: "#718096", fontSize: 10 }}>
+                  首帧来源：{selectedMedia.find((item) => item.nodeId === selectedData.startFrameNodeId)?.name || "已断开，请重新连接"}
+                </div>
+              )}
               <div>
                 <div style={{ color: "#93a0b2", fontSize: 11, marginBottom: 4 }}>视频 URL</div>
                 <ExpandableTextArea
@@ -4037,6 +4048,11 @@ export default function StoryboardCanvasPage() {
       }
       const finalPrompt = preparedVideo.prompt;
       const selectedMedia = preparedVideo.referenceMedia;
+      const configuredStartFrameId = String((sourceNode?.data as any)?.startFrameNodeId || "");
+      if (configuredStartFrameId && !selectedMedia.some((item) => item.nodeId === configuredStartFrameId)) {
+        message.error("已配置的首帧图片未连接或不可用，请从图片节点重新连接视频节点");
+        return;
+      }
       const segmentId = String((sourceNode?.data as any)?.segmentId || "");
       const matchedFrame = frames.find((f) => f.segmentId === segmentId || f.segmentId === nodeId);
       const duration = Number((sourceNode?.data as any)?.duration || matchedFrame?.duration || 5) || 5;
@@ -4060,10 +4076,12 @@ export default function StoryboardCanvasPage() {
       }
 
       const requestMedia = selectedMedia.map((item) => ({
+        node_id: item.nodeId,
         url: item.url,
         role: item.role,
         name: item.name,
         media_type: item.mediaType,
+        media_usage: item.mediaUsage,
         asset_id: item.assetId,
       }));
       try {
@@ -4077,7 +4095,7 @@ export default function StoryboardCanvasPage() {
             title: "确认本次视频输入",
             content: (
               <div style={{ maxHeight: 360, overflow: "auto", lineHeight: 1.7 }}>
-                <div style={{ marginBottom: 8, color: "#8d99aa" }}>构图图和美术定调图片不会上传；分段资产会自动继承。</div>
+                <div style={{ marginBottom: 8, color: "#8d99aa" }}>分镜宫格和美术定调图片不会上传；单张生成结果和资产会按画布连线上传，分段资产会自动继承。</div>
                 {(manifest.items || []).map((item: any) => (
                   <div key={`${item.reference_tag}-${item.asset_id}-${item.url}`}>
                     <b>{item.reference_tag}</b> · {item.name} · {item.source === "segment_asset" ? "分段自动继承" : item.source === "canvas_override" ? "画布覆盖" : "画布补充"}

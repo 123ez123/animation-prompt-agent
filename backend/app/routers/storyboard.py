@@ -648,6 +648,13 @@ def get_storyboard_render_batch(pid: str, batch_id: str, db: Session = Depends(g
 
 def _is_storyboard_confirmation_media(item: dict) -> bool:
     """Storyboard grids are workflow confirmations, never video model inputs."""
+    # 手动文生图/图生图产生的是可继续生成的单张媒体。前端必须显式标注用途；
+    # 其余 storyboardNode 和“构图参考”仍按宫格审核图排除。
+    if (
+        str(item.get("media_usage") or item.get("mediaUsage") or "") == "generation_output"
+        and not bool(item.get("is_storyboard_confirmation"))
+    ):
+        return False
     return (
         "构图" in str(item.get("role") or "")
         or str(item.get("source_type") or item.get("node_type") or "") == "storyboardNode"

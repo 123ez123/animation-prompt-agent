@@ -22,6 +22,8 @@ export interface InputImage {
 
 export interface InputMedia extends InputImage {
   mediaType: "image" | "audio" | "video";
+  /** 媒体在生成链路中的用途；用于区分单张产物和只供审核的分镜宫格。 */
+  mediaUsage?: "generation_output" | "storyboard_confirmation";
 }
 
 export type NodeKind = "storyboard" | "asset" | "video" | "text" | "exportImage";
@@ -89,6 +91,28 @@ export function extractNodeImage(node: Node | undefined): string | null {
   return null;
 }
 
+/**
+ * 判断分镜节点里的图片是否是可继续生成的单张产物。
+ *
+ * 自动剧本分段生成的宫格构图仍然只用于确认镜头，不能直接上传给视频模型；
+ * 手动创建并实际生成成功的单张图片则和普通图片资产一样，可以继续图生视频。
+ * `shot-* + ready image version` 是给旧画布数据保留的兼容判断。
+ */
+export function isGeneratedCanvasImage(n: Node | undefined): boolean {
+  if (!n || n.type !== "storyboardNode") return false;
+  const d = n.data as Record<string, any>;
+  if (!d?.imageUrl || d?.mediaUsage === "storyboard_confirmation") return false;
+  if (d?.mediaUsage === "generation_output") return true;
+
+  const hasReadyImageVersion = Array.isArray(d?.versions) && d.versions.some(
+    (version: Record<string, any>) =>
+      version?.kind === "image"
+      && version?.status !== "failed"
+      && Boolean(version?.url),
+  );
+  return String(n.id).startsWith("shot-") && hasReadyImageVersion;
+}
+
 /** 收集目标节点的所有直接上游节点图片（1-hop，不递归）。 */
 export function collectInputImages(
   targetNodeId: string,
@@ -127,9 +151,10 @@ export function collectInputMedia(
   for (const n of getIncomers(target, nodes, edges)) {
     const d = n.data as Record<string, any>;
     const name = String(d?.name || d?.segmentId || d?.assetId || n.id);
-    // 构图图只用于用户在画布中确认镜头，不是视频生成参考。视频必须从
-    // 角色/场景/道具/载具等真实资产读取视觉信息，避免把检查用的宫格图传给模型。
-    if (n.type === "storyboardNode") continue;
+    // 剧本分段的宫格构图仍不上传；手动生成的单张图片产物可以继续图生视频。
+    // 这与参考画布的设计一致：能否成为输入取决于节点是否持有可生成媒体，
+    // 而不是粗粒度地排除整个图片节点类型。
+    if (n.type === "storyboardNode" && !isGeneratedCanvasImage(n)) continue;
     if (n.type === "assetNode" && d?.kind === "sound" && d?.imageUrl) {
       results.push({
         nodeId: n.id,
@@ -149,6 +174,9 @@ export function collectInputMedia(
         name,
         role: roleForNode(n),
         mediaType: "image",
+        mediaUsage: n.type === "storyboardNode" && isGeneratedCanvasImage(n)
+          ? "generation_output"
+          : d?.mediaUsage,
         assetId: n.type === "assetNode" ? String(d?.assetId || n.id.replace(/^asset-/, "")) : undefined,
       });
     }
@@ -480,6 +508,8 @@ export function createNode(
           imagePool: [],
           // 独立新建的节点是自由生图；从已有素材拖出时才按分镜参考图处理。
           generationMode: sourceNode ? "storyboard" : "freeform",
+          // 与剧本分段的宫格确认图区分；成功生成后可作为下游视频参考。
+          mediaUsage: "generation_output",
         },
       };
     }
@@ -496,6 +526,7 @@ export function createNode(
         const d = (sourceNode?.data || {}) as Record<string, any>;
         const inheritedPrompt = String(d?.prompt || d?.preview || "");
         const inheritedSegmentId = String(d?.segmentId || id);
+        const generatedStartFrameId = isGeneratedCanvasImage(sourceNode) ? sourceNode?.id : undefined;
         return {
           id,
           type: "videoNode",
@@ -504,10 +535,12 @@ export function createNode(
           data: {
             segmentId: inheritedSegmentId,
             scene: String(d?.scene || "视频片段"),
-            duration: Number(d?.duration || 0),
+            duration: Number(d?.duration || 5),
             prompt: inheritedPrompt,
             videoUrl: "",
             status: "none",
+            videoOperation: generatedStartFrameId ? "image_to_video" : "text_to_video",
+            startFrameNodeId: generatedStartFrameId,
           },
         };
       }

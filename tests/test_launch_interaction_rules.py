@@ -94,3 +94,19 @@ def test_video_node_resolves_inputs_and_generation_by_its_canvas_id() -> None:
     assert 'detail: { nodeId: id, prompt: newPrompt }' in source
     assert 'onGenerateVideo?.(id, textToUse)' in source
     assert '_nodeId || segmentId' not in source
+
+
+def test_single_generated_canvas_images_can_feed_video_without_enabling_storyboard_grids() -> None:
+    utils = read("frontend/src/utils/canvasUtils.ts")
+    page = read("frontend/src/pages/StoryboardCanvasPage.tsx")
+
+    assert "isGeneratedCanvasImage" in utils
+    assert 'd?.mediaUsage === "generation_output"' in utils
+    assert 'String(n.id).startsWith("shot-")' in utils
+    assert 'if (n.type === "storyboardNode" && !isGeneratedCanvasImage(n)) continue' in utils
+    assert 'mediaUsage: "generation_output"' in utils
+    assert 'duration: Number(d?.duration || 5)' in utils
+    assert 'videoOperation: generatedStartFrameId ? "image_to_video" : "text_to_video"' in utils
+    assert "startFrameNodeId: generatedStartFrameId" in utils
+    assert "已配置的首帧图片未连接或不可用" in page
+    assert "单张生成结果和资产会按画布连线上传" in page

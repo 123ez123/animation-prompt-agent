@@ -52,6 +52,23 @@ def test_storyboard_confirmation_images_are_never_video_inputs() -> None:
     assert not _is_storyboard_confirmation_media({"role": "角色参考", "source_type": "assetNode"})
 
 
+def test_single_generated_canvas_image_is_a_video_input() -> None:
+    generated = {
+        "url": "/files/p/storyboard/shot-generated.jpg",
+        "role": "构图参考",
+        "source_type": "storyboardNode",
+        "media_usage": "generation_output",
+        "media_type": "image",
+        "name": "编辑后的单张图片",
+    }
+
+    assert not _is_storyboard_confirmation_media(generated)
+    media, manifest = _video_reference_manifest({}, "shot-generated", [generated])
+    assert media == [generated]
+    assert manifest["items"][0]["reference_tag"] == "@image1"
+    assert manifest["items"][0]["source"] == "canvas_extra"
+
+
 def test_storyboard_render_uses_project_style_instead_of_hardcoded_3d() -> None:
     source = (Path(__file__).resolve().parents[1] / "backend/app/routers/storyboard.py").read_text("utf-8")
     assert "Style: {project_visual_style}" in source

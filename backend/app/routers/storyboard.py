@@ -709,6 +709,7 @@ def _video_reference_manifest(
     episode_data: dict,
     segment_id: str,
     connected_media: list[dict],
+    active_asset_ids: list[str] | None = None,
 ) -> tuple[list[dict], dict]:
     """Build the one authoritative input list shared by prompt bindings and video.
 
@@ -722,11 +723,16 @@ def _video_reference_manifest(
         (item for item in episode_data.get("segments", []) if str(item.get("segment_id") or "") == segment_id),
         None,
     )
-    required_ids = [str(value) for value in (segment or {}).get("asset_ids", []) if str(value)]
+    segment_asset_ids = [str(value) for value in (segment or {}).get("asset_ids", []) if str(value)]
+    # A mention is the user's explicit execution intent.  Connections only make
+    # a source available; they must not silently re-add it to the request.
+    explicit_reference_mode = active_asset_ids is not None
+    requested_ids = list(dict.fromkeys(str(value) for value in (active_asset_ids or []) if str(value)))
+    required_ids = [asset_id for asset_id in requested_ids if asset_id in assets] if explicit_reference_mode else segment_asset_ids
     dialogue_cues = _segment_dialogue_cues(segment)
     active_speaker_keys = {_voice_name_key(item["speaker"]) for item in dialogue_cues}
     auto_inherited_voice_ids: list[str] = []
-    if active_speaker_keys:
+    if active_speaker_keys and not explicit_reference_mode:
         for asset_id, asset in assets.items():
             if asset_id in required_ids or asset.get("type") != "sound":
                 continue
@@ -836,6 +842,7 @@ def _video_reference_manifest(
 
     manifest = {
         "segment_id": segment_id,
+        "explicit_reference_mode": explicit_reference_mode,
         "required_asset_ids": required_ids,
         "items": manifest_items,
         "missing": missing,
@@ -863,6 +870,7 @@ def preview_video_manifest(pid: str, body: dict, db: Session = Depends(get_db)):
         episode_data,
         segment_id,
         list(body.get("reference_media") or []),
+        body.get("active_asset_ids") if isinstance(body.get("active_asset_ids"), list) else None,
     )
     return manifest
 
@@ -890,6 +898,7 @@ async def render_video_node(pid: str, body: dict, db: Session = Depends(get_db))
     episode_data = json.loads(ep_doc.data) if ep_doc else {}
     reference_media, reference_manifest = _video_reference_manifest(
         episode_data, segment_id, connected_media,
+        body.get("active_asset_ids") if isinstance(body.get("active_asset_ids"), list) else None,
     )
     if reference_manifest["missing"]:
         missing_names = "、".join(item["name"] for item in reference_manifest["missing"])

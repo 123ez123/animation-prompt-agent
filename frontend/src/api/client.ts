@@ -317,6 +317,8 @@ export interface RenderReference {
   role?: string;
   name?: string;
   media_type?: "image" | "audio" | "video";
+  asset_id?: string;
+  node_id?: string;
 }
 
 export const renderStoryboard = (
@@ -356,7 +358,7 @@ export const renderVideo = (
   nodeId: string,
   prompt: string,
   referenceMedia?: RenderReference[],
-  options?: { model?: string; duration?: number; resolution?: string; ratio?: string; segment_id?: string }
+  options?: { model?: string; duration?: number; resolution?: string; ratio?: string; segment_id?: string; active_asset_ids?: string[] }
 ) =>
   api.post(`/projects/${pid}/storyboard/video-render`, {
     node_id: nodeId,
@@ -370,10 +372,12 @@ export const previewVideoManifest = (
   nodeId: string,
   segmentId: string,
   referenceMedia?: RenderReference[],
+  activeAssetIds?: string[],
 ) => api.post(`/projects/${pid}/storyboard/video-manifest-preview`, {
   node_id: nodeId,
   segment_id: segmentId,
   reference_media: referenceMedia || [],
+  active_asset_ids: activeAssetIds || undefined,
 }).then((r) => r.data);
 
 // ── 画布图片上传 ──

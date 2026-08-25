@@ -2,7 +2,7 @@ import { memo, useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { Handle, Position, useReactFlow, type NodeProps } from "@xyflow/react";
 import { Button, Modal, Space, Tag, Tooltip } from "antd";
 import { PictureOutlined, CaretDownOutlined, CaretRightOutlined, DownloadOutlined, EditOutlined, FullscreenOutlined, HistoryOutlined, StarFilled } from "@ant-design/icons";
-import { collectInputImages, formatStableMention, type InputImage } from "../../utils/canvasUtils";
+import { appendPromptReference, collectInputImages, displayPromptDocument, getAvailableMedia, normalizePromptDocument, removePromptReference, type InputImage, type InputMedia, type PromptDocument } from "../../utils/canvasUtils";
 import { canvasPreviewUrl } from "../../api/utils";
 import { startQuickConnectGesture } from "../../utils/quickConnectGesture";
 import { CANVAS_MODEL_CAPABILITIES, evaluateGenerationSpec } from "../../utils/canvasGenerationSpec";
@@ -13,10 +13,11 @@ interface StoryboardNodeData {
   duration: number;
   preview: string;
   prompt?: string;
+  promptDocument?: PromptDocument;
   imageUrl?: string;
   status?: string;
   imagePool?: string[];
-  onRender?: (segmentId: string, prompt: string, model?: string) => void;
+  onRender?: (segmentId: string, prompt: string, model?: string, promptDocument?: PromptDocument) => void;
   isRendering?: boolean;
   canvasDetail?: "full" | "compact" | "minimal";
   onImageClick?: (imageUrl: string, label: string) => void;
@@ -51,6 +52,7 @@ function StoryboardNode({ data, selected, id }: NodeProps) {
     duration,
     preview,
     prompt: savedPrompt,
+    promptDocument: savedPromptDocument,
     imageUrl,
     onRender,
     isRendering,
@@ -70,10 +72,12 @@ function StoryboardNode({ data, selected, id }: NodeProps) {
   const [promptExpanded, setPromptExpanded] = useState(false);
   const [editingPrompt, setEditingPrompt] = useState(false);
   const [draftPrompt, setDraftPrompt] = useState(promptText);
+  const [draftPromptDocument, setDraftPromptDocument] = useState<PromptDocument>(() => normalizePromptDocument(savedPromptDocument, promptText));
   const [versionOpen, setVersionOpen] = useState(false);
   const [imageSize, setImageSize] = useState<{ width: number; height: number } | null>(null);
   const [mentionMenuOpen, setMentionMenuOpen] = useState(false);
   const [hovered, setHovered] = useState(false);
+  const textareaRef = useRef<HTMLTextAreaElement>(null);
 
   useEffect(() => {
     setImageSize(null);
@@ -92,18 +96,20 @@ function StoryboardNode({ data, selected, id }: NodeProps) {
     return collectInputImages(id, getNodes(), getEdges());
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [id, getNodes(), getEdges(), promptExpanded, selected]);
-  const textareaRef = useRef<HTMLTextAreaElement>(null);
+  const availableImages = useMemo(() => getAvailableMedia(id, getNodes(), getEdges()).filter((item) => item.mediaType === "image"), [id, getNodes(), getEdges(), promptExpanded, selected]);
+  const mentionQuery = (draftPrompt.slice(0, textareaRef.current?.selectionStart ?? draftPrompt.length).match(/@([^\s@]*)$/)?.[1] || "").toLocaleLowerCase();
+  const pickerImages = availableImages.filter((item) => !mentionQuery || `${item.name} ${item.role || ""}`.toLocaleLowerCase().includes(mentionQuery));
 
   // ── Fire prompt change via window event (avoids per-keystroke state sync) ──
   const firePromptChange = useCallback(
     (newPrompt: string) => {
       window.dispatchEvent(
         new CustomEvent("storyboard-prompt-change", {
-          detail: { nodeId: id, prompt: newPrompt },
+          detail: { nodeId: id, prompt: newPrompt, promptDocument: { ...draftPromptDocument, text: newPrompt } },
         }),
       );
     },
-    [id],
+    [id, draftPromptDocument],
   );
 
   const handleRenderClick = useCallback(
@@ -115,9 +121,9 @@ function StoryboardNode({ data, selected, id }: NodeProps) {
         setEditingPrompt(false);
       }
       const textToUse = editingPrompt ? draftPrompt : promptText;
-      if (onRender) onRender(segmentId, textToUse || promptText, model === "default" ? undefined : model);
+      if (onRender) onRender(segmentId, textToUse || promptText, model === "default" ? undefined : model, editingPrompt ? { ...draftPromptDocument, text: textToUse } : normalizePromptDocument(savedPromptDocument, textToUse));
     },
-    [onRender, segmentId, promptText, editingPrompt, draftPrompt, firePromptChange, model],
+    [onRender, segmentId, promptText, editingPrompt, draftPrompt, draftPromptDocument, savedPromptDocument, firePromptChange, model],
   );
 
   const patchNode = useCallback((patch: Record<string, unknown>) => {
@@ -162,15 +168,17 @@ function StoryboardNode({ data, selected, id }: NodeProps) {
     [],
   );
 
-  const insertMentionAtCursor = useCallback((token: string) => {
+  const insertMentionAtCursor = useCallback((item: InputMedia) => {
     const ta = textareaRef.current;
     if (!ta) return;
     const cursor = ta.selectionStart ?? ta.value.length;
     const prefix = ta.value.slice(0, cursor);
     const match = prefix.match(/@[^\s@]*$/);
     const start = match ? cursor - match[0].length : cursor;
+    const token = `@${String(item.name || item.assetId || item.nodeId)}`;
     const nextText = ta.value.slice(0, start) + token + " " + ta.value.slice(cursor);
     setDraftPrompt(nextText);
+    setDraftPromptDocument((document) => ({ ...appendPromptReference(document, item), text: nextText }));
     setMentionMenuOpen(false);
     requestAnimationFrame(() => {
       ta.focus();
@@ -515,9 +523,15 @@ function StoryboardNode({ data, selected, id }: NodeProps) {
                 e.stopPropagation();
                 if (editingPrompt) {
                   commitEdit();
-                } else {
-                  setDraftPrompt(promptText);
-                  setEditingPrompt(true);
+                  } else {
+                    const document = normalizePromptDocument(savedPromptDocument, promptText);
+                    const displayText = displayPromptDocument(document, availableImages, promptText);
+                    setDraftPrompt(displayText);
+                    setDraftPromptDocument({ ...document, text: displayText, references: document.references.map((reference) => {
+                      const item = availableImages.find((candidate) => reference.assetId ? candidate.assetId === reference.assetId : candidate.nodeId === reference.nodeId);
+                      return item?.name ? { ...reference, label: item.name } : reference;
+                    }) });
+                    setEditingPrompt(true);
                 }
               }}
               style={{
@@ -550,6 +564,7 @@ function StoryboardNode({ data, selected, id }: NodeProps) {
               onChange={(e) => {
                 const next = e.target.value;
                 setDraftPrompt(next);
+                setDraftPromptDocument((document) => ({ ...document, text: next }));
                 const cursor = e.target.selectionStart ?? next.length;
                 setMentionMenuOpen(/@[^\s@]*$/.test(next.slice(0, cursor)));
               }}
@@ -568,7 +583,7 @@ function StoryboardNode({ data, selected, id }: NodeProps) {
                   setEditingPrompt(false);
                 }
               }}
-              placeholder="输入提示词，可使用 @图1 @图2 引用上游图片..."
+              placeholder="输入提示词；输入 @ 选择已连接或当前画布资产..."
               style={{
                 width: "100%",
                 minHeight: 80,
@@ -586,54 +601,58 @@ function StoryboardNode({ data, selected, id }: NodeProps) {
                 overflowY: "auto",
               }}
             />
-            {mentionMenuOpen && connectedImages.length > 0 && (
+            {mentionMenuOpen && pickerImages.length > 0 && (
               <div className="canvas-mention-menu">
-                {connectedImages.map((img, i) => (
+                {pickerImages.map((img) => (
                   <button key={img.nodeId} onPointerDown={(event) => {
                     event.preventDefault();
                     event.stopPropagation();
-                    insertMentionAtCursor(formatStableMention(img.assetId ? "asset" : "node", img.assetId || img.nodeId));
+                    insertMentionAtCursor(img);
                   }} onMouseDown={(event) => { event.preventDefault(); event.stopPropagation(); }} onClick={(event) => {
                     event.preventDefault();
                     event.stopPropagation();
                   }}>
-                    <span>@图{i + 1}</span>{img.name || img.nodeId}
+                    <span>{img.connected ? "已连接" : "当前画布"}</span>{img.name || img.nodeId}
                   </button>
                 ))}
               </div>
             )}
-            {/* @图N hint chips */}
-            {!mentionMenuOpen && connectedImages && connectedImages.length > 0 && (
+            {!mentionMenuOpen && draftPromptDocument.references.length > 0 && (
               <div style={{
                 marginTop: 4, display: "flex", flexWrap: "wrap", gap: 3,
                 fontSize: 9, color: "#546072",
               }}>
-                <span style={{ color: "#3a4557", lineHeight: "18px" }}>可用: </span>
-                {connectedImages.map((img, i) => (
+                <span style={{ color: "#3a4557", lineHeight: "18px" }}>已引用: </span>
+                {draftPromptDocument.references.map((reference) => {
+                  const img = availableImages.find((candidate) => reference.assetId ? candidate.assetId === reference.assetId : candidate.nodeId === reference.nodeId);
+                  const missing = !img;
+                  return (
                   <button
-                    key={img.nodeId}
+                    key={reference.assetId || reference.nodeId}
                     onPointerDown={(e) => {
                       e.preventDefault();
                       e.stopPropagation();
-                      insertAtCursor(`${formatStableMention(img.assetId ? "asset" : "node", img.assetId || img.nodeId)} `);
+                      setDraftPromptDocument((document) => removePromptReference(document, reference));
+                      setDraftPrompt((text) => text.replace(`@${reference.label}`, "").replace(/ {2,}/g, " "));
                     }}
                     onMouseDown={(e) => { e.preventDefault(); e.stopPropagation(); }}
                     onClick={(e) => { e.preventDefault(); e.stopPropagation(); }}
-                    title={`${img.role || "参考"} — ${img.name || img.nodeId}`}
+                    title={missing ? "资产不可用，点击移除" : `${img?.role || "参考"} — ${img?.name || img?.nodeId}`}
                     style={{
-                      background: "rgba(112,167,255,0.08)",
-                      border: "1px solid rgba(112,167,255,0.2)",
+                      background: missing ? "rgba(248,113,113,0.10)" : "rgba(112,167,255,0.08)",
+                      border: missing ? "1px solid rgba(248,113,113,0.45)" : "1px solid rgba(112,167,255,0.2)",
                       borderRadius: 3,
-                      color: "#70a7ff",
+                      color: missing ? "#fca5a5" : "#70a7ff",
                       cursor: "pointer",
                       padding: "1px 5px",
                       fontSize: 9,
                       whiteSpace: "nowrap",
                     }}
                   >
-                    @图{i + 1} {img.name?.slice(0, 8) || img.nodeId.slice(0, 6)}
+                    @{img?.name || reference.label}{missing ? " ⚠" : " ×"}
                   </button>
-                ))}
+                  );
+                })}
               </div>
             )}
           </div>

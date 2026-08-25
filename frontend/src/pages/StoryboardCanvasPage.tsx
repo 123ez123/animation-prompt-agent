@@ -76,6 +76,9 @@ import { CANVAS_MODEL_CAPABILITIES, evaluateGenerationSpec, type GenerationOpera
 import {
   collectInputImages,
   collectInputMedia,
+  createPromptDocument,
+  getAvailableMedia,
+  normalizePromptDocument,
   preparePromptForRender,
   prepareVideoPromptContext,
   resolveRefs,
@@ -409,7 +412,7 @@ function serializeCanvasPayload(nodes: Node[], edges: Edge[], viewport?: CanvasV
           id: n.id, type: nodeType, position: n.position,
           data: {
             segmentId: n.data?.segmentId, scene: n.data?.scene, duration: n.data?.duration,
-            prompt: n.data?.prompt, videoUrl: n.data?.videoUrl, videoPosterUrl: n.data?.videoPosterUrl, status: n.data?.status,
+            prompt: n.data?.prompt, promptDocument: n.data?.promptDocument, videoUrl: n.data?.videoUrl, videoPosterUrl: n.data?.videoPosterUrl, status: n.data?.status,
             renderJobId: n.data?.renderJobId, arkTaskId: n.data?.arkTaskId,
             versions: n.data?.versions, currentVersionId: n.data?.currentVersionId,
             approvedVersionId: n.data?.approvedVersionId,
@@ -434,7 +437,7 @@ function serializeCanvasPayload(nodes: Node[], edges: Edge[], viewport?: CanvasV
         data: {
           segmentId: n.data?.segmentId, scene: n.data?.scene,
           duration: n.data?.duration, preview: serializedPreview,
-          prompt: serializedPreview, imageUrl: n.data?.imageUrl,
+          prompt: serializedPreview, promptDocument: n.data?.promptDocument, imageUrl: n.data?.imageUrl,
           status: n.data?.status, assetChips: n.data?.assetChips,
           renderJobId: n.data?.renderJobId, imagePool: updatedPool,
           generationMode: n.data?.generationMode,
@@ -1440,7 +1443,7 @@ function InnerCanvas({
     const handler = (event: Event) => {
       const detail = (event as CustomEvent).detail || {};
       if (detail.nodeId && typeof detail.prompt === "string") {
-        updateNodeDataStable(detail.nodeId, { preview: detail.prompt, prompt: detail.prompt });
+        updateNodeDataStable(detail.nodeId, { preview: detail.prompt, prompt: detail.prompt, ...(detail.promptDocument ? { promptDocument: detail.promptDocument } : {}) });
       }
     };
     window.addEventListener("storyboard-prompt-change", handler);
@@ -3329,6 +3332,19 @@ export default function StoryboardCanvasPage() {
         }
         if (infos.length > 0) segAssets.set(seg.segment_id, infos);
       }
+      // AI-generated legacy prompts only carry text.  Their source segment
+      // already contains verified asset IDs, so migrate deterministically from
+      // that relationship (never by parsing an @name string).
+      const automaticPromptDocument = (segmentId: string, text: string, current?: unknown) => {
+        if (current && typeof current === "object") return current;
+        return createPromptDocument(text, (segAssets.get(segmentId) || []).map((asset) => ({
+          assetId: asset.id,
+          nodeId: `asset-${asset.id}`,
+          label: asset.name,
+          role: asset.kind,
+          mediaType: asset.kind === "sound" ? "audio" : "image",
+        })));
+      };
 
       // Build nodes & edges
       const hasSavedPositions =
@@ -3398,6 +3414,7 @@ export default function StoryboardCanvasPage() {
                 scene: n.data?.scene || matchedFrame?.scene || "",
                 duration: n.data?.duration || matchedFrame?.duration || 0,
                 prompt: n.data?.prompt || matchedFrame?.preview || "",
+                promptDocument: automaticPromptDocument(n.data?.segmentId || n.id, n.data?.prompt || matchedFrame?.preview || "", n.data?.promptDocument),
                 videoUrl: n.data?.videoUrl || "",
                 videoPosterUrl: n.data?.videoPosterUrl || "",
                 status: n.data?.status || "none",
@@ -3441,6 +3458,7 @@ export default function StoryboardCanvasPage() {
               duration: n.data?.duration || 0,
               preview: resolvedPreview || pmap[sid] || "",
               prompt: resolvedPreview || pmap[sid] || "",
+              promptDocument: automaticPromptDocument(sid, resolvedPreview || pmap[sid] || "", n.data?.promptDocument),
               imageUrl: n.data?.imageUrl || "",
               status: n.data?.status || "none",
               renderJobId: n.data?.renderJobId,
@@ -3467,6 +3485,7 @@ export default function StoryboardCanvasPage() {
                 scene: f.scene,
                 duration: f.duration,
                 preview: f.preview,
+                promptDocument: automaticPromptDocument(f.segmentId, f.preview),
                 imageUrl: f.imageUrl || "",
                 status: f.status || "none",
                 versions: f.versions,
@@ -3854,7 +3873,7 @@ export default function StoryboardCanvasPage() {
   // Uses refs for canvasNodes/canvasEdges so the callback stays stable during drag.
 
   const handleRender = useCallback(
-    async (segmentId: string, prompt: string, _model?: string) => {
+    async (segmentId: string, prompt: string, _model?: string, promptDocumentOverride?: import("../utils/canvasUtils").PromptDocument) => {
       if (!pid) return;
       if (!prompt) {
         message.warning("请先在节点中输入提示词（点击 💬 编辑按钮）");
@@ -3868,8 +3887,8 @@ export default function StoryboardCanvasPage() {
         const currentEdges = canvasEdgesRef.current;
 
         // ── 收集上游图片 + 准备 prompt ──
-        const images = collectInputImages(segmentId, currentNodes, currentEdges);
         const sourceNode = currentNodes.find((n) => n.id === segmentId);
+        const images = getAvailableMedia(segmentId, currentNodes, currentEdges).filter((item) => item.mediaType === "image");
         const imagePool = (sourceNode?.data as any)?.imagePool || [];
         const sourceData = (sourceNode?.data || {}) as Record<string, any>;
         // 兼容旧节点：手动添加、无时长的 shot 节点也按自由生图处理。
@@ -3880,7 +3899,7 @@ export default function StoryboardCanvasPage() {
           Number(sourceData.duration || 0) === 0
         );
         const { prompt: finalPrompt, referenceImages, missingStableMentions, referenceLimitExceeded } = preparePromptForRender(
-          prompt, images, imagePool,
+          prompt, images, imagePool, promptDocumentOverride || (sourceData.promptDocument ? normalizePromptDocument(sourceData.promptDocument, prompt) : undefined),
         );
         if (missingStableMentions.length) {
           message.error(`找不到引用素材：${missingStableMentions.map((item) => item.token).join("、")}`);
@@ -4030,7 +4049,7 @@ export default function StoryboardCanvasPage() {
   );
 
   const handleGenerateVideo = useCallback(
-    async (nodeId: string, prompt: string) => {
+    async (nodeId: string, prompt: string, promptDocumentOverride?: import("../utils/canvasUtils").PromptDocument) => {
       if (!pid) return;
       if (!prompt.trim()) {
         message.warning("请先在视频节点中输入提示词");
@@ -4040,8 +4059,11 @@ export default function StoryboardCanvasPage() {
       const currentNodes = canvasNodesRef.current;
       const currentEdges = canvasEdgesRef.current;
       const sourceNode = currentNodes.find((n) => n.id === nodeId);
-      const media = collectInputMedia(nodeId, currentNodes, currentEdges);
-      const preparedVideo = prepareVideoPromptContext(prompt, media);
+      const media = getAvailableMedia(nodeId, currentNodes, currentEdges);
+      const promptDocument = promptDocumentOverride || (sourceNode?.data && (sourceNode.data as any).promptDocument
+        ? normalizePromptDocument((sourceNode.data as any).promptDocument, prompt)
+        : undefined);
+      const preparedVideo = prepareVideoPromptContext(prompt, media, promptDocument);
       if (preparedVideo.missingStableMentions.length) {
         message.error(`找不到引用素材：${preparedVideo.missingStableMentions.map((item) => item.token).join("、")}`);
         return;
@@ -4085,7 +4107,8 @@ export default function StoryboardCanvasPage() {
         asset_id: item.assetId,
       }));
       try {
-        const manifest = await previewVideoManifest(pid, nodeId, segmentId, requestMedia);
+        const activeAssetIds = promptDocument?.references.map((reference) => reference.assetId).filter((value): value is string => Boolean(value));
+        const manifest = await previewVideoManifest(pid, nodeId, segmentId, requestMedia, activeAssetIds);
         if (manifest.missing?.length) {
           message.error(`缺少必需资产：${manifest.missing.map((item: any) => item.name).join("、")}`);
           return;
@@ -4146,6 +4169,7 @@ export default function StoryboardCanvasPage() {
             resolution: "480p",
             ratio: String((sourceNode?.data as any)?.ratio || "16:9"),
             segment_id: segmentId,
+            active_asset_ids: promptDocument?.references.map((reference) => reference.assetId).filter((value): value is string => Boolean(value)),
           },
         );
         const jobId: string = res.job_id;

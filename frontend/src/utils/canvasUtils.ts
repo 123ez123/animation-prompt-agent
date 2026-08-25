@@ -26,6 +26,102 @@ export interface InputMedia extends InputImage {
   mediaUsage?: "generation_output" | "storyboard_confirmation";
 }
 
+/**
+ * The canvas always identifies a usable media item by an assetId or a nodeId.
+ * `label` is deliberately presentation-only: renaming an asset must never
+ * change what an existing prompt points at.
+ */
+export interface AssetReference {
+  assetId?: string;
+  nodeId?: string;
+  label: string;
+  role?: string;
+  mediaType?: InputMedia["mediaType"];
+}
+
+export type PromptSegment =
+  | { type: "text"; text: string }
+  | ({ type: "asset" } & AssetReference);
+
+/** Persisted with a generation node.  Old nodes simply have no document. */
+export interface PromptDocument {
+  text: string;
+  segments: PromptSegment[];
+  references: AssetReference[];
+}
+
+export function createPromptDocument(text = "", references: AssetReference[] = []): PromptDocument {
+  return {
+    text,
+    // Text remains for backward compatibility and native textarea editing.
+    // References are the source of truth for generation, never the labels.
+    segments: text ? [{ type: "text", text }] : [],
+    references: references.map((reference) => ({ ...reference })),
+  };
+}
+
+export function normalizePromptDocument(value: unknown, legacyText = ""): PromptDocument {
+  const raw = value as Partial<PromptDocument> | undefined;
+  if (!raw || typeof raw !== "object") return createPromptDocument(legacyText);
+  const text = typeof raw.text === "string" ? raw.text : legacyText;
+  const references = Array.isArray(raw.references)
+    ? raw.references.filter((item): item is AssetReference => Boolean(
+      item && typeof item === "object" && (typeof item.assetId === "string" || typeof item.nodeId === "string"),
+    )).map((item) => ({ ...item, label: String(item.label || item.assetId || item.nodeId || "素材") }))
+    : [];
+  const segments: PromptSegment[] = Array.isArray(raw.segments)
+    ? raw.segments as PromptSegment[]
+    : (text ? [{ type: "text" as const, text }] : []);
+  return { text, segments, references };
+}
+
+export function referenceFromInput(item: InputMedia): AssetReference {
+  return {
+    assetId: item.assetId,
+    nodeId: item.nodeId,
+    label: String(item.name || item.assetId || item.nodeId),
+    role: item.role,
+    mediaType: item.mediaType,
+  };
+}
+
+export function appendPromptReference(document: PromptDocument, item: InputMedia): PromptDocument {
+  const reference = referenceFromInput(item);
+  const duplicate = document.references.some((existing) =>
+    reference.assetId ? existing.assetId === reference.assetId : existing.nodeId === reference.nodeId,
+  );
+  const mention = `@${reference.label}`;
+  return {
+    text: `${document.text}${document.text && !/\s$/.test(document.text) ? " " : ""}${mention} `,
+    segments: [...document.segments, { type: "asset", ...reference }, { type: "text", text: " " }],
+    references: duplicate ? document.references : [...document.references, reference],
+  };
+}
+
+export function removePromptReference(document: PromptDocument, reference: AssetReference): PromptDocument {
+  const matches = (item: AssetReference) => reference.assetId
+    ? item.assetId === reference.assetId
+    : item.nodeId === reference.nodeId;
+  const mention = `@${reference.label}`;
+  return {
+    text: document.text.replace(mention, "").replace(/ {2,}/g, " ").trimStart(),
+    segments: document.segments.filter((segment) => segment.type !== "asset" || !matches(segment)),
+    references: document.references.filter((item) => !matches(item)),
+  };
+}
+
+/** Refresh only the visible label after an asset rename; the ID binding is untouched. */
+export function displayPromptDocument<T extends InputImage>(document: PromptDocument | undefined, inputs: T[], fallback = ""): string {
+  if (!document) return fallback;
+  let text = document.text || fallback;
+  for (const reference of document.references) {
+    const input = inputs.find((item) => reference.assetId ? item.assetId === reference.assetId : item.nodeId === reference.nodeId);
+    if (!input?.name || input.name === reference.label) continue;
+    text = text.split(`@${reference.label}`).join(`@${input.name}`);
+  }
+  return text;
+}
+
 export type NodeKind = "storyboard" | "asset" | "video" | "text" | "exportImage";
 
 export const IMG_REF_TOKEN = "__img_ref__";
@@ -166,6 +262,17 @@ export function collectInputMedia(
       });
       continue;
     }
+    if (n.type === "videoNode" && d?.videoUrl) {
+      results.push({
+        nodeId: n.id,
+        url: String(d.videoUrl),
+        name,
+        role: roleForNode(n),
+        mediaType: "video",
+        mediaUsage: "generation_output",
+      });
+      continue;
+    }
     const imageUrl = extractNodeImage(n);
     if (imageUrl) {
       results.push({
@@ -182,6 +289,41 @@ export function collectInputMedia(
     }
   }
   return results;
+}
+
+/** Assets a target node may mention. Direct incomers appear before all other canvas media. */
+export function getAvailableMedia(
+  targetNodeId: string,
+  nodes: Node[],
+  edges: Edge[],
+): Array<InputMedia & { connected: boolean }> {
+  const connected = collectInputMedia(targetNodeId, nodes, edges);
+  const connectedNodeIds = new Set(connected.map((item) => item.nodeId));
+  const canvasMedia: InputMedia[] = [];
+  for (const node of nodes) {
+    if (node.id === targetNodeId || connectedNodeIds.has(node.id)) continue;
+    const data = node.data as Record<string, any>;
+    const name = String(data?.name || data?.segmentId || data?.assetId || node.id);
+    if (node.type === "assetNode" && data?.kind === "sound" && data?.imageUrl) {
+      canvasMedia.push({ nodeId: node.id, assetId: String(data?.assetId || node.id.replace(/^asset-/, "")), url: String(data.imageUrl), name, role: roleForNode(node), mediaType: "audio" });
+      continue;
+    }
+    if (node.type === "videoNode" && data?.videoUrl) {
+      canvasMedia.push({ nodeId: node.id, url: String(data.videoUrl), name, role: roleForNode(node), mediaType: "video", mediaUsage: "generation_output" });
+      continue;
+    }
+    const url = extractNodeImage(node);
+    if (url) canvasMedia.push({
+      nodeId: node.id,
+      assetId: node.type === "assetNode" ? String(data?.assetId || node.id.replace(/^asset-/, "")) : undefined,
+      url,
+      name,
+      role: roleForNode(node),
+      mediaType: "image",
+      mediaUsage: node.type === "storyboardNode" && isGeneratedCanvasImage(node) ? "generation_output" : data?.mediaUsage,
+    });
+  }
+  return [...connected.map((item) => ({ ...item, connected: true })), ...canvasMedia.map((item) => ({ ...item, connected: false }))];
 }
 
 // ═══════════════════════════════════════════════════════
@@ -361,6 +503,34 @@ export function selectMediaByStableMentions(
   return selectInputsByStableMentions(prompt, inputMedia);
 }
 
+/** Resolve only persisted IDs. Labels are never used as lookup keys. */
+export function selectInputsByPromptDocument<T extends InputImage>(
+  document: PromptDocument | undefined,
+  inputs: T[],
+): StableReferenceSelection<T> {
+  if (!document) return selectInputsByStableMentions("", inputs);
+  const validInputs = inputs.filter((item) => Boolean(item?.nodeId && item?.url));
+  const references = document.references || [];
+  if (!references.length) return { hasExplicitMentions: true, items: [], missing: [] };
+  const items: T[] = [];
+  const missing: StableMention[] = [];
+  const seenNodes = new Set<string>();
+  for (const reference of references) {
+    const item = validInputs.find((candidate) =>
+      reference.assetId ? candidate.assetId === reference.assetId : candidate.nodeId === reference.nodeId,
+    );
+    if (!item) {
+      missing.push({ kind: reference.assetId ? "asset" : "node", id: reference.assetId || reference.nodeId || "", token: `@${reference.label}` });
+      continue;
+    }
+    if (!seenNodes.has(item.nodeId)) {
+      seenNodes.add(item.nodeId);
+      items.push(item);
+    }
+  }
+  return { hasExplicitMentions: true, items, missing };
+}
+
 /** 将持久化稳定 token 编译为模型能理解的临时标签，仅在提交请求时使用。 */
 export function compileStableMentionText<T extends InputImage>(
   prompt: string,
@@ -391,8 +561,10 @@ export interface PreparedVideoRender {
   missingStableMentions: StableMention[];
 }
 
-export function prepareVideoPromptContext(prompt: string, inputMedia: InputMedia[]): PreparedVideoRender {
-  const selection = selectMediaByStableMentions(prompt, inputMedia);
+export function prepareVideoPromptContext(prompt: string, inputMedia: InputMedia[], document?: PromptDocument): PreparedVideoRender {
+  const selection = document
+    ? selectInputsByPromptDocument(document, inputMedia)
+    : selectMediaByStableMentions(prompt, inputMedia);
   let imageIndex = 0;
   let voiceIndex = 0;
   const labels = selection.items.map((item) =>
@@ -467,9 +639,12 @@ export function preparePromptForRender(
   prompt: string,
   inputImages: InputImage[],
   imagePool?: string[],
+  document?: PromptDocument,
 ): PreparedRender {
   const base = resolveRefs(prompt, imagePool);
-  const selection = selectImagesByStableMentions(base, inputImages);
+  const selection = document
+    ? selectInputsByPromptDocument(document, inputImages)
+    : selectImagesByStableMentions(base, inputImages);
   const imgs = selection.items.slice(0, 14); // Runninghub API 最多 14 张参考图
   const compiled = compileStableMentionText(base, imgs, (_image, index) => `@图${index + 1}`);
   const cleaned = stripAutoReferenceText(compiled);

@@ -133,6 +133,21 @@ def test_video_manifest_keeps_each_speaking_voice() -> None:
     ]
 
 
+def test_explicit_canvas_mentions_do_not_submit_unmentioned_segment_assets() -> None:
+    episode = {
+        "segments": [{"segment_id": "S01", "asset_ids": ["C01", "C02", "L01"]}],
+        "assets": [
+            {"id": "C01", "name": "角色A", "type": "character", "status": "ready", "path": "/files/C01.png"},
+            {"id": "C02", "name": "角色B", "type": "character", "status": "ready", "path": "/files/C02.png"},
+            {"id": "L01", "name": "场景", "type": "location", "status": "ready", "path": "/files/L01.png"},
+        ],
+    }
+    selected, manifest = _video_reference_manifest(episode, "S01", [], ["C01", "L01"])
+    assert manifest["explicit_reference_mode"] is True
+    assert [item["asset_id"] for item in selected] == ["C01", "L01"]
+    assert "C02" not in manifest["required_asset_ids"]
+
+
 def test_video_manifest_reports_missing_required_assets() -> None:
     _, manifest = _video_reference_manifest({
         "segments": [{"segment_id": "S01", "asset_ids": ["C01"]}],

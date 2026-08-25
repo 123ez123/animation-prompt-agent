@@ -1,9 +1,11 @@
 import {
   compileStableMentionText,
+  createPromptDocument,
   formatStableMention,
   preparePromptForRender,
   prepareVideoPromptContext,
   selectImagesByStableMentions,
+  selectInputsByPromptDocument,
   type InputImage,
   type InputMedia,
 } from "./canvasUtils.ts";
@@ -53,3 +55,14 @@ const preparedVideo = prepareVideoPromptContext(
 );
 expect(preparedVideo.referenceMedia.map((item) => item.mediaType).join(",") === "audio,image", "视频媒体应按 Mention 顺序发送");
 expect(preparedVideo.prompt.includes("@voice1") && preparedVideo.prompt.includes("@image1"), "图片和音频应独立编号");
+
+const duplicateNamedImages: InputImage[] = [
+  { nodeId: "character-a", assetId: "character-a", url: "/a.png", name: "角色" },
+  { nodeId: "character-b", assetId: "character-b", url: "/b.png", name: "角色" },
+];
+const documentWithDuplicateNames = createPromptDocument("@角色 转身", [{ assetId: "character-b", nodeId: "character-b", label: "角色" }]);
+const duplicateSelection = selectInputsByPromptDocument(documentWithDuplicateNames, duplicateNamedImages);
+expect(duplicateSelection.items[0]?.assetId === "character-b", "同名资产必须依据 assetId 而非名称解析");
+const renamedDocument = createPromptDocument("@小明 奔跑", [{ assetId: "character-a", nodeId: "character-a", label: "小明" }]);
+const renamedSelection = selectInputsByPromptDocument(renamedDocument, [{ ...images[0], assetId: "character-a", name: "男主角" }]);
+expect(renamedSelection.items[0]?.name === "男主角", "改名后仍应使用同一个 assetId");

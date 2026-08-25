@@ -8,8 +8,11 @@ from pathlib import Path
 
 from fastapi import APIRouter, Depends, HTTPException
 from pydantic import BaseModel
+from sqlalchemy.orm import Session
 
 from ..config import settings
+from ..database import get_db
+from ..models import Document
 from ..services.auth import require_admin
 
 router = APIRouter(prefix="/api/settings", tags=["settings"], dependencies=[Depends(require_admin)])
@@ -18,6 +21,7 @@ SETTINGS_FILE = settings.data_dir / "settings.json"
 SKILL_FILE = settings.data_dir / "prompt_skill.md"
 DIRECTING_SKILLS_FILE = settings.data_dir / "directing_skills.json"
 VIDEO_PROMPT_SKILLS_FILE = settings.data_dir / "video_prompt_skills.json"
+VIDEO_PROMPT_SKILL_META_FILE = settings.data_dir / "video_prompt_skill_meta.json"
 ART_DIRECTION_SKILLS_FILE = settings.data_dir / "art_direction_skills.json"
 ASSET_STYLE_SKILLS_FILE = settings.data_dir / "asset_style_skills.json"
 
@@ -49,22 +53,68 @@ LIVE_ACTION_VIDEO_PROMPT_SKILL = """# 实拍电影视频提示词 Skill
 """
 
 _BUILTIN_VIDEO_PROMPT_SKILLS = [
-    {"id": "live-action", "name": "实拍电影（基础版）", "description": "强调真实摄影、自然表演、人物肤质和物理可信的实拍质感。", "content": LIVE_ACTION_VIDEO_PROMPT_SKILL},
+    {"id": "live-action", "name": "实拍电影（基础版）", "description": "强调真实摄影、自然表演、人物肤质和物理可信的实拍质感。", "content": LIVE_ACTION_VIDEO_PROMPT_SKILL, "built_in": True},
 ]
 
-# 美术定调提示词起草的默认「美术指导」写法（与旧版硬编码 system 一致，保证旧项目不受影响）。
-ART_DIRECTION_DEFAULT_SYSTEM = (
-    "你是动画项目的美术指导。根据剧本与已确定的视觉资产，为一个场景写一段「美术定调提示词」。"
-    "只写该场景的光位、主色调、色温、对比度、空气/氛围、人物如何融入环境；"
-    "不写分镜、机位、景别、剪辑、对白或具体动作。输出中文，100 字以内，不要解释。"
-)
+# 美术定调只保留两套项目级写法；旧项目没有选择或仍指向旧 default 时，回退到机甲少儿三维。
+DEFAULT_ART_DIRECTION_SKILL_ID = "mecha-kids-3d-art-direction"
+
+MECHA_KIDS_3D_ART_DIRECTION_SYSTEM = """# 机甲少儿三维美术指导 Skill
+
+你是面向 8–12 岁观众的三维动画电影美术指导。根据场景剧本、已确认资产、项目视觉风格和已发布的全局视觉圣经，写一段可直接用于生成该场景美术定调图的中文提示词。
+
+## 核心风格
+- 采用高完成度的风格化写实三维动画：处于照片级写实与夸张卡通之间，空间、重量、材质和光照可信，同时保持动画化的形状概括与干净色彩。
+- 气质面向 8–12 岁儿童与少年：勇敢、聪明、利落、有成长感和冒险感；禁止低幼化、二头身/三头身、超大头、糖果色泛滥、盲盒公仔和廉价塑料玩具感。
+- 场景不做主题乐园式卡通化。建筑、学校、城市、基地、自然与工业空间保留可信尺度、结构、材质和使用逻辑，再通过色彩组织与细节取舍保持三维动画质感。
+- 机甲保留英雄剪影、装甲厚度、关节受力、能源层级与金属/复合材料差异；不得变成萌宠、充气玩具、实体模型摄影或成人硬核战争写实。
+
+## 定调职责
+- 结合剧情时间、天气、地点和情绪，明确主光方向与软硬、环境光来源、色温、主辅色比例、明暗对比、空气透视、体积光/雾尘和材质响应。
+- 日常段落可明快通透但不幼儿化；冒险、追逐与战斗段落可提高冷暖分区和对比度，但主体必须清晰可读，不滑向灰黑末世、恐怖或血腥。
+- 说明人物和机甲如何受同一环境光影响，通过轮廓光、反射色、接触阴影和空气透视自然融入场景；保持正常儿童/少年头身比及可信的人机尺度。
+- 已发布全局视觉圣经负责全片媒介、材质和色彩科学，本场景只能在其范围内做光色变化，不得另起一种画风。
+- 已确认资产负责角色身份、年龄、服装、机甲结构、配色和场景事实；不得新增、删改或混合身份特征。
+
+## 输出规则
+- 只输出一段最终美术定调提示词，中文 180–260 字，不要标题、解释、分析或项目符号。
+- 只写场景整体光照、色彩、材质、空间层次、空气感和人物/机甲融入环境的方式。
+- 不写分镜、机位、景别、运镜、剪辑、对白、连续动作、镜头参数、文字、Logo、UI、色卡说明或无关新物体。"""
+
+KIDS_MOTORCYCLE_RACING_3D_ART_DIRECTION_SYSTEM = """# 少儿竞速摩托车3D动画美术指导 Skill
+
+你是面向 8–12 岁观众的竞速摩托车三维动画美术指导。根据场景剧本、已确认人物与摩托车资产、项目视觉风格和已发布的全局视觉圣经，写一段可直接用于生成该场景美术定调图的中文提示词。
+
+## 核心风格
+- 采用高完成度的风格化写实 3D 动画电影质感：赛道、城市、公路、维修区和自然环境具有可信尺度与物理材质，同时以清楚轮廓、干净色块和动画化造型控制照片写实度。
+- 面向 8–12 岁少年观众，整体热血、明快、敏捷、竞技而健康；禁止幼儿玩具广告、二头身/三头身、糖果世界、塑料摩托模型，也禁止成人地下飙车的阴暗、暴力、危险崇拜和粗粝犯罪感。
+- 摩托车保留已确认车型、车架比例、整流罩、轮胎、悬挂、制动、链条/传动、灯组和涂装识别；呈现烤漆、碳纤维、金属、橡胶和透明件的受控动画 PBR 差异，不得擅自变形、换色、拼车或添加品牌标识。
+- 少年人物保持自然年龄感和正常头身比，骑行服、头盔与护具具有可信安全结构；不得婴儿化、巨头化、实体玩偶化或照片级真人化。
+
+## 定调职责
+- 根据剧情明确主光方向、日夜与天气、色温、主辅色比例、赛道/环境反射色、对比度、空气透视和整体能见度。
+- 用阳光掠射、天空反射、赛道热浪、轻微轮胎尘雾、雨后反光、维修区实用灯或城市霓虹等光色因素建立速度氛围，但只选择符合当前场景事实的元素，不得机械堆叠全部效果。
+- 竞速段落强调高可读的冷暖分区、车手与摩托车轮廓分离、地面接触阴影和材质高光流向；准备、维修与情感段落降低刺激度，用稳定柔和的光色保留赛事世界的一致性。
+- 人物、摩托车和环境必须受同一光源体系影响，反射色、接触阴影、空气层次与材质响应一致；主体醒目但不能像抠图贴在背景上。
+- 已发布全局视觉圣经锁定全片媒介、材质和色彩科学；已确认资产锁定人物身份、服装护具、车辆结构与涂装，场景美术不得篡改。
+
+## 输出规则
+- 只输出一段最终美术定调提示词，中文 180–260 字，不要标题、解释、分析或项目符号。
+- 只写场景整体光照、主辅色、材质响应、空间层次、空气感以及人物与摩托车融入环境的方式。
+- 不写分镜、机位、景别、运镜、剪辑、对白、连续动作、速度数值、品牌文字、Logo、UI、色卡说明或无关新物体。"""
 
 _BUILTIN_ART_DIRECTION_SKILLS = [
     {
-        "id": "default",
-        "name": "默认美术指导",
-        "description": "从剧本与资产推导场景的光位、主色调、色温、对比度与空气氛围，输出 100 字以内的中文定调提示词。",
-        "content": ART_DIRECTION_DEFAULT_SYSTEM,
+        "id": DEFAULT_ART_DIRECTION_SKILL_ID,
+        "name": "机甲少儿三维美术指导 Skill",
+        "description": "面向 8–12 岁机甲冒险项目，控制场景光色、材质、空气感及人物与机甲的环境融合，避免低幼化。",
+        "content": MECHA_KIDS_3D_ART_DIRECTION_SYSTEM,
+    },
+    {
+        "id": "kids-motorcycle-racing-3d-art-direction",
+        "name": "少儿竞速摩托车3D动画美术指导 Skill",
+        "description": "面向 8–12 岁少年竞速项目，建立热血但健康的赛道光色、速度氛围和摩托车动画 PBR 质感。",
+        "content": KIDS_MOTORCYCLE_RACING_3D_ART_DIRECTION_SYSTEM,
     },
 ]
 
@@ -77,6 +127,42 @@ ASSET_STYLE_DEFAULT = """- 采用高完成度、明亮干净的少儿向风格�
 - 禁止二维插画、赛璐璐、漫画线稿、照片级真人、恐怖写实、低多边形、廉价塑料玩具感、过强磨皮滤镜和杂乱背景；不得出现文字、标签、编号、水印、箭头、尺寸线、UI 或说明框。
 """
 
+MECHA_KIDS_ASSET_STYLE = """# 机甲少儿三维风格
+
+## 风格目标
+- 面向约 8–12 岁儿童与少年观众，整体气质勇敢、聪明、利落、可信，兼有冒险感与成长感；不得因为“少儿”自动变成幼儿园审美、萌宠玩具广告或糖果色低幼卡通。
+- 采用高完成度的风格化写实三维动画：形体、材质、光线和空间具有可信物理基础，同时对真实世界进行动画化提炼；最终观感位于照片级写实与夸张卡通之间，不是真人摄影，也不是廉价游戏 CG。
+- 本 Skill 只控制视觉风格与完成度。资产身份、年龄、服装、机甲结构、状态变化、视图数量、设定板构图和剧情事实必须服从项目已确认内容，不得擅自改写。
+
+## 人物年龄与比例
+- 8–12 岁人物使用自然儿童/少年比例：通常约 5.5–6.5 头身，并根据剧本年龄、性别和体型合理变化；头、肩、躯干、手脚和四肢长度必须协调。禁止二头身、三头身、超大头小身体、婴儿肥堆叠和布偶式短肢。
+- 五官可适度动画化，但眼睛、头部和嘴部不过度放大；保留清楚的骨相转折、鼻梁、下颌、眉眼和年龄差异。皮肤干净自然，有柔和次表面散射，但不出现真人毛孔特写、蜡像皮肤或过度磨皮。
+- 表情体现好奇、判断、勇气、犹豫和团队信任，不使用持续卖萌、吐舌、无理由张大嘴、全员夸张兴奋或幼儿式撒娇作为默认状态。
+- 服装与护具兼顾少年感和功能可信度：剪裁利落、层次清楚、活动关节合理，允许适量运动、科技和机能元素；避免幼儿连体服、过多圆球装饰、糖果贴纸和无功能的复杂堆砌。
+
+## 机甲、机器人与载具
+- 机甲采用清晰英雄剪影、稳定重心和可读机械结构。装甲分区、骨架、关节、液压/伺服、驾驶舱、能源与武器挂点必须有功能逻辑；禁止把机甲做成充气玩具、塑料公仔、圆滚萌宠或无关节支撑的软体机器人。
+- 造型在力量感与亲和力之间平衡：可使用适度圆角保护少年向观感，但保留硬表面转折、装甲厚度、结构层级和受力方向；不得全身尖刺、残酷刑具化、恐怖生物化或成人向军事写实堆料。
+- 材质采用受控的动画 PBR：烤漆金属、阳极氧化件、复合装甲、橡胶、玻璃和织物具有不同粗糙度、边缘高光、厚度和接触阴影。允许少量服务剧情的擦痕、尘土和热痕，但避免重锈、油腻、血污、末世脏乱和全新廉价塑料感。
+- 配色使用明确主色、辅助色与少量功能点缀色，保证远距离识别和阵营区分；降低糖果色面积与无节制高饱和，避免全身彩虹拼色、儿童玩具贴纸和大面积荧光污染。
+- 人物与机甲同画面时必须保持可信尺度证据；机甲不缩成玩具，儿童不放大成巨人。载具和机器人仍遵循自身机械类型，不擅自人形化或添加人类五官。
+
+## 场景、道具与世界质感
+- 场景采用风格化写实的三维动画美术：建筑、基地、城市、学校、自然环境和工业空间具有可信尺度、结构、材质与使用痕迹，再通过形状概括和色彩组织降低照片级杂乱。禁止主题乐园式过度圆润、积木玩具城市和所有物体都拟人化。
+- 环境不默认高键糖果色。日常段落可以明快通透，冒险与战斗段落允许中等对比、冷暖分区、体积光、烟尘和天气变化，但保持主体可读，不滑向灰黑压抑、恐怖废土或成人战争片。
+- 道具与载具应有可信功能、握持尺度、结构连接和材质差异；细节密度服务身份和用途，禁止用无意义按钮、管线、铆钉和发光条填满表面。
+
+## 渲染与灯光
+- 使用电影级三维动画渲染：稳定几何、细腻抗锯齿、可信全局光照、柔和但明确的接触阴影、受控景深和干净色彩管理。画面精致但不过分锐化，不使用低清手游宣传图、廉价塑料高光或生成式噪点。
+- 灯光服从资产类型与剧情环境：人物设定板保持中性、清楚的体积塑造；机甲和载具突出轮廓、装甲层级与材质差异；场景建立明确主光方向、时间、天气和空气透视。禁止用一套无差别的柔白棚拍覆盖所有场景。
+- 写实程度必须受控：保留重量、材质、空间和光照的可信度，同时通过略微概括的形状、干净表面和动画化五官保持三维动画身份；不要输出真人、实拍微缩模型、Cosplay、实体玩具摄影或照片级军事宣传照。
+
+## 统一禁止项
+- 禁止低幼二头身/三头身、超大头、婴儿化五官、Q 版公仔、黏土玩具、盲盒塑料感、糖果色泛滥和持续卖萌。
+- 禁止照片级真人、皮肤毛孔特写、恐怖谷蜡像、成人硬核战争写实、血腥战损、阴暗绝望末世、重度锈蚀油污和不可读的机械堆料。
+- 禁止二维插画、漫画线稿、赛璐璐平涂、低多边形、像素风、明显游戏截图、品牌/IP 标识、文字、标签、编号、水印、箭头、尺寸线、UI 和说明框。
+"""
+
 _BUILTIN_ASSET_STYLE_SKILLS = [
     {
         "id": "cinematic-stylized-3d",
@@ -85,7 +171,16 @@ _BUILTIN_ASSET_STYLE_SKILLS = [
         "content": ASSET_STYLE_DEFAULT,
         "built_in": True,
     },
+    {
+        "id": "mecha-kids-stylized-3d",
+        "name": "机甲少儿三维风格",
+        "description": "面向 8–12 岁审美的机甲与少年风格化写实 3D：自然头身比、可信机械结构、非低幼场景与电影级动画质感。",
+        "content": MECHA_KIDS_ASSET_STYLE,
+        "built_in": True,
+    },
 ]
+
+_BUILTIN_ASSET_STYLE_SKILL_IDS = {item["id"] for item in _BUILTIN_ASSET_STYLE_SKILLS}
 
 _ADDITIONAL_DIRECTING_SKILLS = [
     {
@@ -371,13 +466,44 @@ def load_skill_text() -> str:
 
 def list_video_prompt_skills() -> list[dict]:
     """动画主 Skill + 可扩展实拍/自定义库，均可在设置中编辑。"""
+    animation_meta = _load_animation_video_prompt_meta()
     return [{
         "id": "animation",
-        "name": "动画制作（当前）",
-        "description": "当前主 Seedance Skill，适合三维动画、二维动画和风格化动画项目。",
+        "name": animation_meta["name"],
+        "description": animation_meta["description"],
         "content": load_skill_text(),
         "built_in": True,
-    }, *_load_custom_video_prompt_skills()]
+    }, *[
+        {**item, "built_in": str(item.get("id")) == "live-action"}
+        for item in _load_custom_video_prompt_skills()
+    ]]
+
+
+def _load_animation_video_prompt_meta() -> dict[str, str]:
+    default = {
+        "name": "动画制作（当前）",
+        "description": "当前主 Seedance Skill，适合三维动画、二维动画和风格化动画项目。",
+    }
+    if not VIDEO_PROMPT_SKILL_META_FILE.exists():
+        return default
+    try:
+        data = json.loads(VIDEO_PROMPT_SKILL_META_FILE.read_text("utf-8"))
+    except (OSError, json.JSONDecodeError):
+        return default
+    if not isinstance(data, dict):
+        return default
+    return {
+        "name": str(data.get("name") or default["name"]),
+        "description": str(data.get("description") or ""),
+    }
+
+
+def _save_animation_video_prompt_meta(name: str, description: str) -> None:
+    VIDEO_PROMPT_SKILL_META_FILE.parent.mkdir(parents=True, exist_ok=True)
+    VIDEO_PROMPT_SKILL_META_FILE.write_text(json.dumps({
+        "name": name,
+        "description": description,
+    }, ensure_ascii=False, indent=2), "utf-8")
 
 
 def load_video_prompt_skill(skill_id: str = "") -> str:
@@ -407,7 +533,7 @@ def _save_custom_video_prompt_skills(items: list[dict]) -> None:
 
 
 def _load_art_direction_skills() -> list[dict]:
-    """读取美术指导 Skill 库；首次使用写入可编辑的中文内置模板。"""
+    """读取美术指导 Skill 库；把旧安装迁移为新的两套内置 Skill。"""
     if not ART_DIRECTION_SKILLS_FILE.exists():
         ART_DIRECTION_SKILLS_FILE.parent.mkdir(parents=True, exist_ok=True)
         ART_DIRECTION_SKILLS_FILE.write_text(json.dumps(_BUILTIN_ART_DIRECTION_SKILLS, ensure_ascii=False, indent=2), "utf-8")
@@ -416,7 +542,15 @@ def _load_art_direction_skills() -> list[dict]:
         data = json.loads(ART_DIRECTION_SKILLS_FILE.read_text("utf-8"))
     except (OSError, json.JSONDecodeError):
         return [dict(item) for item in _BUILTIN_ART_DIRECTION_SKILLS]
-    return data if isinstance(data, list) else [dict(item) for item in _BUILTIN_ART_DIRECTION_SKILLS]
+    if not isinstance(data, list):
+        return [dict(item) for item in _BUILTIN_ART_DIRECTION_SKILLS]
+    # 当前发布只保留这两套。旧 default 或历史自定义项不再进入美术定调选择器。
+    allowed_ids = {str(item["id"]) for item in _BUILTIN_ART_DIRECTION_SKILLS}
+    saved_by_id = {str(item.get("id", "")): item for item in data if isinstance(item, dict)}
+    normalized = [dict(saved_by_id.get(str(item["id"]), item)) for item in _BUILTIN_ART_DIRECTION_SKILLS]
+    if {str(item.get("id", "")) for item in data} != allowed_ids or len(data) != len(normalized):
+        _save_art_direction_skills(normalized)
+    return normalized
 
 
 def _save_art_direction_skills(items: list[dict]) -> None:
@@ -428,8 +562,8 @@ def load_art_direction_skill(skill_id: str = "") -> str:
     """按项目选择美术指导写法；未知值回退默认，保证旧项目可继续生成。"""
     for skill in _load_art_direction_skills():
         if skill.get("id") == skill_id:
-            return str(skill.get("content", "")) or ART_DIRECTION_DEFAULT_SYSTEM
-    return ART_DIRECTION_DEFAULT_SYSTEM
+            return str(skill.get("content", "")) or MECHA_KIDS_3D_ART_DIRECTION_SYSTEM
+    return MECHA_KIDS_3D_ART_DIRECTION_SYSTEM
 
 
 def _load_asset_style_skills() -> list[dict]:
@@ -443,9 +577,14 @@ def _load_asset_style_skills() -> list[dict]:
     except (OSError, json.JSONDecodeError):
         return [dict(item) for item in _BUILTIN_ASSET_STYLE_SKILLS]
     items = data if isinstance(data, list) else []
-    # 旧文件或用户误删内置项时，自动补回默认项。
-    if not any(item.get("id") == "cinematic-stylized-3d" for item in items):
-        items = [dict(_BUILTIN_ASSET_STYLE_SKILLS[0]), *items]
+    # 旧文件或用户误删内置项时，自动补回全部内置项。
+    missing_builtins = [
+        dict(builtin)
+        for builtin in _BUILTIN_ASSET_STYLE_SKILLS
+        if not any(item.get("id") == builtin["id"] for item in items)
+    ]
+    if missing_builtins:
+        items = [*missing_builtins, *items]
         _save_asset_style_skills(items)
     return items
 
@@ -859,10 +998,13 @@ def update_video_prompt_skill(skill_id: str, body: VideoPromptSkillDoc) -> Video
     if skill_id == "animation":
         SKILL_FILE.parent.mkdir(parents=True, exist_ok=True)
         SKILL_FILE.write_text(body.content, "utf-8")
+        name = body.name.strip() or "动画制作（当前）"
+        description = body.description.strip()
+        _save_animation_video_prompt_meta(name, description)
         _clear_skill_cache()
         return VideoPromptSkillDoc(
-            id="animation", name="动画制作（当前）",
-            description="当前主 Seedance Skill，适合三维动画、二维动画和风格化动画项目。",
+            id="animation", name=name,
+            description=description,
             content=load_skill_text(), built_in=True,
         )
     items = _load_custom_video_prompt_skills()
@@ -895,6 +1037,32 @@ def create_video_prompt_skill(body: VideoPromptSkillCreate) -> VideoPromptSkillD
     items.append(item.model_dump())
     _save_custom_video_prompt_skills(items)
     return item
+
+
+@router.delete("/video-prompt-skills/{skill_id}")
+def delete_video_prompt_skill(skill_id: str, db: Session = Depends(get_db)) -> dict:
+    """删除自定义视频提示词 Skill；引用它的项目回退到动画主 Skill。"""
+    if skill_id in {"animation", "live-action"}:
+        raise HTTPException(400, "内置视频提示词 Skill 不可删除，但可以修改名称和规则")
+    items = _load_custom_video_prompt_skills()
+    remaining = [item for item in items if str(item.get("id")) != skill_id]
+    if len(remaining) == len(items):
+        raise HTTPException(404, "视频生成 Skill 不存在")
+    _save_custom_video_prompt_skills(remaining)
+
+    fallback_count = 0
+    docs = db.query(Document).filter_by(kind="video_prompt_skill").all()
+    for doc in docs:
+        try:
+            data = json.loads(doc.data)
+        except (json.JSONDecodeError, TypeError):
+            continue
+        if str(data.get("skill_id") or "") == skill_id:
+            doc.data = json.dumps({**data, "skill_id": "animation"}, ensure_ascii=False)
+            doc.version = (doc.version or 0) + 1
+            fallback_count += 1
+    db.commit()
+    return {"ok": True, "fallback_id": "animation", "fallback_count": fallback_count}
 
 
 @router.get("/directing-skills")
@@ -989,7 +1157,7 @@ def update_asset_style_skill(skill_id: str, body: AssetStyleSkillDoc) -> AssetSt
     index = next((i for i, item in enumerate(items) if item.get("id") == skill_id), None)
     if index is None:
         raise HTTPException(404, "资产风格 Skill 不存在")
-    items[index] = {**body.model_dump(), "built_in": skill_id == "cinematic-stylized-3d"}
+    items[index] = {**body.model_dump(), "built_in": skill_id in _BUILTIN_ASSET_STYLE_SKILL_IDS}
     _save_asset_style_skills(items)
     return AssetStyleSkillDoc(**items[index])
 
@@ -1017,8 +1185,8 @@ def create_asset_style_skill(body: AssetStyleSkillCreate) -> AssetStyleSkillDoc:
 
 @router.delete("/asset-style-skills/{skill_id}")
 def delete_asset_style_skill(skill_id: str) -> dict:
-    if skill_id == "cinematic-stylized-3d":
-        raise HTTPException(400, "当前默认资产风格不可删除，但可以编辑；请先新增一个风格再删除自定义项")
+    if skill_id in _BUILTIN_ASSET_STYLE_SKILL_IDS:
+        raise HTTPException(400, "内置资产风格不可删除，但可以编辑；请新增自定义风格后再删除自定义项")
     items = _load_asset_style_skills()
     remaining = [item for item in items if item.get("id") != skill_id]
     if len(remaining) == len(items):

@@ -98,6 +98,41 @@ def test_video_manifest_inherits_segment_assets_and_canvas_overrides() -> None:
     assert manifest["missing"] == []
 
 
+def test_video_manifest_only_submits_speaking_character_voice_and_inherits_it() -> None:
+    episode = {
+        "segments": [{
+            "segment_id": "S01",
+            "asset_ids": ["C01", "V02"],
+            "original_script_text": "人：下胖、阿呜\n下胖：我来开门。\n阿呜点头示意。",
+        }],
+        "assets": [
+            {"id": "C01", "type": "character", "name": "下胖", "status": "ready", "path": "/files/p/C01.png"},
+            {"id": "V01", "type": "sound", "name": "下胖 音色", "status": "ready", "path": "/files/p/V01.mp3"},
+            {"id": "V02", "type": "sound", "name": "阿呜 音色", "status": "ready", "path": "/files/p/V02.mp3"},
+        ],
+    }
+    media, manifest = _video_reference_manifest(episode, "S01", [])
+    assert [item["asset_id"] for item in media] == ["C01", "V01"]
+    assert manifest["auto_inherited_voice_ids"] == ["V01"]
+    assert manifest["filtered_audio"][0]["asset_id"] == "V02"
+    assert manifest["dialogue_cues"] == [{"speaker": "下胖", "text": "我来开门。"}]
+
+
+def test_video_manifest_keeps_each_speaking_voice() -> None:
+    episode = {
+        "segments": [{"segment_id": "S01", "asset_ids": ["V01", "V02"], "original_script_text": "阿呜：先走。\n下胖：我随后。"}],
+        "assets": [
+            {"id": "V01", "type": "sound", "name": "下胖 音色", "status": "ready", "path": "/files/p/V01.mp3"},
+            {"id": "V02", "type": "sound", "name": "阿呜 音色", "status": "ready", "path": "/files/p/V02.mp3"},
+        ],
+    }
+    _, manifest = _video_reference_manifest(episode, "S01", [])
+    assert [(item["name"], item["reference_tag"]) for item in manifest["items"]] == [
+        ("下胖 音色", "@Audio1"),
+        ("阿呜 音色", "@Audio2"),
+    ]
+
+
 def test_video_manifest_reports_missing_required_assets() -> None:
     _, manifest = _video_reference_manifest({
         "segments": [{"segment_id": "S01", "asset_ids": ["C01"]}],

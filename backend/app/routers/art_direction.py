@@ -23,7 +23,7 @@ from sqlalchemy.orm import Session
 from ..database import SessionLocal, get_db
 from ..models import Document, Job, Project
 from ..routers.ai import _asset_to_data_uri
-from ..routers.settings import load_art_direction_skill
+from ..routers.settings import DEFAULT_ART_DIRECTION_SKILL_ID, load_art_direction_skill
 from ..services.ai_clients import image_gen_client, llm_client
 from ..services.operation_logs import add_operation_log
 from ..services.project_context import get_project_visual_style
@@ -122,12 +122,12 @@ def _project_art_direction_skill_id(db: Session, pid: str) -> str:
     """读取项目选中的美术指导 Skill；旧项目没有记录时用默认写法。"""
     doc = db.query(Document).filter_by(project_id=pid, kind="art_direction_skill").first()
     if not doc:
-        return "default"
+        return DEFAULT_ART_DIRECTION_SKILL_ID
     try:
-        skill_id = str(json.loads(doc.data).get("skill_id", "default"))
+        skill_id = str(json.loads(doc.data).get("skill_id", DEFAULT_ART_DIRECTION_SKILL_ID))
     except (json.JSONDecodeError, AttributeError):
-        return "default"
-    return skill_id or "default"
+        return DEFAULT_ART_DIRECTION_SKILL_ID
+    return skill_id if skill_id and skill_id != "default" else DEFAULT_ART_DIRECTION_SKILL_ID
 
 
 @router.post("/upload")
@@ -287,7 +287,7 @@ def delete_anchor_card(pid: str, body: dict, db: Session = Depends(get_db)):
     return {"ok": True, "scene": scene, "version": ad_doc.version, "deleted_scenes": data["deleted_scenes"]}
 
 
-async def _draft_art_prompt(scene: str, segments: list[dict], assets: list[dict], skill_id: str = "default", global_visual: dict | None = None, project_visual_style: str = "") -> str:
+async def _draft_art_prompt(scene: str, segments: list[dict], assets: list[dict], skill_id: str = DEFAULT_ART_DIRECTION_SKILL_ID, global_visual: dict | None = None, project_visual_style: str = "") -> str:
     """LLM 美术指导读剧本 + 资产，起草该场景的光/色/氛围定调提示词。失败回退默认模板。"""
     scene_segs = [s for s in segments if s.get("scene") == scene]
     asset_lines = []

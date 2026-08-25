@@ -1,8 +1,8 @@
-import { memo, useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { memo, useCallback, useEffect, useMemo, useRef, useState, type ReactNode } from "react";
 import { Handle, Position, useReactFlow, type NodeProps } from "@xyflow/react";
 import { Button, Modal, Space, Tooltip } from "antd";
 import { AudioOutlined, DownloadOutlined, EditOutlined, FullscreenOutlined, HistoryOutlined, PictureOutlined, PlayCircleOutlined, StarFilled, VideoCameraOutlined } from "@ant-design/icons";
-import { buildVideoReferenceText, collectInputMedia, formatStableMention, type InputMedia } from "../../utils/canvasUtils";
+import { buildVideoReferenceText, collectInputMedia, formatReadableMention, type InputMedia } from "../../utils/canvasUtils";
 import { startQuickConnectGesture } from "../../utils/quickConnectGesture";
 import { CANVAS_MODEL_CAPABILITIES, evaluateGenerationSpec, type GenerationOperation } from "../../utils/canvasGenerationSpec";
 
@@ -41,6 +41,17 @@ interface CanvasMediaVersion {
 }
 
 const NODE_W = 300;
+
+function renderPromptMentions(prompt: string, media: InputMedia[]): ReactNode[] {
+  const names = media.map((item) => String(item.name || "").trim()).filter(Boolean).sort((a, b) => b.length - a.length);
+  if (!names.length) return [prompt];
+  const escaped = names.map((name) => name.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")).join("|");
+  const parts = prompt.split(new RegExp(`(@(?:${escaped}))`, "g"));
+  return parts.map((part, index) => {
+    const matched = media.find((item) => part === `@${String(item.name || "").trim()}`);
+    return matched ? <mark key={`${part}-${index}`} style={{ background: matched.mediaType === "audio" ? "rgba(45,212,191,.16)" : "rgba(167,139,250,.18)", color: matched.mediaType === "audio" ? "#5eead4" : "#c4b5fd", borderRadius: 3, padding: "0 2px" }}>{part}</mark> : part;
+  });
+}
 
 function VideoNode({ data, selected, id }: NodeProps) {
   const nodeData = data as unknown as VideoNodeData;
@@ -100,12 +111,9 @@ function VideoNode({ data, selected, id }: NodeProps) {
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [id, getNodes(), getEdges(), promptExpanded, selected]);
   const referenceMediaWithTokens = useMemo(() => {
-    let imageCount = 0;
-    let audioCount = 0;
     return referenceMedia.map((item) => ({
       item,
-      displayToken: item.mediaType === "audio" ? `@voice${++audioCount}` : `@image${++imageCount}`,
-      token: formatStableMention(item.assetId ? "asset" : "node", item.assetId || item.nodeId),
+      token: formatReadableMention(item),
     }));
   }, [referenceMedia]);
   const referenceText = useMemo(() => buildVideoReferenceText(referenceMedia), [referenceMedia]);
@@ -567,7 +575,7 @@ function VideoNode({ data, selected, id }: NodeProps) {
                     setEditingPrompt(false);
                   }
                 }}
-                placeholder="输入视频提示词，可点击下方 @image / @voice 引用上游资产..."
+                placeholder="输入视频提示词；输入 @ 可选择资产，也可直接写 @资产名..."
                 style={{
                   width: "100%",
                   minHeight: 92,
@@ -587,7 +595,7 @@ function VideoNode({ data, selected, id }: NodeProps) {
                 />
               {mentionMenuOpen && referenceMedia.length > 0 && (
                 <div className="canvas-mention-menu">
-                  {referenceMediaWithTokens.map(({ item, token, displayToken }) => {
+                  {referenceMediaWithTokens.map(({ item, token }) => {
                     return (
                       <button key={item.nodeId} onPointerDown={(event) => {
                         event.preventDefault();
@@ -596,14 +604,14 @@ function VideoNode({ data, selected, id }: NodeProps) {
                       }} onMouseDown={(event) => { event.preventDefault(); event.stopPropagation(); }} onClick={(event) => {
                         event.preventDefault();
                         event.stopPropagation();
-                      }}><span>{displayToken}</span>{item.name || item.nodeId}</button>
+                      }}><span>{token}</span>{item.mediaType === "audio" ? "音色" : "资产"}</button>
                     );
                   })}
                 </div>
               )}
               {!mentionMenuOpen && referenceMedia.length > 0 && (
                 <div style={{ marginTop: 5, display: "flex", flexWrap: "wrap", gap: 4 }}>
-                  {referenceMediaWithTokens.map(({ item, token, displayToken }) => {
+                  {referenceMediaWithTokens.map(({ item, token }) => {
                     return (
                       <button
                         key={item.nodeId}
@@ -626,7 +634,7 @@ function VideoNode({ data, selected, id }: NodeProps) {
                           whiteSpace: "nowrap",
                         }}
                       >
-                        {item.mediaType === "audio" ? <AudioOutlined /> : <PictureOutlined />} {displayToken} {item.name?.slice(0, 8) || item.nodeId.slice(0, 6)}
+                        {item.mediaType === "audio" ? <AudioOutlined /> : <PictureOutlined />} {token}
                       </button>
                     );
                   })}
@@ -651,7 +659,7 @@ function VideoNode({ data, selected, id }: NodeProps) {
                 overflowY: "auto",
               }}
             >
-              {savedPrompt}
+              {renderPromptMentions(savedPrompt, referenceMedia)}
             </div>
           )}
         </div>

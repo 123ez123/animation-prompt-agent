@@ -248,6 +248,28 @@ export function formatStableMention(kind: StableMentionKind, id: string): string
   return `@[${kind}:${id}]`;
 }
 
+/** 用户可读的资产引用。提交前会被确定性编译成 @imageN / @voiceN。 */
+export function formatReadableMention(input: Pick<InputImage, "name" | "assetId" | "nodeId">): string {
+  const name = String(input.name || "").trim();
+  return name ? `@${name}` : formatStableMention(input.assetId ? "asset" : "node", input.assetId || input.nodeId);
+}
+
+function escapeMentionName(name: string): string {
+  return name.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+}
+
+function namedMentionItems<T extends InputImage>(prompt: string, inputs: T[]): Array<{ item: T; index: number }> {
+  const source = prompt || "";
+  const hits: Array<{ item: T; index: number }> = [];
+  for (const item of inputs) {
+    const name = String(item.name || "").trim();
+    if (!name) continue;
+    const match = new RegExp(`@${escapeMentionName(name)}(?=$|[\\s，,。；;、：:！!？?）)】\\]])`, "u").exec(source);
+    if (match) hits.push({ item, index: match.index });
+  }
+  return hits.sort((left, right) => left.index - right.index);
+}
+
 /**
  * 按文本出现顺序读取稳定引用。此函数刻意不处理 @图N / @imageN 等临时编号：
  * 临时编号由当前连线决定，不能作为跨编辑的稳定定位依据。
@@ -284,7 +306,8 @@ export function selectInputsByStableMentions<T extends InputImage>(
 ): StableReferenceSelection<T> {
   const mentions = parseStableMentions(prompt);
   const validInputs = inputs.filter((item) => Boolean(item?.nodeId && item?.url));
-  if (mentions.length === 0) {
+  const namedItems = namedMentionItems(prompt, validInputs);
+  if (mentions.length === 0 && namedItems.length === 0) {
     return { hasExplicitMentions: false, items: validInputs, missing: [] };
   }
 
@@ -308,6 +331,12 @@ export function selectInputsByStableMentions<T extends InputImage>(
       continue;
     }
     // 同一输入可同时写作 node 和 asset token；传给模型时只保留一次。
+    if (seenNodes.has(item.nodeId)) continue;
+    seenNodes.add(item.nodeId);
+    items.push(item);
+  }
+
+  for (const { item } of namedItems) {
     if (seenNodes.has(item.nodeId)) continue;
     seenNodes.add(item.nodeId);
     items.push(item);
@@ -338,14 +367,22 @@ export function compileStableMentionText<T extends InputImage>(
   selectedInputs: T[],
   labelForInput: (input: T, index: number) => string,
 ): string {
-  if (!hasExplicitStableMentions(prompt)) return prompt || "";
-  return (prompt || "").replace(/@\[(node|asset):([^\]\r\n]*)\]/g, (token, kind: StableMentionKind, rawId: string) => {
+  let compiled = (prompt || "").replace(/@\[(node|asset):([^\]\r\n]*)\]/g, (token, kind: StableMentionKind, rawId: string) => {
     const id = rawId.trim();
     const index = selectedInputs.findIndex((input) =>
       kind === "node" ? input.nodeId === id : input.assetId === id,
     );
     return index >= 0 ? labelForInput(selectedInputs[index], index) : token;
   });
+  for (const [index, item] of selectedInputs.entries()) {
+    const name = String(item.name || "").trim();
+    if (!name) continue;
+    compiled = compiled.replace(
+      new RegExp(`@${escapeMentionName(name)}(?=$|[\\s，,。；;、：:！!？?）)】\\]])`, "gu"),
+      labelForInput(item, index),
+    );
+  }
+  return compiled;
 }
 
 export interface PreparedVideoRender {

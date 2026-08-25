@@ -150,6 +150,9 @@ export const generateAssetImageJob = (pid: string, aid: string, prompt?: string)
   api.post(`/projects/${pid}/assets/${aid}/generate-job`, prompt ? { prompt } : {}).then((r) => r.data);
 export const rewriteAssetPromptByStyle = (pid: string, aid: string) =>
   api.post(`/projects/${pid}/assets/${aid}/rewrite-prompt-by-style`).then((r) => r.data as Promise<{ prompt: string; asset_id: string; style_skill_id: string }>);
+export const rewriteAssetPromptByFeedback = (pid: string, aid: string, prompt: string, feedback: string) =>
+  api.post(`/projects/${pid}/assets/${aid}/rewrite-prompt-by-feedback`, { prompt, feedback })
+    .then((r) => r.data as Promise<{ prompt: string; asset_id: string; feedback: string }>);
 export const createStateAsset = (
   pid: string,
   aid: string,
@@ -440,6 +443,8 @@ export const updateVideoPromptSkill = (skill: VideoPromptSkill) =>
   api.put(`/settings/video-prompt-skills/${skill.id}`, skill).then((r) => r.data as VideoPromptSkill);
 export const createVideoPromptSkill = (body: Pick<VideoPromptSkill, "name" | "description"> & { content?: string }) =>
   api.post("/settings/video-prompt-skills", body).then((r) => r.data as VideoPromptSkill);
+export const deleteVideoPromptSkill = (skillId: string) =>
+  api.delete(`/settings/video-prompt-skills/${skillId}`).then((r) => r.data as Promise<{ ok: boolean; fallback_id: string; fallback_count: number }>);
 export interface DirectingSkill {
   id: string;
   name: string;

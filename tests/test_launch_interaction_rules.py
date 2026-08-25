@@ -69,6 +69,18 @@ def test_asset_autosave_does_not_clear_newer_edits() -> None:
     assert "if (editRevisionRef.current === savingRevision)" in source
 
 
+def test_asset_style_switch_distinguishes_draft_from_effective_snapshot() -> None:
+    global_visual = read("frontend/src/pages/GlobalVisualDirectionPage.tsx")
+    assets = read("frontend/src/pages/AssetManagementPage.tsx")
+
+    assert "草稿选择" in global_visual
+    assert "下游生效" in global_visual
+    assert "尚未发布，资产不会切换" in global_visual
+    assert "待发布风格" in assets
+    assert "当前生效风格" in assets
+    assert "重新起草并发布后才会应用到资产" in assets
+
+
 def test_script_analysis_distinguishes_integrity_from_production_reminders() -> None:
     source = read("frontend/src/pages/ScriptAnalysisPage.tsx")
 

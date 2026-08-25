@@ -1,7 +1,7 @@
 import { useEffect, useMemo, useState } from "react";
-import { App, Button, Card, Empty, Form, Input, Modal, Space, Spin, Typography } from "antd";
-import { PlusOutlined, SaveOutlined } from "@ant-design/icons";
-import { createVideoPromptSkill, listVideoPromptSkills, type VideoPromptSkill, updateVideoPromptSkill } from "../../api/client";
+import { App, Button, Card, Empty, Form, Input, Modal, Popconfirm, Space, Spin, Typography } from "antd";
+import { DeleteOutlined, PlusOutlined, SaveOutlined } from "@ant-design/icons";
+import { createVideoPromptSkill, deleteVideoPromptSkill, listVideoPromptSkills, type VideoPromptSkill, updateVideoPromptSkill } from "../../api/client";
 import ExpandableTextArea from "../common/ExpandableTextArea";
 
 interface Props {
@@ -69,6 +69,21 @@ export default function VideoPromptSkillManager({ compact = false }: Props) {
     }
   };
 
+  const remove = async () => {
+    if (!draft || draft.built_in) return;
+    try {
+      const result = await deleteVideoPromptSkill(draft.id);
+      const remaining = skills.filter((item) => item.id !== draft.id);
+      setSkills(remaining);
+      setSelectedId(result.fallback_id || "animation");
+      message.success(result.fallback_count > 0
+        ? `视频生成 Skill 已删除；${result.fallback_count} 个项目已回退到动画主 Skill`
+        : "视频生成 Skill 已删除");
+    } catch (error: any) {
+      message.error(error?.response?.data?.detail || "删除失败");
+    }
+  };
+
   if (loading) return <Spin size="large" style={{ display: "block", margin: "72px auto" }} />;
   if (!draft) return <Empty description="暂无视频生成 Skill" />;
 
@@ -90,11 +105,17 @@ export default function VideoPromptSkillManager({ compact = false }: Props) {
             </div>
           </div>
           <div className="skill-manager-editor" style={{ minWidth: 0 }}>
-            <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 12, marginBottom: 4 }}>
-              <Typography.Title level={4} style={{ margin: 0 }}>{draft.name}</Typography.Title>
-              <Button type="primary" size="small" icon={<SaveOutlined />} loading={saving} onClick={save}>保存</Button>
+            <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 12, marginBottom: 14 }}>
+              <Typography.Title level={4} style={{ margin: 0 }}>编辑视频生成 Skill</Typography.Title>
+              <Space>
+                <Button type="primary" size="small" icon={<SaveOutlined />} loading={saving} onClick={save}>保存</Button>
+                {!draft.built_in && <Popconfirm title="删除这个视频生成 Skill？" description="已选择它的项目会自动回退到动画主 Skill。" okText="删除" okButtonProps={{ danger: true }} onConfirm={() => void remove()}><Button danger size="small" icon={<DeleteOutlined />}>删除</Button></Popconfirm>}
+              </Space>
             </div>
-            <Typography.Paragraph type="secondary" style={{ marginBottom: 14 }}>{draft.description || "暂无说明"}</Typography.Paragraph>
+            <Typography.Text strong>Skill 名称</Typography.Text>
+            <Input value={draft.name} onChange={(event) => setDraft({ ...draft, name: event.target.value })} placeholder="请输入 Skill 名称" style={{ marginTop: 6, marginBottom: 10 }} />
+            <Typography.Text strong>简短说明</Typography.Text>
+            <Input value={draft.description} onChange={(event) => setDraft({ ...draft, description: event.target.value })} placeholder="说明它适合什么项目" style={{ marginTop: 6, marginBottom: 14 }} />
             <Typography.Text strong>提示词规则</Typography.Text>
             <ExpandableTextArea containerClassName="skill-manager-textarea" value={draft.content} onChange={(event) => setDraft({ ...draft, content: event.target.value })} rows={compact ? 14 : 18} expandTitle={`放大编辑 ${draft.name}`} monospace />
           </div>

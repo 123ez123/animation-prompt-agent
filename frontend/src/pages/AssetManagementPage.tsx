@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useRef, useState } from "react";
-import { useParams } from "react-router-dom";
+import { useNavigate, useParams } from "react-router-dom";
 import {
   Typography,
   Card,
@@ -21,7 +21,7 @@ import {
   Progress,
   Alert,
 } from "antd";
-import { AppstoreOutlined, AudioOutlined, DeleteOutlined, DownloadOutlined, EditOutlined, FullscreenOutlined, HistoryOutlined, InboxOutlined, CheckCircleOutlined, CloseCircleOutlined, MoreOutlined, RobotOutlined, ArrowLeftOutlined, ArrowRightOutlined, LoadingOutlined } from "@ant-design/icons";
+import { AppstoreOutlined, AudioOutlined, CommentOutlined, DeleteOutlined, DownloadOutlined, EditOutlined, FullscreenOutlined, HistoryOutlined, InboxOutlined, CheckCircleOutlined, CloseCircleOutlined, MoreOutlined, RobotOutlined, ArrowLeftOutlined, ArrowRightOutlined, LoadingOutlined } from "@ant-design/icons";
 import type { MenuProps } from "antd";
 import {
   getProject,
@@ -37,6 +37,7 @@ import {
   deleteAssetCard,
   generateAssetVoiceDesignJob,
   generateAssetImageJob,
+  rewriteAssetPromptByFeedback,
   rewriteAssetPromptByStyle,
   getJob,
   createStateAsset,
@@ -160,6 +161,7 @@ function isAssetGenerating(asset?: AssetItem | null) {
 
 export default function AssetManagementPage() {
   const { pid } = useParams<{ pid: string }>();
+  const navigate = useNavigate();
   const { message, modal } = App.useApp();
   const [project, setProject] = useState<any>(null);
   const [episodeData, setEpisodeData] = useState<any>(null);
@@ -277,6 +279,9 @@ export default function AssetManagementPage() {
   const [dropTargetId, setDropTargetId] = useState("");
   const [editPrompt, setEditPrompt] = useState("");
   const [rewritingPromptId, setRewritingPromptId] = useState("");
+  const [feedbackAsset, setFeedbackAsset] = useState<AssetItem | null>(null);
+  const [feedbackText, setFeedbackText] = useState("");
+  const [feedbackRewriting, setFeedbackRewriting] = useState(false);
   const [voiceEditAsset, setVoiceEditAsset] = useState<AssetItem | null>(null);
   const [voicePrompt, setVoicePrompt] = useState("");
   const [voicePreviewText, setVoicePreviewText] = useState("");
@@ -378,6 +383,39 @@ export default function AssetManagementPage() {
       message.error(detail);
     } finally {
       setRewritingPromptId("");
+    }
+  };
+
+  const openFeedbackRewrite = (asset: AssetItem) => {
+    setFeedbackAsset(asset);
+    setFeedbackText("");
+  };
+
+  const handleRewritePromptByFeedback = async () => {
+    if (!pid || !feedbackAsset || !feedbackText.trim()) return;
+    setFeedbackRewriting(true);
+    try {
+      const result = await rewriteAssetPromptByFeedback(
+        pid,
+        feedbackAsset.id,
+        feedbackAsset.gen_prompt || "",
+        feedbackText.trim(),
+      );
+      const updated = { ...feedbackAsset, gen_prompt: result.prompt };
+      editRevisionRef.current += 1;
+      setAssets((prev) => prev.map((asset) => asset.id === updated.id ? updated : asset));
+      setViewAsset(updated);
+      setEditPrompt(result.prompt);
+      setIsDirty(true);
+      setFeedbackAsset(null);
+      operationReceipt.recordSuccess(`${updated.id} 已按客户意见改写提示词`, "请确认提示词后再生成新版本；旧版本不会被覆盖");
+      message.success("提示词已改写，请确认后生成新版本");
+    } catch (error: any) {
+      const detail = error?.response?.data?.detail || "按客户意见改写提示词失败";
+      operationReceipt.recordError(`${feedbackAsset.id} 客户意见改写失败`, detail);
+      message.error(detail);
+    } finally {
+      setFeedbackRewriting(false);
     }
   };
 
@@ -799,6 +837,9 @@ export default function AssetManagementPage() {
   const publishedVisual = globalVisual?.published_snapshot;
   const selectedAssetStyleId = publishedVisual?.visual_skill_id || episodeData?.asset_style_skill_id || "cinematic-stylized-3d";
   const inheritedStyleName = assetStyleSkills.find((skill) => skill.id === selectedAssetStyleId)?.name || selectedAssetStyleId;
+  const draftAssetStyleId = globalVisual?.visual_skill_id || selectedAssetStyleId;
+  const draftAssetStyleName = assetStyleSkills.find((skill) => skill.id === draftAssetStyleId)?.name || draftAssetStyleId;
+  const hasPendingAssetStyleChange = Boolean(publishedVisual && draftAssetStyleId !== selectedAssetStyleId);
   const displayAssets = sortAssetsForDisplay(assets).filter((asset) => {
     if (assetTypeFilter !== "all" && asset.type !== assetTypeFilter) return false;
     if (assetStateFilter === "ready") return asset.status === "ready";
@@ -835,6 +876,13 @@ export default function AssetManagementPage() {
             icon: <AppstoreOutlined />,
             label: isStateAsset ? "新增累积状态" : "新增状态",
             onClick: () => openStateCreator(asset),
+          }] : []),
+          ...(!isSoundAsset ? [{
+            key: "feedback",
+            icon: <CommentOutlined />,
+            label: "按客户意见迭代",
+            disabled: isGenerating,
+            onClick: () => openFeedbackRewrite(asset),
           }] : []),
           {
             key: "none",
@@ -1191,10 +1239,12 @@ export default function AssetManagementPage() {
         breadcrumb={[{ label: "项目列表", path: "/" }, { label: project?.name }]}
         extra={
           <Space>
-            <Tooltip title={publishedVisual ? "资产只读继承已发布的全局视觉模板；如需更换，请返回全局视觉定调修改并重新发布" : "尚未发布全局视觉定调，暂时沿用旧项目资产风格作为兼容模式"}>
-              <Space size={4}>
+            <Tooltip title={publishedVisual ? "资产只读继承已发布的全局视觉模板；草稿 Skill 重新起草并发布后才会影响资产" : "尚未发布全局视觉定调，暂时沿用旧项目资产风格作为兼容模式"}>
+              <Space size={6} wrap>
                 <Tag color={publishedVisual ? "purple" : "orange"}>{publishedVisual ? `继承全局定调 v${publishedVisual.revision}` : "兼容模式"}</Tag>
-                <Typography.Text type="secondary">{inheritedStyleName}</Typography.Text>
+                <Typography.Text type="secondary">当前生效风格：</Typography.Text>
+                <Typography.Text strong>{inheritedStyleName}</Typography.Text>
+                {hasPendingAssetStyleChange && <><Tag color="gold">待发布风格</Tag><Typography.Text>{draftAssetStyleName}</Typography.Text></>}
               </Space>
             </Tooltip>
             <Button icon={<DownloadOutlined />} onClick={handleDownloadFinalAssets} loading={downloadingFinalAssets}>
@@ -1209,6 +1259,15 @@ export default function AssetManagementPage() {
           </Space>
         }
       />
+
+      {hasPendingAssetStyleChange && <Alert
+        type="warning"
+        showIcon
+        style={{ marginBottom: 16 }}
+        message={`待发布风格：${draftAssetStyleName}`}
+        description={`当前生效风格仍为“${inheritedStyleName}”。请回到全局视觉定调重新起草并发布后才会应用到资产；现有图片不会被自动覆盖。`}
+        action={<Button size="small" onClick={() => navigate(`/projects/${pid}/global-visual-direction`)}>返回全局视觉定调</Button>}
+      />}
 
       <PersistentOperationReceipt receipt={operationReceipt.receipt} onClose={operationReceipt.clear} />
 
@@ -1264,6 +1323,31 @@ export default function AssetManagementPage() {
       {assets.length === 0
         ? <Empty description="暂无资产，请先完成剧本分析" style={{ marginTop: 40 }} />
         : displayAssets.length ? assetGrid : <Empty description="没有符合筛选条件的资产" style={{ marginTop: 40 }} />}
+
+      <Modal
+        title={feedbackAsset ? `按客户意见迭代 · ${feedbackAsset.id}` : "按客户意见迭代"}
+        open={!!feedbackAsset}
+        onCancel={() => !feedbackRewriting && setFeedbackAsset(null)}
+        onOk={() => void handleRewritePromptByFeedback()}
+        okText="AI 改提示词"
+        confirmLoading={feedbackRewriting}
+        okButtonProps={{ disabled: !feedbackText.trim() }}
+        cancelButtonProps={{ disabled: feedbackRewriting }}
+        destroyOnClose
+      >
+        <Typography.Paragraph type="secondary" style={{ fontSize: 12 }}>
+          仅改写当前资产提示词；不会生成图片或覆盖旧版本。改写后请在编辑器确认，再生成新版本。
+        </Typography.Paragraph>
+        <Input.TextArea
+          value={feedbackText}
+          onChange={(event) => setFeedbackText(event.target.value)}
+          rows={4}
+          maxLength={1000}
+          showCount
+          placeholder="例如：脸更圆一些，衣服改成粗纹棉布；保留当前三视图和配色。"
+          autoFocus
+        />
+      </Modal>
 
       {/* ── 资产编辑器 Modal ── */}
       <Modal

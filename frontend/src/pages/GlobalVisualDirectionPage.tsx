@@ -104,7 +104,7 @@ export default function GlobalVisualDirectionPage() {
     try {
       const result = await selectGlobalVisualSkill(pid, skillId);
       setState(result.data);
-      message.success("基础视觉模板已更新；请重新起草或检查定调提示词后发布");
+      message.warning("草稿选择已更新；尚未发布，资产不会切换。请重新起草并发布新版全局视觉定调");
     } catch (error: any) {
       message.error(error?.response?.data?.detail || "保存基础视觉模板失败");
     }
@@ -211,6 +211,14 @@ export default function GlobalVisualDirectionPage() {
 
   if (loading) return <Spin size="large" style={{ display: "block", margin: "100px auto" }} />;
 
+  const draftSkillId = state.visual_skill_id || "cinematic-stylized-3d";
+  const publishedSkillId = String(state.published_snapshot?.visual_skill_id || "");
+  const draftSkillName = visualSkills.find((skill) => skill.id === draftSkillId)?.name || draftSkillId;
+  const publishedSkillName = publishedSkillId
+    ? visualSkills.find((skill) => skill.id === publishedSkillId)?.name || publishedSkillId
+    : "尚无已发布版本";
+  const hasPendingSkillChange = Boolean(publishedSkillId && draftSkillId !== publishedSkillId);
+
   return <div className="page-enter workspace-page">
     <PageHeader
       icon={<BgColorsOutlined />}
@@ -233,10 +241,37 @@ export default function GlobalVisualDirectionPage() {
       </Space>}
     />
 
+    <Card size="small" style={{ marginBottom: 16 }}>
+      <Row gutter={[16, 12]}>
+        <Col xs={24} md={12}>
+          <Typography.Text type="secondary">草稿选择</Typography.Text>
+          <div style={{ marginTop: 6 }}>
+            <Tag color={hasPendingSkillChange ? "gold" : "blue"}>{hasPendingSkillChange ? "待发布" : "当前草稿"}</Tag>
+            <Typography.Text strong>{draftSkillName}</Typography.Text>
+          </div>
+        </Col>
+        <Col xs={24} md={12}>
+          <Typography.Text type="secondary">下游生效</Typography.Text>
+          <div style={{ marginTop: 6 }}>
+            <Tag color={publishedSkillId ? "purple" : "default"}>{publishedSkillId ? `发布版 v${state.published_snapshot?.revision || state.published_revision || 1}` : "未发布"}</Tag>
+            <Typography.Text strong>{publishedSkillName}</Typography.Text>
+          </div>
+        </Col>
+      </Row>
+    </Card>
+
+    {hasPendingSkillChange && <Alert
+      type="warning"
+      showIcon
+      style={{ marginBottom: 16 }}
+      message={`尚未发布，资产不会切换：草稿已选择“${draftSkillName}”`}
+      description={`资产页面当前仍使用“${publishedSkillName}”。请重新执行 AI 起草、确认定调版本并发布，新风格才会成为下游生效版本。`}
+    />}
+
     <Alert
-      type={state.status === "published" ? "success" : "warning"}
+      type={state.status === "published" && !hasPendingSkillChange ? "success" : "warning"}
       showIcon style={{ marginBottom: 16 }}
-      message={state.status === "published" ? `已发布第 ${state.published_revision} 版，资产设定正在读取该快照` : "当前有未发布的视觉定调草稿"}
+      message={state.status === "published" && !hasPendingSkillChange ? `已发布第 ${state.published_revision} 版，资产设定正在读取该快照` : "当前有未发布的视觉定调草稿"}
       description="生成和上传只会新增候选版本；先为全片主视觉选择最终版本，再点击发布。发布后仍可继续修改草稿，不会误改已有下游输入。"
     />
 

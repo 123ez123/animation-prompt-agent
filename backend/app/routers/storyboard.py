@@ -684,6 +684,27 @@ def _should_retry_without_visuals(error: Exception, fallback_content: list[dict]
     return fallback_content is not None and _is_input_image_privacy_rejection(error)
 
 
+def _voice_name_key(name: str) -> str:
+    """角色名/音色资产名的稳定比对键，例如“下胖 音色” -> “下胖”。"""
+    return re.sub(r"[\s\-_·]", "", _voice_reference_name(str(name or ""))).lower()
+
+
+def _segment_dialogue_cues(segment: dict | None) -> list[dict]:
+    """从分段原剧本提取可追溯的说话人和台词，不依赖模型猜测。"""
+    text = str((segment or {}).get("original_script_text") or "")
+    cues: list[dict] = []
+    for raw_line in text.splitlines():
+        match = re.match(r"^\s*([^：:\n]{1,32})[：:]\s*(.+?)\s*$", raw_line)
+        if not match:
+            continue
+        speaker = re.sub(r"[（(].*?[）)]", "", match.group(1)).strip()
+        dialogue = match.group(2).strip()
+        if not speaker or speaker in {"人", "人物", "角色", "场景", "地点"} or not dialogue:
+            continue
+        cues.append({"speaker": speaker, "text": dialogue})
+    return cues
+
+
 def _video_reference_manifest(
     episode_data: dict,
     segment_id: str,
@@ -702,6 +723,18 @@ def _video_reference_manifest(
         None,
     )
     required_ids = [str(value) for value in (segment or {}).get("asset_ids", []) if str(value)]
+    dialogue_cues = _segment_dialogue_cues(segment)
+    active_speaker_keys = {_voice_name_key(item["speaker"]) for item in dialogue_cues}
+    auto_inherited_voice_ids: list[str] = []
+    if active_speaker_keys:
+        for asset_id, asset in assets.items():
+            if asset_id in required_ids or asset.get("type") != "sound":
+                continue
+            if str(asset.get("status") or "") != "ready" or not str(asset.get("path") or "").strip():
+                continue
+            if _voice_name_key(str(asset.get("name") or "")) in active_speaker_keys:
+                required_ids.append(asset_id)
+                auto_inherited_voice_ids.append(asset_id)
     connected = [dict(item) for item in connected_media if not _is_storyboard_confirmation_media(item)]
     connected_by_asset = {
         str(item.get("asset_id") or item.get("assetId") or ""): item
@@ -713,9 +746,19 @@ def _video_reference_manifest(
     manifest_items: list[dict] = []
     missing: list[dict] = []
     intentionally_omitted: list[dict] = []
+    filtered_audio: list[dict] = []
     for asset_id in required_ids:
         asset = assets.get(asset_id)
         override = connected_by_asset.get(asset_id)
+        if asset and asset.get("type") == "sound" and active_speaker_keys:
+            voice_key = _voice_name_key(str((override or {}).get("name") or asset.get("name") or ""))
+            if voice_key not in active_speaker_keys:
+                filtered_audio.append({
+                    "asset_id": asset_id,
+                    "name": str((override or {}).get("name") or asset.get("name") or asset_id),
+                    "reason": "该角色本段没有台词，未向视频模型提交其音色",
+                })
+                continue
         if override:
             media = dict(override)
             source = "canvas_override"
@@ -763,6 +806,14 @@ def _video_reference_manifest(
         key = (asset_id, str(media.get("url") or ""))
         if key in seen_extra or not key[1]:
             continue
+        media_type = str(media.get("media_type") or media.get("mediaType") or "image")
+        if media_type == "audio" and active_speaker_keys and _voice_name_key(str(media.get("name") or "")) not in active_speaker_keys:
+            filtered_audio.append({
+                "asset_id": asset_id,
+                "name": str(media.get("name") or asset_id or "画布声音素材"),
+                "reason": "该角色本段没有台词，未向视频模型提交其音色",
+            })
+            continue
         seen_extra.add(key)
         selected.append(media)
         manifest_items.append({
@@ -789,6 +840,9 @@ def _video_reference_manifest(
         "items": manifest_items,
         "missing": missing,
         "intentionally_omitted": intentionally_omitted,
+        "filtered_audio": filtered_audio,
+        "dialogue_cues": dialogue_cues,
+        "auto_inherited_voice_ids": auto_inherited_voice_ids,
         "excluded": ["storyboard_confirmation_image", "art_direction_image"],
     }
     manifest["fingerprint"] = stable_fingerprint({
@@ -840,6 +894,13 @@ async def render_video_node(pid: str, body: dict, db: Session = Depends(get_db))
     if reference_manifest["missing"]:
         missing_names = "、".join(item["name"] for item in reference_manifest["missing"])
         raise HTTPException(400, f"当前分段缺少必需参考资产：{missing_names}。请先生成/上传并确认版本后再提交视频。")
+    audio_references = [
+        item for item in reference_media
+        if str(item.get("media_type") or item.get("mediaType") or "image") == "audio"
+    ]
+    if len(audio_references) > 3:
+        names = "、".join(str(item.get("name") or "音色") for item in audio_references)
+        raise HTTPException(400, f"本段有 {len(audio_references)} 位角色开口（{names}），超过模型一次最多 3 条音色参考的上限；请拆分镜头后再生成。")
     if len(reference_media) > 12:
         raise HTTPException(400, f"当前分段共有 {len(reference_media)} 个参考素材，超过视频模型上限 12 个；请减少额外连线或拆分镜头。")
 
@@ -848,7 +909,9 @@ async def render_video_node(pid: str, body: dict, db: Session = Depends(get_db))
     model = str(body.get("model") or "") or None
     duration = _normalize_video_duration(model, int(body.get("duration") or 5))
 
-    content, ref_stats = _build_video_content(pid, prompt, reference_media)
+    content, ref_stats = _build_video_content(
+        pid, prompt, reference_media, reference_manifest.get("dialogue_cues"),
+    )
     if ref_stats["skipped"]:
         raise HTTPException(
             400,
@@ -871,7 +934,9 @@ async def render_video_node(pid: str, body: dict, db: Session = Depends(get_db))
     fallback_content: list[dict] | None = None
     fallback_stats: dict | None = None
     if fallback_media is not None:
-        fallback_content, fallback_stats = _build_video_content(pid, prompt, fallback_media)
+        fallback_content, fallback_stats = _build_video_content(
+            pid, prompt, fallback_media, reference_manifest.get("dialogue_cues"),
+        )
 
     job_id = f"job_{secrets.token_hex(6)}"
     job = Job(id=job_id, project_id=pid, kind="render_video", status="running")
@@ -883,6 +948,8 @@ async def render_video_node(pid: str, body: dict, db: Session = Depends(get_db))
         "duration": duration,
         "reference_media": ref_stats,
         "reference_manifest": reference_manifest,
+        "compiled_prompt": content[0].get("text", ""),
+        "request_content": _video_request_audit(content),
     }, ensure_ascii=False)
     db.add(job)
     _persist_storyboard_node_job(db, pid, node_id, job_id, "generating")
@@ -1359,7 +1426,12 @@ def _compress_video_prompt(prompt: str, max_chars: int) -> tuple[str, dict]:
     return compressed, stats
 
 
-def _build_video_content(pid: str, prompt: str, reference_media: list[dict]) -> tuple[list[dict], dict]:
+def _build_video_content(
+    pid: str,
+    prompt: str,
+    reference_media: list[dict],
+    dialogue_cues: list[dict] | None = None,
+) -> tuple[list[dict], dict]:
     """构建火山方舟 content[]，并自动给提示词注入 @imageN / @voiceN。"""
     image_count = 0
     voice_count = 0
@@ -1445,6 +1517,21 @@ def _build_video_content(pid: str, prompt: str, reference_media: list[dict]) -> 
             "无台词角色不得发声；不得交换、混合、模仿或随机替换音色；"
             "不得添加旁白、路人说话或额外人声。"
         )
+        voice_numbers = {_voice_name_key(name): number for number, name, _asset_id in voice_refs}
+        cue_lines: list[str] = []
+        for cue in dialogue_cues or []:
+            speaker = str(cue.get("speaker") or "").strip()
+            text = str(cue.get("text") or "").strip()
+            number = voice_numbers.get(_voice_name_key(speaker))
+            if not number or not text:
+                continue
+            compact_text = text if len(text) <= 220 else f"{text[:217]}…"
+            cue_lines.append(
+                f"- {speaker}说：“{compact_text}” → 音频{number}/@Audio{number}。"
+                f"此句只能使用音频{number}中「{speaker}」的音色，不得换人、混音或改为旁白。"
+            )
+        if cue_lines:
+            reference_parts.append("【逐句台词—音色绑定｜必须执行】\n" + "\n".join(cue_lines))
     if image_ref_lines:
         reference_parts.append("当前视觉参考素材\n" + "\n".join(image_ref_lines))
 
@@ -1465,6 +1552,25 @@ def _build_video_content(pid: str, prompt: str, reference_media: list[dict]) -> 
     stats["audio_source_seconds"] = round(stats["audio_source_seconds"], 3)
     stats["audio_sent_seconds"] = round(stats["audio_sent_seconds"], 3)
     return content, stats
+
+
+def _video_request_audit(content: list[dict]) -> list[dict]:
+    """记录可排障的请求骨架，绝不把 base64 图片或音频落库。"""
+    audit: list[dict] = []
+    for item in content:
+        kind = str(item.get("type") or "")
+        if kind == "text":
+            audit.append({"type": "text", "characters": len(str(item.get("text") or ""))})
+            continue
+        source = item.get("audio_url") or item.get("image_url") or item.get("video_url") or {}
+        url = str(source.get("url") or "") if isinstance(source, dict) else ""
+        audit.append({
+            "type": kind,
+            "role": item.get("role"),
+            "url_scheme": url.split(",", 1)[0],
+            "url_characters": len(url),
+        })
+    return audit
 
 
 def _is_input_image_privacy_rejection(error: Exception) -> bool:
@@ -1947,6 +2053,8 @@ async def _render_video(
                 "duration": duration,
                 "reference_media": reference_stats,
                 "reference_manifest": reference_manifest or {},
+                "compiled_prompt": content[0].get("text", "") if content else "",
+                "request_content": _video_request_audit(content),
             }, ensure_ascii=False)
             db.commit()
 
@@ -1978,6 +2086,7 @@ async def _render_video(
             "prompt_hash": stable_fingerprint(prompt),
             "reference_fingerprint": str((reference_manifest or {}).get("fingerprint") or ""),
             "reference_manifest": reference_manifest or {},
+            "compiled_prompt": content[0].get("text", "") if content else "",
             "model": create_result["payload"].get("model"),
             "duration": duration,
             "resolution": resolution,
@@ -1998,6 +2107,7 @@ async def _render_video(
                         "url": saved_url,
                         "thumbnailUrl": thumbnail_url,
                         "prompt": prompt,
+                        "compiledPrompt": content[0].get("text", "") if content else "",
                         "jobId": job_id,
                         "provider": "volcengine",
                         "arkTaskId": ark_task_id,
@@ -2041,6 +2151,7 @@ async def _render_video(
                             "url": saved_url,
                             "thumbnailUrl": thumbnail_url,
                             "prompt": prompt,
+                            "compiledPrompt": content[0].get("text", "") if content else "",
                             "jobId": job_id,
                             "provider": "volcengine",
                             "arkTaskId": ark_task_id,
@@ -2071,6 +2182,8 @@ async def _render_video(
                 "estimated_cost": _estimate_video_cost(usage),
                 "reference_media": reference_stats,
                 "reference_manifest": reference_manifest or {},
+                "compiled_prompt": content[0].get("text", "") if content else "",
+                "request_content": _video_request_audit(content),
             }, ensure_ascii=False)
         add_operation_log(
             db,

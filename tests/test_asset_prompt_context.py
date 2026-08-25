@@ -88,6 +88,14 @@ def test_external_methodology_does_not_replace_existing_layout_rules():
     assert "固定载具资产板" in source
 
 
+def test_customer_feedback_rewrite_is_asset_scoped_and_preserves_design_constraints():
+    source = open(assets.__file__, encoding="utf-8").read()
+    assert 'rewrite-prompt-by-feedback' in source
+    assert 'action="asset.prompt.rewrite_feedback"' in source
+    assert "必须保留资产身份、名称、用途、既有状态关系、构图版式、视图数量、左右布局" in source
+    assert "不得新增人物、剧情、地点或未确认资产" in source
+
+
 def test_2d_projects_keep_layout_but_drop_3d_medium_conflicts():
     layout = (
         "16:9 固定人类角色资产板，左侧约 38% 为特写，右侧为三视图。"

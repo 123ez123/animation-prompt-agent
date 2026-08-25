@@ -4101,6 +4101,16 @@ export default function StoryboardCanvasPage() {
                     <b>{item.reference_tag}</b> · {item.name} · {item.source === "segment_asset" ? "分段自动继承" : item.source === "canvas_override" ? "画布覆盖" : "画布补充"}
                   </div>
                 ))}
+                {!!manifest.dialogue_cues?.length && (
+                  <div style={{ marginTop: 12, paddingTop: 8, borderTop: "1px solid #e5e7eb" }}>
+                    <b>逐句音色绑定</b>
+                    {(manifest.dialogue_cues || []).map((cue: any, index: number) => {
+                      const audio = (manifest.items || []).find((item: any) => item.media_type === "audio" && String(item.name || "").replace(/\s*(?:角色)?音色(?:参考)?\s*$/, "") === String(cue.speaker || ""));
+                      return <div key={`${cue.speaker}-${index}`}>{cue.speaker}：「{cue.text}」 → {audio ? `${audio.reference_tag}（${audio.name}）` : "未找到可用音色"}</div>;
+                    })}
+                  </div>
+                )}
+                {!!manifest.filtered_audio?.length && <div style={{ marginTop: 8, color: "#8d99aa" }}>未提交无台词角色音色：{manifest.filtered_audio.map((item: any) => item.name).join("、")}</div>}
               </div>
             ),
             okText: "确认生成",

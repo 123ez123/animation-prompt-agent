@@ -406,6 +406,17 @@ def test_video_content_keeps_voice_contract_when_prompt_is_long() -> None:
     assert stats["prompt_truncated_chars"] > 0
 
 
+def test_video_content_emits_per_line_voice_binding() -> None:
+    content, _ = _build_video_content(
+        "p",
+        "镜头：下胖开门。",
+        [{"url": "data:audio/mpeg;base64,AAA", "media_type": "audio", "role": "角色音色参考", "name": "下胖 音色"}],
+        [{"speaker": "下胖", "text": "我来开门。"}],
+    )
+    assert "【逐句台词—音色绑定｜必须执行】" in content[0]["text"]
+    assert "下胖说：“我来开门。” → 音频1/@Audio1" in content[0]["text"]
+
+
 def test_trimmed_mp3_drops_stale_id3_duration_metadata() -> None:
     # Minimal ID3v2 header whose payload represents stale duration metadata,
     # followed by two valid MPEG-1 Layer III frames (128kbps / 44.1kHz).

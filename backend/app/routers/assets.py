@@ -1242,6 +1242,72 @@ async def rewrite_asset_prompt_by_style(pid: str, aid: str, db: Session = Depend
     }
 
 
+@router.post("/api/projects/{pid}/assets/{aid}/rewrite-prompt-by-feedback")
+async def rewrite_asset_prompt_by_feedback(pid: str, aid: str, body: dict, db: Session = Depends(get_db)):
+    """按客户意见改写单个图片资产的当前提示词；不生成、不覆盖任何版本。"""
+    feedback = str(body.get("feedback") or "").strip()
+    submitted_prompt = str(body.get("prompt") or "").strip()
+    if not feedback:
+        raise HTTPException(400, "请填写客户意见")
+
+    data, _ = _get_episode_data(pid, db)
+    asset = _find_asset(data, aid)
+    if not asset:
+        raise HTTPException(404, "资产编号不存在")
+    if asset.get("type") == "sound":
+        raise HTTPException(400, "声音资产没有图片提示词")
+
+    from ..services.ai_clients import llm_client
+    from ..routers.global_visual_direction import published_visual_direction
+
+    global_visual = published_visual_direction(db, pid)
+    project_visual_style = get_project_visual_style(db, pid)
+    global_prompt = "\n".join(
+        str(item.get("prompt") or "").strip()
+        for item in (global_visual or {}).get("cards", [])[:3]
+        if item.get("prompt")
+    )
+    current_prompt = submitted_prompt or str(asset.get("gen_prompt") or "").strip()
+    asset_type = {"character": "角色", "location": "场景", "prop": "道具", "vehicle": "载具"}.get(asset.get("type"), "资产")
+    instruction = """你是动画电影资产提示词编辑器。只输出一条可直接生图的中文提示词，不要解释、标题或项目符号。
+根据客户意见修改当前资产提示词，只改客户明确要求的可见设计方向。必须保留资产身份、名称、用途、既有状态关系、构图版式、视图数量、左右布局及无文字/无品牌等安全限制；不得新增人物、剧情、地点或未确认资产。已发布全局视觉定调和项目视觉风格是硬约束，不得破坏全片统一性。"""
+    context = f"""资产类型：{asset_type}
+资产名称：{asset.get("name", aid)}
+资产设定：{asset.get("notes", "")}
+
+当前提示词：
+{current_prompt or "无；请依据资产设定和客户意见补全"}
+
+客户意见：
+{feedback}
+
+项目视觉风格：
+{project_visual_style or "未填写"}
+
+已发布全局视觉定调：
+{global_prompt or "暂无；沿用当前提示词的视觉语言"}
+"""
+    try:
+        rewritten = (await llm_client.chat([
+            {"role": "system", "content": instruction},
+            {"role": "user", "content": context},
+        ], max_tokens=1100)).strip()
+    except Exception as exc:
+        raise HTTPException(500, f"按客户意见改写失败: {exc}")
+    if not rewritten:
+        raise HTTPException(500, "按客户意见改写失败：模型未返回内容")
+
+    add_operation_log(
+        db,
+        project_id=pid,
+        action="asset.prompt.rewrite_feedback",
+        message=f"按客户意见改写资产提示词：{aid}",
+        detail={"asset_id": aid, "feedback_chars": len(feedback)},
+    )
+    db.commit()
+    return {"prompt": rewritten, "asset_id": aid, "feedback": feedback}
+
+
 @router.post("/api/projects/{pid}/assets/{aid}/generate")
 async def generate_asset_image(pid: str, aid: str, body: dict | None = None, db: Session = Depends(get_db)):
     """兼容旧同步接口。

@@ -1230,6 +1230,8 @@ function InnerCanvas({
           id: key,
           source: sourceId,
           target: normalizedTarget,
+          sourceHandle: "quick-right",
+          targetHandle: "quick-left",
           type: edgeType,
           animated: false,
           markerEnd: marker,
@@ -1484,7 +1486,12 @@ function InnerCanvas({
     const handler = (event: Event) => {
       const detail = (event as CustomEvent).detail || {};
       if (detail.nodeId && typeof detail.prompt === "string") {
-        updateNodeDataStable(detail.nodeId, { preview: detail.prompt, prompt: detail.prompt, ...(detail.promptDocument ? { promptDocument: detail.promptDocument } : {}) });
+        updateNodeDataStable(detail.nodeId, {
+          preview: detail.prompt,
+          prompt: detail.prompt,
+          ...(detail.promptDocument ? { promptDocument: detail.promptDocument } : {}),
+          ...(typeof detail.name === "string" && detail.name.trim() ? { name: detail.name.trim() } : {}),
+        });
       }
     };
     window.addEventListener("storyboard-prompt-change", handler);
@@ -3741,6 +3748,14 @@ export default function StoryboardCanvasPage() {
         }
         return node;
       });
+      // Older saved loose-mode edges did not persist their handle IDs. React
+      // Flow then chose the first handle (the left side) after a reload, even
+      // when the user dragged from the right. Normalize them at load time.
+      edgesToSet = edgesToSet.map((edge) => ({
+        ...edge,
+        sourceHandle: edge.sourceHandle || "quick-right",
+        targetHandle: edge.targetHandle || "quick-left",
+      }));
       setCanvasNodes(nodesToSet);
       setCanvasEdges(edgesToSet);
       if (removedNonDataFlowEdges) {

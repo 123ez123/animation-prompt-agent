@@ -187,6 +187,24 @@ export function extractNodeImage(node: Node | undefined): string | null {
   return null;
 }
 
+/** A human-readable node label for headers and @ menus.  Older manually
+ * created nodes stored only a timestamp ID, so use their prompt as a safe
+ * presentation fallback without changing the underlying stable ID. */
+export function getCanvasNodeLabel(node: Node): string {
+  const data = node.data as Record<string, any>;
+  const explicit = String(data?.name || "").trim();
+  if (explicit) return explicit;
+  if (node.type === "storyboardNode") {
+    const prompt = String(data?.prompt || data?.preview || "")
+      .replace(/\s+/g, " ")
+      .replace(/@[^\s@]+/g, "")
+      .trim();
+    if (prompt) return prompt.slice(0, 18);
+    if (String(node.id).startsWith("shot-")) return "未命名构图";
+  }
+  return String(data?.segmentId || data?.assetId || node.id);
+}
+
 /**
  * 判断分镜节点里的图片是否是可继续生成的单张产物。
  *
@@ -226,7 +244,7 @@ export function collectInputImages(
     results.push({
       nodeId: n.id,
       url,
-      name: String(d?.name || d?.segmentId || d?.assetId || n.id),
+      name: getCanvasNodeLabel(n),
       role: roleForNode(n),
       assetId: n.type === "assetNode" ? String(d?.assetId || n.id.replace(/^asset-/, "")) : undefined,
     });
@@ -246,7 +264,7 @@ export function collectInputMedia(
   const results: InputMedia[] = [];
   for (const n of getIncomers(target, nodes, edges)) {
     const d = n.data as Record<string, any>;
-    const name = String(d?.name || d?.segmentId || d?.assetId || n.id);
+    const name = getCanvasNodeLabel(n);
     // 剧本分段的宫格构图仍不上传；手动生成的单张图片产物可以继续图生视频。
     // 这与参考画布的设计一致：能否成为输入取决于节点是否持有可生成媒体，
     // 而不是粗粒度地排除整个图片节点类型。
@@ -303,7 +321,7 @@ export function getAvailableMedia(
   for (const node of nodes) {
     if (node.id === targetNodeId || connectedNodeIds.has(node.id)) continue;
     const data = node.data as Record<string, any>;
-    const name = String(data?.name || data?.segmentId || data?.assetId || node.id);
+    const name = getCanvasNodeLabel(node);
     if (node.type === "assetNode" && data?.kind === "sound" && data?.imageUrl) {
       canvasMedia.push({ nodeId: node.id, assetId: String(data?.assetId || node.id.replace(/^asset-/, "")), url: String(data.imageUrl), name, role: roleForNode(node), mediaType: "audio" });
       continue;

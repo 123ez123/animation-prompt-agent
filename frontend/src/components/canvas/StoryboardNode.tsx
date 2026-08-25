@@ -9,6 +9,7 @@ import { CANVAS_MODEL_CAPABILITIES, evaluateGenerationSpec } from "../../utils/c
 
 interface StoryboardNodeData {
   segmentId: string;
+  name?: string;
   scene: string;
   duration: number;
   preview: string;
@@ -44,10 +45,16 @@ interface CanvasMediaVersion {
 
 const NODE_W = 280;
 
+function promptTitle(prompt: string): string {
+  const compact = prompt.replace(/\s+/g, " ").replace(/@[^\s@]+/g, "").trim();
+  return compact ? compact.slice(0, 18) : "未命名构图";
+}
+
 function StoryboardNode({ data, selected, id }: NodeProps) {
   const nodeData = data as unknown as StoryboardNodeData;
   const {
     segmentId,
+    name,
     scene,
     duration,
     preview,
@@ -65,6 +72,7 @@ function StoryboardNode({ data, selected, id }: NodeProps) {
     model = "default",
     ratio = "16:9",
   } = nodeData;
+  const displayName = name || (segmentId.startsWith("shot-") ? promptTitle(savedPrompt || preview || "") : segmentId);
 
   // ── Lazy compute connectedImages using ReactFlow state (avoids O(N×E) in parent) ──
   const { getNodes, getEdges } = useReactFlow();
@@ -106,11 +114,16 @@ function StoryboardNode({ data, selected, id }: NodeProps) {
     (newPrompt: string) => {
       window.dispatchEvent(
         new CustomEvent("storyboard-prompt-change", {
-          detail: { nodeId: id, prompt: newPrompt, promptDocument: { ...draftPromptDocument, text: newPrompt } },
+          detail: {
+            nodeId: id,
+            prompt: newPrompt,
+            promptDocument: { ...draftPromptDocument, text: newPrompt },
+            ...(name ? {} : { name: promptTitle(newPrompt) }),
+          },
         }),
       );
     },
-    [id, draftPromptDocument],
+    [id, draftPromptDocument, name],
   );
 
   const handleRenderClick = useCallback(
@@ -344,7 +357,7 @@ function StoryboardNode({ data, selected, id }: NodeProps) {
             {isReady ? "✓" : (segmentId.match(/(?:^|[^A-Z])(S\d+)$/)?.[1] || "AI")}
           </span>
           <strong style={{ color: "#c5f955", fontSize: 12, letterSpacing: "0.02em" }}>
-            {segmentId}
+            {displayName}
           </strong>
         </div>
         <div style={{ display: "flex", alignItems: "center", gap: 6 }}>
@@ -424,7 +437,7 @@ function StoryboardNode({ data, selected, id }: NodeProps) {
           <>
             <img
               src={canvasPreviewUrl(imageUrl, 640)}
-              alt={segmentId}
+              alt={displayName}
               style={{
                 width: "100%",
                 height: "100%",
@@ -436,7 +449,7 @@ function StoryboardNode({ data, selected, id }: NodeProps) {
               }}
               onClick={(e) => {
                 e.stopPropagation();
-                if (onImageClick) onImageClick(imageUrl, segmentId);
+                if (onImageClick) onImageClick(imageUrl, displayName);
               }}
               onError={handleImgError}
             />
@@ -515,7 +528,7 @@ function StoryboardNode({ data, selected, id }: NodeProps) {
 
         {imageUrl && (
           <div className="canvas-media-actions">
-            <Tooltip title="放大查看"><button aria-label="放大查看图片" onClick={(event) => { event.stopPropagation(); onImageClick?.(imageUrl, segmentId); }}><FullscreenOutlined /></button></Tooltip>
+            <Tooltip title="放大查看"><button aria-label="放大查看图片" onClick={(event) => { event.stopPropagation(); onImageClick?.(imageUrl, displayName); }}><FullscreenOutlined /></button></Tooltip>
             <Tooltip title="下载当前版本"><button aria-label="下载当前图片版本" onClick={downloadCurrentImage}><DownloadOutlined /></button></Tooltip>
           </div>
         )}

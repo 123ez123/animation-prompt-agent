@@ -2,6 +2,7 @@ import asyncio
 import json
 
 import pytest
+import httpx
 from sqlalchemy import create_engine
 from sqlalchemy.orm import sessionmaker
 
@@ -52,6 +53,17 @@ class FakeStorage:
 
     async def save_from_url(self, project_id, relative_path, source_url):
         return f"/files/{project_id}/{relative_path}"
+
+
+class FlakyStorage(FakeStorage):
+    def __init__(self):
+        self.calls = 0
+
+    async def save_from_url(self, project_id, relative_path, source_url):
+        self.calls += 1
+        if self.calls < 3:
+            raise httpx.ConnectError("temporary download failure")
+        return await super().save_from_url(project_id, relative_path, source_url)
 
 
 def test_visual_context_for_long_script_covers_beginning_middle_and_end():
@@ -203,3 +215,37 @@ async def test_full_global_visual_to_asset_flow(tmp_path, monkeypatch):
     assert "客户修改后的电影级统一风格" in asset_call[1]["prompt"]
     assert PROJECT_STYLE_MARKER in asset_call[1]["prompt"]
     assert "STALE_EPISODE_STYLE_MUST_NOT_BE_USED" not in asset_call[1]["prompt"]
+
+
+@pytest.mark.anyio
+async def test_global_visual_image_retries_download_and_persists_runninghub_task(tmp_path, monkeypatch):
+    engine = create_engine(f"sqlite:///{tmp_path / 'retry.db'}", connect_args={"check_same_thread": False})
+    Base.metadata.create_all(engine)
+    Session = sessionmaker(bind=engine)
+    db = Session()
+    pid, job_id = "p_retry", "job_retry"
+    db.add(Project(id=pid, owner_id="", name="重试项目", visual_style="3D动画"))
+    db.add(Document(project_id=pid, kind="global_visual_direction", version=1, data=json.dumps({
+        "cards": [{"id": "master", "title": "主视觉", "prompt": "初稿", "prompt_versions": [], "versions": []}],
+    }, ensure_ascii=False)))
+    db.add(Job(id=job_id, project_id=pid, kind="global_visual_direction_image", status="running"))
+    db.commit()
+
+    class TaskImageClient(FakeImageClient):
+        async def generate_image(self, **kwargs):
+            kwargs["on_task_submitted"]("rh_task_123")
+            return {"task_id": "rh_task_123", "status": "SUCCESS", "results": [{"url": "https://fake.test/generated.jpg"}]}
+
+    storage = FlakyStorage()
+    monkeypatch.setattr(gvd, "image_gen_client", TaskImageClient())
+    monkeypatch.setattr(gvd, "SessionLocal", Session)
+    monkeypatch.setattr("backend.app.services.storage_backend.get_storage", lambda: storage)
+    original_sleep = asyncio.sleep
+    monkeypatch.setattr(gvd.asyncio, "sleep", lambda _seconds: original_sleep(0))
+
+    await gvd._run_generate(pid, job_id, "master", "修改后提示词")
+    db.expire_all()
+    job = db.query(Job).filter_by(id=job_id).first()
+    assert job.status == "success"
+    assert job.runninghub_task_id == "rh_task_123"
+    assert storage.calls == 3

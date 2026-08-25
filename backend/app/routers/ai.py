@@ -17,7 +17,7 @@ from fastapi import APIRouter, Depends, HTTPException, Query
 from sqlalchemy.orm import Session
 
 from ..config import settings
-from ..database import get_db
+from ..database import SessionLocal, get_db
 from ..models import Document, Job, Project, User
 from ..schemas import JobListItem, JobResponse
 from ..services.ai_clients import llm_client
@@ -34,6 +34,7 @@ from ..services.operation_logs import add_operation_log
 from ..services.auth import current_user, can_access_project
 from ..services.project_context import get_project_visual_style
 from ..services.provenance import stable_fingerprint
+from ..services.job_recovery import get_resume_data, set_resume_data
 
 logger = logging.getLogger(__name__)
 
@@ -1767,6 +1768,7 @@ async def generate_director_statements(pid: str, db: Session = Depends(get_db)):
     if not session.get("messages"):
         raise HTTPException(400, "请先完成导演讨论并确认方向")
     job = Job(id=_pid(), project_id=pid, kind="generate_director_statements", status="running")
+    set_resume_data(job, {"workflow": "generate_director_statements"})
     db.add(job)
     session["status"] = "generating"
     _save_directing_session(db, pid, session)
@@ -1875,6 +1877,7 @@ async def analyze_script(pid: str, db: Session = Depends(get_db)):
         raise HTTPException(400, "剧本内容为空，请先输入剧本")
 
     job = Job(id=_pid(), project_id=pid, kind="analyze", status="running")
+    set_resume_data(job, {"workflow": "analyze", "script_text": project.script_text})
     db.add(job)
     doc = db.query(Document).filter_by(project_id=pid, kind="episode").first()
     if doc:
@@ -1904,6 +1907,7 @@ async def generate_prompts(pid: str, db: Session = Depends(get_db)):
     selected_skill_id, _ = _require_video_prompt_skill(db, pid)
     project_visual_style = get_project_visual_style(db, pid)
     job = Job(id=_pid(), project_id=pid, kind="generate_prompts", status="running")
+    set_resume_data(job, {"workflow": "generate_prompts"})
     db.add(job)
     add_operation_log(
         db,
@@ -2238,6 +2242,40 @@ def cancel_job(job_id: str, db: Session = Depends(get_db), user: User = Depends(
 def _is_job_canceled(db: Session, job_id: str) -> bool:
     job = db.query(Job).filter_by(id=job_id).first()
     return bool(job and job.status == "canceled")
+
+
+async def resume_persisted_job(job_id: str) -> bool:
+    """服务重启后恢复文本类任务；重新调用模型不会重复写入未完成结果。"""
+    db = SessionLocal()
+    try:
+        job = db.query(Job).filter_by(id=job_id).first()
+        if not job or job.status in {"success", "failed", "canceled"}:
+            return False
+        pid, kind, payload = job.project_id, job.kind, get_resume_data(job)
+        if kind == "analyze":
+            project = db.query(Project).filter_by(id=pid).first()
+            script = str(payload.get("script_text") or (project.script_text if project else "")).strip()
+            if not script:
+                return False
+            db.close()
+            await _run_analysis(pid, job_id, script)
+            return True
+        if kind == "generate_prompts":
+            doc = db.query(Document).filter_by(project_id=pid, kind="episode").first()
+            if not doc:
+                return False
+            episode_data = json.loads(doc.data or "{}")
+            db.close()
+            await _run_prompt_generation(pid, job_id, episode_data)
+            return True
+        if kind == "generate_director_statements":
+            db.close()
+            await _run_director_statement_generation(pid, job_id)
+            return True
+        return False
+    finally:
+        if db.is_active:
+            db.close()
 
 
 async def _run_analysis(pid: str, job_id: str, script_text: str):

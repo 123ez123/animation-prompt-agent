@@ -26,6 +26,7 @@ interface VideoNodeData {
   ratio?: string;
   inputOutdated?: boolean;
   inputChangeReasons?: string[];
+  generationError?: string;
 }
 
 interface CanvasMediaVersion {
@@ -75,6 +76,7 @@ function VideoNode({ data, selected, id }: NodeProps) {
     ratio = "16:9",
     inputOutdated = false,
     inputChangeReasons = [],
+    generationError = "",
   } = nodeData;
 
   const [promptExpanded, setPromptExpanded] = useState(false);
@@ -356,6 +358,13 @@ function VideoNode({ data, selected, id }: NodeProps) {
             <Tooltip title={`输入已变化：${inputChangeReasons.join("；")}。旧视频仍保留，建议重新生成。`}>
               <span style={{ color: "#f59e0b", fontSize: 11, border: "1px solid rgba(245,158,11,.45)", borderRadius: 5, padding: "1px 5px" }}>
                 输入已变化
+              </span>
+            </Tooltip>
+          )}
+          {status === "failed" && (
+            <Tooltip title={generationError || "视频生成失败，请检查提示词和参考素材后重试。"}>
+              <span style={{ color: "#fca5a5", fontSize: 11, border: "1px solid rgba(248,113,113,.45)", borderRadius: 5, padding: "1px 5px" }}>
+                生成失败
               </span>
             </Tooltip>
           )}

@@ -9,6 +9,7 @@ from datetime import datetime
 from io import BytesIO
 from pathlib import Path
 
+import httpx
 from fastapi import APIRouter, Depends, File, Form, HTTPException, UploadFile
 from PIL import Image
 from sqlalchemy.orm import Session
@@ -174,7 +175,9 @@ def _visual_source_provenance(project_style: str, overview_hash: str, visual_ski
 
 
 def _read(db: Session, pid: str) -> tuple[Document | None, dict]:
-    doc = db.query(Document).filter_by(project_id=pid, kind="global_visual_direction").first()
+    # 后台任务会在等待模型响应期间让出执行权。重新读时必须绕过 SQLAlchemy
+    # identity map 中的旧 Document，否则较晚完成的任务会把较早任务的新结果覆盖掉。
+    doc = db.query(Document).populate_existing().filter_by(project_id=pid, kind="global_visual_direction").first()
     if not doc:
         return None, _empty_state()
     try:
@@ -235,6 +238,41 @@ def _active_card_job(db: Session, pid: str, kind: str, card_id: str) -> Job | No
     return None
 
 
+def _reconcile_completed_rewrites(db: Session, pid: str, doc: Document | None, data: dict) -> tuple[Document | None, dict]:
+    """Recover a completed rewrite that an older stale writer failed to persist.
+
+    This only applies the result when the card still points to that exact job and
+    is marked running, so a newer user edit can never be overwritten.
+    """
+    changed = False
+    for item in data.get("cards", []):
+        job_id = str(item.get("rewrite_job_id") or "")
+        if not job_id or item.get("rewrite_status") != "running":
+            continue
+        job = db.query(Job).filter_by(id=job_id, project_id=pid, kind="global_visual_direction_prompt_rewrite").first()
+        if not job or job.status != "success":
+            continue
+        try:
+            result = json.loads(job.result or "{}")
+        except (TypeError, json.JSONDecodeError):
+            result = {}
+        rewritten = str(result.get("prompt") or "").strip()
+        if not rewritten or str(result.get("card_id") or "") != str(item.get("id") or ""):
+            continue
+        if not any(version.get("prompt") == rewritten for version in item.get("prompt_versions", [])):
+            item.setdefault("prompt_versions", []).append({
+                "id": f"pv_{secrets.token_hex(5)}", "prompt": rewritten,
+                "feedback": item.get("feedback") or "", "source": "ai", "created_at": _now(),
+            })
+        item["prompt"] = rewritten
+        item["rewrite_status"] = "success"
+        changed = True
+    if changed:
+        data["status"] = "draft"
+        doc = _write(db, pid, doc, data)
+    return doc, data
+
+
 def published_visual_direction(db: Session, pid: str) -> dict | None:
     """供资产等下游流程读取；永远只返回显式发布的冻结快照。"""
     _, data = _read(db, pid)
@@ -278,6 +316,7 @@ def get_state(pid: str, db: Session = Depends(get_db)):
     if not db.query(Project).filter_by(id=pid).first():
         raise HTTPException(404, "项目不存在")
     doc, data = _read(db, pid)
+    doc, data = _reconcile_completed_rewrites(db, pid, doc, data)
     data["source_stale_reasons"] = _source_stale_reasons(db, pid, data)
     return {"data": data, "version": doc.version if doc else 0}
 
@@ -526,13 +565,41 @@ async def generate(pid: str, body: dict, db: Session = Depends(get_db)):
 
 async def _run_generate(pid: str, job_id: str, card_id: str, prompt: str):
     db = SessionLocal()
+    provider_task_id = ""
     try:
-        result = await image_gen_client.generate_image(prompt=f"{prompt}\n\n动画电影视觉开发定调图，16:9 单幅完整画面，无文字、无水印、无拼贴边框。", aspect_ratio="16:9", resolution="2k")
+        def _record_runninghub_task(task_id: str) -> None:
+            nonlocal provider_task_id
+            provider_task_id = task_id
+            job = db.query(Job).filter_by(id=job_id).first()
+            if job:
+                job.runninghub_task_id = task_id
+                job.result = json.dumps({"stage": "generating", "card_id": card_id, "runninghub_task_id": task_id}, ensure_ascii=False)
+                db.commit()
+
+        result = await image_gen_client.generate_image(
+            prompt=f"{prompt}\n\n动画电影视觉开发定调图，16:9 单幅完整画面，无文字、无水印、无拼贴边框。",
+            aspect_ratio="16:9",
+            resolution="2k",
+            on_task_submitted=_record_runninghub_task,
+        )
+        provider_task_id = str(result.get("task_id") or provider_task_id)
         urls = [r.get("url") for r in result.get("results", []) if r.get("url")]
         if result.get("status") != "SUCCESS" or not urls:
             raise RuntimeError(result.get("failedReason") or result.get("message") or "生图服务未返回图片")
         from ..services.storage_backend import get_storage
-        image_path = await get_storage().save_from_url(pid, f"global_visual_direction/{card_id}-{job_id}.jpg", urls[0])
+        storage = get_storage()
+        last_download_error: Exception | None = None
+        for attempt in range(3):
+            try:
+                image_path = await storage.save_from_url(pid, f"global_visual_direction/{card_id}-{job_id}.jpg", urls[0])
+                break
+            except httpx.HTTPError as exc:
+                last_download_error = exc
+                if attempt == 2:
+                    raise
+                await asyncio.sleep(2 * (attempt + 1))
+        else:  # pragma: no cover - loop always breaks or raises; keeps type checker precise.
+            raise last_download_error or RuntimeError("下载生成图片失败")
         with _lock(pid):
             doc, data = _read(db, pid)
             item = _card(data, card_id)
@@ -556,6 +623,8 @@ async def _run_generate(pid: str, job_id: str, card_id: str, prompt: str):
         db.commit()
     except Exception as exc:
         error = _error_text(exc, "全局视觉定调图生成失败")
+        if provider_task_id:
+            error = f"{error}（RunningHub taskId: {provider_task_id}，图片可能已生成，请到 RunningHub 后台核对）"
         with _lock(pid):
             doc, data = _read(db, pid)
             try:

@@ -66,3 +66,9 @@ expect(duplicateSelection.items[0]?.assetId === "character-b", "同名资产必�
 const renamedDocument = createPromptDocument("@小明 奔跑", [{ assetId: "character-a", nodeId: "character-a", label: "小明" }]);
 const renamedSelection = selectInputsByPromptDocument(renamedDocument, [{ ...images[0], assetId: "character-a", name: "男主角" }]);
 expect(renamedSelection.items[0]?.name === "男主角", "改名后仍应使用同一个 assetId");
+
+// A connected node created by an older canvas version may have a PromptDocument
+// but no saved references. It must still submit its connected source image.
+const emptyReferenceDocument = createPromptDocument("把猫变得更毛茸茸");
+const emptyReferenceSelection = selectInputsByPromptDocument(emptyReferenceDocument, images);
+expect(emptyReferenceSelection.items.length === 2, "空引用清单不得过滤已经连入画布的图片");

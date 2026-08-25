@@ -308,9 +308,30 @@ def _preserve_completed_media(current: dict, incoming: dict) -> dict:
         if not isinstance(next_data, dict):
             continue
 
+        # The render endpoint persists its job ID before the browser receives
+        # the response. A queued debounce from that browser must never erase
+        # the ID, otherwise a refresh cannot restore the running animation or
+        # resume polling the background task.
+        previous_job_id = str(previous_data.get("renderJobId") or "")
+        next_job_id = str(next_data.get("renderJobId") or "")
+        if (
+            previous_job_id
+            and not next_job_id
+            and str(previous_data.get("status") or "") in {"queued", "generating", "running"}
+            and str(next_data.get("status") or "") in {"", "none", "generating", "running"}
+        ):
+            next_data["renderJobId"] = previous_job_id
+            next_data["status"] = previous_data.get("status") or "generating"
+
         media_field = "videoUrl" if node.get("type") == "videoNode" else "imageUrl"
         previous_url = str(previous_data.get(media_field) or "")
         next_url = str(next_data.get(media_field) or "")
+        # A stale browser save can arrive just after the worker has persisted a
+        # terminal failure. Keep it visible instead of reverting to "none".
+        if previous_data.get("status") == "failed" and next_data.get("status") in (None, "", "none", "generating"):
+            next_data["status"] = "failed"
+            if previous_data.get("generationError"):
+                next_data["generationError"] = previous_data["generationError"]
         if not previous_url or next_url:
             continue
 
@@ -336,27 +357,25 @@ def _is_freeform_canvas_node(data: dict) -> bool:
 
 
 def _remove_legacy_edges_to_freeform_nodes(storyboard: dict) -> dict:
-    """独立生图节点不接收旧页面遗留的上游连线。
+    """Migrate legacy manual nodes without deleting user-created edges.
 
-    新版前端只有在用户明确连到目标连接点时才会把节点切换为 storyboard 模式。
-    因此此处只清理仍标记为 freeform 的目标节点，避免旧页面自动保存把误连线复活。
+    A canvas edge is explicit user intent. Older code treated every freeform
+    manual node as a text-only target and removed its incoming edges on save,
+    which broke image-to-image workflows after refresh.  If an old freeform
+    node has an incoming edge, upgrade it to storyboard/reference mode instead.
     """
-    freeform_ids: set[str] = set()
+    incoming_targets = {
+        str(edge.get("target"))
+        for edge in storyboard.get("edges", [])
+        if isinstance(edge, dict) and str(edge.get("source") or "") and str(edge.get("target") or "")
+    }
     for node in storyboard.get("nodes", []):
         if not isinstance(node, dict) or not isinstance(node.get("data"), dict):
             continue
         data = node["data"]
-        # 旧页面尚未保存 generationMode 时，仍可由手动节点的固有字段可靠识别。
-        # 明确标成 storyboard 的节点除外，它代表用户主动选择使用上游素材。
-        if _is_freeform_canvas_node(data):
-            data["generationMode"] = "freeform"
-            freeform_ids.add(str(node.get("id")))
-    if not freeform_ids:
-        return storyboard
-    storyboard["edges"] = [
-        edge for edge in storyboard.get("edges", [])
-        if not isinstance(edge, dict) or str(edge.get("target")) not in freeform_ids
-    ]
+        node_id = str(node.get("id") or "")
+        if node_id in incoming_targets and _is_freeform_canvas_node(data):
+            data["generationMode"] = "storyboard"
     return storyboard
 
 
@@ -1750,11 +1769,13 @@ async def _render_image(
         if freeform:
             image_prompt = f"""根据用户的独立画面要求生成一张单独的 16:9 图片。
 不要继承任何其他镜头、角色、场景或参考图；不要生成分镜宫格、拼贴、文字、标签、水印或 UI。
+不要从项目名称、全局视觉定调或默认 Skill 推断“机甲”、角色、载具等具体题材；
+只有用户要求中明确写出的风格、题材和主体才可以出现。若用户未指定画风，采用中性、清晰的动画概念图渲染。
 
 用户要求：
 {visual_prompt}
 
-Style: {project_visual_style}; 16:9 widescreen, clear subject."""
+16:9 widescreen, clear subject."""
         else:
             # 最终 image prompt：先声明“构图检查图”的产品目标，再接视频提示词。
         # 中文说明：这里不是生成一张普通氛围图，而是给后续视频生成做逐镜头关键帧检查。

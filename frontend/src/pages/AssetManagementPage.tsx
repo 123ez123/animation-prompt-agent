@@ -401,7 +401,7 @@ export default function AssetManagementPage() {
         feedbackAsset.gen_prompt || "",
         feedbackText.trim(),
       );
-      const updated = { ...feedbackAsset, gen_prompt: result.prompt };
+      const updated = { ...feedbackAsset, ...(result.asset || {}), gen_prompt: result.prompt };
       editRevisionRef.current += 1;
       setAssets((prev) => prev.map((asset) => asset.id === updated.id ? updated : asset));
       setViewAsset(updated);

@@ -79,6 +79,9 @@ import {
   collectInputImages,
   collectInputMedia,
   createPromptDocument,
+  appendPromptReference,
+  extractNodeImage,
+  getCanvasNodeLabel,
   getAvailableMedia,
   normalizePromptDocument,
   preparePromptForRender,
@@ -416,6 +419,8 @@ function serializeCanvasPayload(nodes: Node[], edges: Edge[], viewport?: CanvasV
             segmentId: n.data?.segmentId, scene: n.data?.scene, duration: n.data?.duration,
             prompt: n.data?.prompt, promptDocument: n.data?.promptDocument, videoUrl: n.data?.videoUrl, videoPosterUrl: n.data?.videoPosterUrl, status: n.data?.status,
             renderJobId: n.data?.renderJobId, arkTaskId: n.data?.arkTaskId,
+            generationError: n.data?.generationError, model: n.data?.model, ratio: n.data?.ratio,
+            startFrameNodeId: n.data?.startFrameNodeId, videoOperation: n.data?.videoOperation,
             versions: n.data?.versions, currentVersionId: n.data?.currentVersionId,
             approvedVersionId: n.data?.approvedVersionId,
           },
@@ -443,6 +448,8 @@ function serializeCanvasPayload(nodes: Node[], edges: Edge[], viewport?: CanvasV
           status: n.data?.status, assetChips: n.data?.assetChips,
           renderJobId: n.data?.renderJobId, imagePool: updatedPool,
           generationMode: n.data?.generationMode,
+          mediaUsage: n.data?.mediaUsage, name: n.data?.name, model: n.data?.model, ratio: n.data?.ratio,
+          generationError: n.data?.generationError,
           versions: n.data?.versions, currentVersionId: n.data?.currentVersionId,
           approvedVersionId: n.data?.approvedVersionId,
         },
@@ -1247,11 +1254,42 @@ function InnerCanvas({
 
       // 用户主动连到独立构图节点，说明这一次确实要使用上游素材；
       // 将它从“自由生图”切换为“分镜参考图”，避免和自动误连线混淆。
-      const nodesForConnection = nodes.map((node) =>
-        node.id === targetNode.id && (node.data as any)?.generationMode === "freeform"
-          ? { ...node, data: { ...node.data, generationMode: "storyboard" } }
-          : node,
-      );
+      const nodesForConnection = nodes.map((node) => {
+        if (node.id !== targetNode.id) return node;
+        const incomingVisualSources = allSourceIds
+          .map((sourceId) => nodes.find((candidate) => candidate.id === sourceId))
+          .filter((source): source is Node => Boolean(source && extractNodeImage(source)));
+        if (!incomingVisualSources.length) {
+          return (node.data as any)?.generationMode === "freeform"
+            ? { ...node, data: { ...node.data, generationMode: "storyboard" } }
+            : node;
+        }
+        let promptDocument = normalizePromptDocument(
+          (node.data as any)?.promptDocument,
+          String((node.data as any)?.prompt || (node.data as any)?.preview || ""),
+        );
+        for (const source of incomingVisualSources) {
+          if (promptDocument.references.some((reference) => reference.nodeId === source.id)) continue;
+          promptDocument = appendPromptReference(promptDocument, {
+            nodeId: source.id,
+            url: extractNodeImage(source) || "",
+            name: getCanvasNodeLabel(source),
+            role: source.type === "storyboardNode" ? "构图参考" : "素材参考",
+            mediaType: "image",
+          });
+        }
+        const prompt = promptDocument.text;
+        return {
+          ...node,
+          data: {
+            ...node.data,
+            generationMode: node.type === "storyboardNode" ? "storyboard" : (node.data as any)?.generationMode,
+            prompt,
+            ...(node.type === "storyboardNode" ? { preview: prompt } : {}),
+            promptDocument,
+          },
+        };
+      });
       setNodes(nodesForConnection);
 
       setEdges((eds) => {
@@ -3536,6 +3574,11 @@ export default function StoryboardCanvasPage() {
                 approvedVersionId: n.data?.approvedVersionId,
                 inputOutdated: n.data?.inputOutdated,
                 inputChangeReasons: n.data?.inputChangeReasons,
+                model: n.data?.model,
+                ratio: n.data?.ratio,
+                startFrameNodeId: n.data?.startFrameNodeId,
+                videoOperation: n.data?.videoOperation,
+                generationError: n.data?.generationError,
               },
             };
           }
@@ -3580,6 +3623,11 @@ export default function StoryboardCanvasPage() {
               assetChips: (segAssets.get(sid) || []).map((a) => ({
                 id: a.id, name: a.name, kind: a.kind,
               })),
+              name: n.data?.name,
+              model: n.data?.model,
+              ratio: n.data?.ratio,
+              mediaUsage: n.data?.mediaUsage,
+              generationError: n.data?.generationError,
             },
           };
         }).filter((n: any) => n !== null);
@@ -3735,6 +3783,41 @@ export default function StoryboardCanvasPage() {
         edgesToSet = layout.edges;
       }
 
+      // Upgrade older direct image connections to visible, stable @ references.
+      // Before this migration an empty PromptDocument accidentally meant
+      // "send nothing", even though the user could see a valid canvas edge.
+      let migratedConnectedReferences = false;
+      nodesToSet = nodesToSet.map((node: any) => {
+        if (node.type !== "storyboardNode" && node.type !== "videoNode") return node;
+        const currentDocument = normalizePromptDocument(node.data?.promptDocument, String(node.data?.prompt || node.data?.preview || ""));
+        if (currentDocument.references.length) return node;
+        const sourceNodes = edgesToSet
+          .filter((edge: any) => edge.target === node.id)
+          .map((edge: any) => nodesToSet.find((candidate) => candidate.id === edge.source))
+          .filter((source): source is Node => Boolean(source && extractNodeImage(source)));
+        if (!sourceNodes.length) return node;
+        let promptDocument = currentDocument;
+        for (const source of sourceNodes) {
+          promptDocument = appendPromptReference(promptDocument, {
+            nodeId: source.id,
+            url: extractNodeImage(source) || "",
+            name: getCanvasNodeLabel(source),
+            role: source.type === "storyboardNode" ? "构图参考" : "素材参考",
+            mediaType: "image",
+          });
+        }
+        migratedConnectedReferences = true;
+        return {
+          ...node,
+          data: {
+            ...node.data,
+            prompt: promptDocument.text,
+            ...(node.type === "storyboardNode" ? { preview: promptDocument.text, generationMode: "storyboard" } : {}),
+            promptDocument,
+          },
+        };
+      });
+
       // 任务是在后端持续运行的。页面重新进入时先把持久化的 jobId 映射为
       // 可见的进行中状态，再启动轮询；否则任务实际仍在跑，但按钮会瞬间恢复成
       // “生成构图/生成视频”，用户容易重复提交。
@@ -3758,7 +3841,7 @@ export default function StoryboardCanvasPage() {
       }));
       setCanvasNodes(nodesToSet);
       setCanvasEdges(edgesToSet);
-      if (removedNonDataFlowEdges) {
+      if (removedNonDataFlowEdges || migratedConnectedReferences) {
         void saveStoryboard(pid, { nodes: nodesToSet, edges: edgesToSet }, { silent: true });
       }
       setNodesVersion((v) => v + 1); // sync InnerCanvas on initial load
@@ -3953,20 +4036,6 @@ export default function StoryboardCanvasPage() {
           }
         }
 
-        // 服务端会拒绝写入指向自由生图节点的遗留误连线。
-        // 将这类已被服务端清除的线同步移出当前画面，避免用户必须手动刷新页面。
-        const freeformNodeIds = new Set(
-          remote.nodes
-            .filter((node: any) => node?.data?.generationMode === "freeform")
-            .map((node: any) => String(node.id)),
-        );
-        if (freeformNodeIds.size > 0) {
-          const currentEdges = canvasEdgesRef.current;
-          const nextEdges = currentEdges.filter((edge: any) => !freeformNodeIds.has(String(edge.target)));
-          if (nextEdges.length !== currentEdges.length && !disposed) {
-            setCanvasEdges(nextEdges);
-          }
-        }
       } catch {
         // 同步失败不打断用户编辑；下一个周期会自动重试。
       } finally {
@@ -4173,6 +4242,9 @@ export default function StoryboardCanvasPage() {
       if (!prompt.trim()) {
         message.warning("请先在视频节点中输入提示词");
         return;
+      }
+      if (/(?:机器猫|哆啦A梦|doraemon)/i.test(prompt)) {
+        message.warning("提示词含“机器猫”等可能关联受版权角色的名称，视频模型可能拦截。建议改为“机械小猫”或“机甲猫”。", 7);
       }
 
       const currentNodes = canvasNodesRef.current;
@@ -4837,44 +4909,10 @@ export default function StoryboardCanvasPage() {
     setSaving(true);
     window.dispatchEvent(new CustomEvent("canvas-save-status", { detail: "saving" }));
     try {
-      const saveMapper = (n: any) => {
-        const nodeType = n.type || "storyboardNode";
-        if (nodeType === "assetNode") {
-          return { id: n.id, type: nodeType, position: n.position,
-            data: { assetId: n.data?.assetId, name: n.data?.name, kind: n.data?.kind, imageUrl: n.data?.imageUrl } };
-        }
-        if (nodeType === "textAnnotationNode") {
-          return { id: n.id, type: nodeType, position: n.position,
-            data: { text: n.data?.text, _nodeId: n.data?._nodeId || n.id } };
-        }
-        if (nodeType === "videoNode") {
-          return { id: n.id, type: nodeType, position: n.position,
-            data: { segmentId: n.data?.segmentId, scene: n.data?.scene, duration: n.data?.duration, prompt: n.data?.prompt, videoUrl: n.data?.videoUrl, videoPosterUrl: n.data?.videoPosterUrl, status: n.data?.status, renderJobId: n.data?.renderJobId, arkTaskId: n.data?.arkTaskId, versions: n.data?.versions, currentVersionId: n.data?.currentVersionId, approvedVersionId: n.data?.approvedVersionId, model: n.data?.model, ratio: n.data?.ratio } };
-        }
-        if (nodeType === "exportImageNode") {
-          return { id: n.id, type: nodeType, position: n.position,
-            data: { sourceNodeId: n.data?.sourceNodeId, sourcePrompt: n.data?.sourcePrompt, model: n.data?.model, imageUrl: n.data?.imageUrl, status: n.data?.status } };
-        }
-        // storyboardNode (default)
-        const { text: serializedPreview, pool: updatedPool } = tokenizeRefs(
-          n.data?.preview || "", n.data?.imagePool || [],
-        );
-        return { id: n.id, type: nodeType, position: n.position,
-          data: { segmentId: n.data?.segmentId, scene: n.data?.scene, duration: n.data?.duration, preview: serializedPreview, prompt: serializedPreview, promptUpdatedAt: n.data?.promptUpdatedAt, imageUrl: n.data?.imageUrl, status: n.data?.status, assetChips: n.data?.assetChips, renderJobId: n.data?.renderJobId, imagePool: updatedPool, generationMode: n.data?.generationMode, versions: n.data?.versions, currentVersionId: n.data?.currentVersionId, approvedVersionId: n.data?.approvedVersionId, model: n.data?.model, ratio: n.data?.ratio } };
-      };
-      const payload = {
-        nodes: canvasNodes.map(saveMapper),
-        edges: canvasEdges.map((e) => ({
-          id: e.id,
-          source: e.source,
-          target: e.target,
-          type: e.type || "gradient",
-          animated: e.animated,
-          style: e.style,
-          markerEnd: e.markerEnd,
-        })),
-        viewport: savedViewport || viewportCache.get(pid),
-      };
+      // Manual save must use the same complete serializer as autosave. Keeping
+      // a second abbreviated mapper once dropped renderJobId/promptDocument
+      // fields and made refresh recovery depend on which save path ran last.
+      const payload = serializeCanvasPayload(canvasNodes, canvasEdges, savedViewport || viewportCache.get(pid));
       await saveStoryboard(pid, payload);
       window.dispatchEvent(new CustomEvent("canvas-save-status", { detail: "saved" }));
       message.success("画布局已保存");

@@ -44,6 +44,10 @@ def ensure_schema_migrations() -> None:
             conn.exec_driver_sql("ALTER TABLE projects ADD COLUMN owner_id VARCHAR DEFAULT ''")
             conn.exec_driver_sql("CREATE INDEX IF NOT EXISTS ix_projects_owner_id ON projects(owner_id)")
 
+        job_columns = {row[1] for row in conn.exec_driver_sql("PRAGMA table_info(jobs)").fetchall()}
+        if "resume_data" not in job_columns:
+            conn.exec_driver_sql("ALTER TABLE jobs ADD COLUMN resume_data TEXT DEFAULT ''")
+
         # 文件夹是首页项目管理用的轻量结构；独立成表，才能保留空文件夹。
         conn.exec_driver_sql(
             """

@@ -1,5 +1,5 @@
 from backend.app.routers.ai import _ensure_shot_plan_contract, _has_usable_shot_plan
-from backend.app.routers.storyboard import _extract_shot_count, _is_freeform_canvas_node
+from backend.app.routers.storyboard import _extract_shot_count, _is_freeform_canvas_node, _remove_legacy_edges_to_freeform_nodes
 
 
 def test_shot_contract_reads_explicit_machine_field() -> None:
@@ -45,3 +45,16 @@ def test_explicit_storyboard_mode_wins_for_manual_image_edit_node() -> None:
 def test_legacy_manual_node_without_mode_remains_freeform() -> None:
     data = {"scene": "手动添加", "duration": 0}
     assert _is_freeform_canvas_node(data)
+
+
+def test_manual_node_connection_is_preserved_and_upgraded_to_reference_mode() -> None:
+    storyboard = {
+        "nodes": [
+            {"id": "source", "type": "storyboardNode", "data": {"scene": "手动添加", "duration": 0}},
+            {"id": "target", "type": "storyboardNode", "data": {"scene": "手动添加", "duration": 0, "generationMode": "freeform"}},
+        ],
+        "edges": [{"id": "source->target", "source": "source", "target": "target"}],
+    }
+    result = _remove_legacy_edges_to_freeform_nodes(storyboard)
+    assert len(result["edges"]) == 1
+    assert result["nodes"][1]["data"]["generationMode"] == "storyboard"

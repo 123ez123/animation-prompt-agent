@@ -11,6 +11,7 @@ import time
 import base64
 import hashlib
 import zipfile
+import httpx
 from datetime import datetime
 from io import BytesIO
 from pathlib import Path
@@ -1297,6 +1298,13 @@ async def rewrite_asset_prompt_by_feedback(pid: str, aid: str, body: dict, db: S
     if not rewritten:
         raise HTTPException(500, "按客户意见改写失败：模型未返回内容")
 
+    # 改写结果是下一次生成的输入，不能只返回给前端内存；否则批量生成会重新
+    # 起草一份旧方向的提示词，刷新或切页后也会丢失本次修改。
+    def _save_rewritten_prompt(asset_latest: dict) -> None:
+        asset_latest["gen_prompt"] = rewritten
+
+    updated_asset, _ = _atomic_asset_update(pid, aid, _save_rewritten_prompt, db)
+
     add_operation_log(
         db,
         project_id=pid,
@@ -1305,7 +1313,7 @@ async def rewrite_asset_prompt_by_feedback(pid: str, aid: str, body: dict, db: S
         detail={"asset_id": aid, "feedback_chars": len(feedback)},
     )
     db.commit()
-    return {"prompt": rewritten, "asset_id": aid, "feedback": feedback}
+    return {"prompt": rewritten, "asset_id": aid, "feedback": feedback, "asset": updated_asset}
 
 
 @router.post("/api/projects/{pid}/assets/{aid}/generate")
@@ -1700,6 +1708,10 @@ async def _generate_asset_image_now(pid: str, aid: str, body: dict, db: Session,
         if job_id:
             job_latest = db.query(Job).filter_by(id=job_id).first()
             if job_latest:
+                # 单资产任务可直接用于重启后的供应商续查；批量任务的明细仍保留在
+                # 对应资产 provider_task_id，避免一个字段错误覆盖多个子任务。
+                if job_latest.kind == "asset_image_generate":
+                    job_latest.runninghub_task_id = task_id
                 try:
                     job_result = json.loads(job_latest.result or "{}")
                 except (TypeError, json.JSONDecodeError):
@@ -1760,7 +1772,18 @@ async def _generate_asset_image_now(pid: str, aid: str, body: dict, db: Session,
     # 通过存储后端下载并保存（本地/云）
     from ..services.storage_backend import get_storage
     storage = get_storage()
-    image_url = await storage.save_from_url(pid, relative, urls[0])
+    last_download_error: Exception | None = None
+    for attempt in range(3):
+        try:
+            image_url = await storage.save_from_url(pid, relative, urls[0])
+            break
+        except httpx.HTTPError as exc:
+            last_download_error = exc
+            if attempt == 2:
+                raise HTTPException(502, f"生成图已返回但下载保存失败：{type(exc).__name__}") from exc
+            await asyncio.sleep(2 * (attempt + 1))
+    else:  # pragma: no cover
+        raise HTTPException(502, "生成图已返回但下载保存失败") from last_download_error
 
     # ── 图生成后，读图生成详细视觉描述写回 notes（仅主资产，状态资产保留状态说明）──
     detailed_note = ""
@@ -2034,43 +2057,73 @@ async def batch_generate_assets(pid: str, db: Session = Depends(get_db)):
 
 
 async def _run_batch_generate(pid: str, job_id: str):
-    """后台批量生成：主资产（无 base_asset_id）先并发生成，状态资产随后。
+    """后台批量生成：保守串行提交，主资产完成后再生成状态资产。
 
-    限并发（Semaphore(3)）避免打爆 SQLite 连接池；每个资产用独立 session。
+    RunningHub/音色线路在并发提交时容易出现 ConnectError；批量任务宁可慢，
+    也不能把同一项目的一组资产同时打到外部服务。每次外部任务之间间隔 2 秒。
     """
     db = SessionLocal()
-    sem = asyncio.Semaphore(3)
+    sem = asyncio.Semaphore(1)
+
+    def _is_retryable_network_error(exc: Exception) -> bool:
+        text = str(getattr(exc, "detail", None) or exc or "").lower()
+        return any(token in text for token in (
+            "connecterror", "network", "网络原因", "无法建立连接", "连接被中断", "连接超时", "请求超时",
+        ))
+
+    def _has_provider_task(asset_id: str, session: Session) -> bool:
+        try:
+            latest, _ = _get_episode_data(pid, session)
+            asset_latest = _find_asset(latest, asset_id) or {}
+            return bool(asset_latest.get("provider_task_id"))
+        except Exception:
+            return False
 
     async def gen_one(asset: dict) -> dict:
         aid = str(asset.get("id", ""))
         atype = str(asset.get("type", ""))
         async with sem:
-            s = SessionLocal()
-            try:
-                batch_job = s.query(Job).filter_by(id=job_id).first()
-                if batch_job and batch_job.status == "canceled":
-                    return {"asset_id": aid, "status": "canceled", "error": "用户取消任务"}
-                if atype == "sound":
-                    await generate_voice_design_sample(pid, aid, {}, s)
-                else:
-                    await _generate_asset_image_now(pid, aid, {}, s, job_id=job_id)
-                return {"asset_id": aid, "status": "succeeded", "error": ""}
-            except Exception as exc:
-                detail = getattr(exc, "detail", None) or str(exc) or "生成失败"
-                def _mark_failed(a: dict) -> None:
-                    if a.get("renderJobId") == job_id:
-                        a.update({
-                            "generation_status": "failed",
-                            "generation_error": str(detail),
-                            "renderJobId": "",
-                        })
+            # 避免连续建连压垮代理/供应商边缘节点；首项不等待。
+            if gen_one.started:
+                await asyncio.sleep(2)
+            gen_one.started = True
+            for attempt in range(3):
+                s = SessionLocal()
                 try:
-                    _atomic_asset_update(pid, aid, _mark_failed, s)
-                except Exception:
-                    s.rollback()
-                return {"asset_id": aid, "status": "failed", "error": str(detail)[:300]}
-            finally:
-                s.close()
+                    batch_job = s.query(Job).filter_by(id=job_id).first()
+                    if batch_job and batch_job.status == "canceled":
+                        return {"asset_id": aid, "status": "canceled", "error": "用户取消任务"}
+                    if atype == "sound":
+                        await generate_voice_design_sample(pid, aid, {}, s)
+                    else:
+                        # 批量生成必须优先使用已保存的编辑/反馈改写提示词；没有提示词时
+                        # 才允许 AI 起草，避免把用户确认过的版本重新覆盖成旧方向。
+                        saved_prompt = str(asset.get("gen_prompt") or "").strip()
+                        await _generate_asset_image_now(pid, aid, {"prompt": saved_prompt} if saved_prompt else {}, s, job_id=job_id)
+                    return {"asset_id": aid, "status": "succeeded", "error": ""}
+                except Exception as exc:
+                    detail = getattr(exc, "detail", None) or str(exc) or "生成失败"
+                    # 只有确认尚未拿到外部 taskId 的连接类错误才可重提；否则供应商
+                    # 可能已接收任务，必须保留给恢复器查询，不能重复扣费。
+                    if attempt < 2 and _is_retryable_network_error(exc) and not _has_provider_task(aid, s):
+                        await asyncio.sleep(5)
+                        continue
+                    def _mark_failed(a: dict) -> None:
+                        if a.get("renderJobId") == job_id:
+                            a.update({
+                                "generation_status": "failed",
+                                "generation_error": str(detail),
+                                "renderJobId": "",
+                            })
+                    try:
+                        _atomic_asset_update(pid, aid, _mark_failed, s)
+                    except Exception:
+                        s.rollback()
+                    return {"asset_id": aid, "status": "failed", "error": str(detail)[:300]}
+                finally:
+                    s.close()
+
+    gen_one.started = False
 
     def _update_job(stage: str, **fields) -> None:
         job = db.query(Job).filter_by(id=job_id).first()

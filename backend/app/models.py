@@ -78,6 +78,9 @@ class Job(Base):
     project_id = Column(String, ForeignKey("projects.id", ondelete="CASCADE"), nullable=False, index=True)
     kind = Column(String, nullable=False)  # 'analyze' | 'generate_prompts' | 'render_storyboard'
     runninghub_task_id = Column(String, default="")
+    # 可恢复任务的不可变输入快照。进程重启后不能依赖 asyncio 内存参数，
+    # 必须由此字段重新调度，且不得覆盖 result 中的实时进度。
+    resume_data = Column(Text, default="")
     status = Column(String, default="pending")  # pending|running|success|failed
     result = Column(Text, default="")  # JSON
     error = Column(Text, default="")

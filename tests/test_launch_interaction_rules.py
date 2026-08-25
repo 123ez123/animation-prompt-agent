@@ -32,6 +32,15 @@ def test_canvas_video_jobs_resume_after_returning_to_page() -> None:
     assert "saveCanvasNow(pid, updated, currentEdges, saveTimerRef)" in source
 
 
+def test_canvas_running_job_id_survives_stale_browser_save() -> None:
+    frontend = read("frontend/src/pages/StoryboardCanvasPage.tsx")
+    backend = read("backend/app/routers/storyboard.py")
+
+    assert "serializeCanvasPayload(canvasNodes, canvasEdges" in frontend
+    assert "previous_job_id" in backend
+    assert 'next_data["renderJobId"] = previous_job_id' in backend
+
+
 def test_global_jobs_persist_independently_and_resume_polling() -> None:
     source = read("frontend/src/store/jobStore.ts")
 
@@ -94,17 +103,17 @@ def test_canvas_mentions_use_pointer_down_before_textarea_blur() -> None:
     video = read("frontend/src/components/canvas/VideoNode.tsx")
 
     assert 'onPointerDown={(event) => {' in storyboard
-    assert 'insertMentionAtCursor(formatStableMention' in storyboard
+    assert 'insertMentionAtCursor(img)' in storyboard
     assert 'onPointerDown={(event) => {' in video
-    assert 'insertMentionAtCursor(token)' in video
+    assert 'insertMentionAtCursor(item)' in video
 
 
 def test_video_node_resolves_inputs_and_generation_by_its_canvas_id() -> None:
     source = read("frontend/src/components/canvas/VideoNode.tsx")
 
     assert 'collectInputMedia(id, getNodes(), getEdges())' in source
-    assert 'detail: { nodeId: id, prompt: newPrompt }' in source
-    assert 'onGenerateVideo?.(id, textToUse)' in source
+    assert 'promptDocument: { ...draftPromptDocument, text: newPrompt }' in source
+    assert 'onGenerateVideo?.(id, textToUse, editingPrompt ?' in source
     assert '_nodeId || segmentId' not in source
 
 

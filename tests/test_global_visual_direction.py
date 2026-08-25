@@ -4,8 +4,8 @@ import inspect
 from sqlalchemy import create_engine
 from sqlalchemy.orm import sessionmaker
 
-from backend.app.models import Base, Document
-from backend.app.routers.global_visual_direction import _error_text, draft_prompts, published_visual_direction
+from backend.app.models import Base, Document, Job
+from backend.app.routers.global_visual_direction import _error_text, _read, _reconcile_completed_rewrites, draft_prompts, published_visual_direction
 
 
 def _session():
@@ -55,3 +55,20 @@ def test_downstream_reads_only_published_snapshot():
     })))
     db.commit()
     assert published_visual_direction(db, "p_test") == snapshot
+
+
+def test_completed_rewrite_recovers_card_left_running_by_a_stale_writer():
+    db = _session()
+    prompt = "修改后的提示词，明确改为竞速摩托车与骑手同框，保留统一三维动画材质和光影。"
+    db.add(Document(project_id="p_test", kind="global_visual_direction", version=1, data=json.dumps({
+        "cards": [{"id": "day", "prompt": "旧提示词", "feedback": "改成摩托车", "prompt_versions": [], "rewrite_job_id": "job_rewrite", "rewrite_status": "running"}],
+    })))
+    db.add(Job(id="job_rewrite", project_id="p_test", kind="global_visual_direction_prompt_rewrite", status="success", result=json.dumps({"card_id": "day", "prompt": prompt})))
+    db.commit()
+
+    doc, data = _read(db, "p_test")
+    _, recovered = _reconcile_completed_rewrites(db, "p_test", doc, data)
+    card = recovered["cards"][0]
+    assert card["prompt"] == prompt
+    assert card["rewrite_status"] == "success"
+    assert card["prompt_versions"][-1]["prompt"] == prompt

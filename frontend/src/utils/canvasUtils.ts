@@ -529,7 +529,9 @@ export function selectInputsByPromptDocument<T extends InputImage>(
   if (!document) return selectInputsByStableMentions("", inputs);
   const validInputs = inputs.filter((item) => Boolean(item?.nodeId && item?.url));
   const references = document.references || [];
-  if (!references.length) return { hasExplicitMentions: true, items: [], missing: [] };
+  // A blank reference list means no explicit selection. Never let it turn a
+  // real canvas connection into a silent text-only request.
+  if (!references.length) return selectInputsByStableMentions(document.text || "", validInputs);
   const items: T[] = [];
   const missing: StableMention[] = [];
   const seenNodes = new Set<string>();
@@ -691,12 +693,22 @@ export function defaultStoryboardPromptForSource(sourceNode?: Node): string {
   if (!sourceNode) return "";
   const imageUrl = extractNodeImage(sourceNode);
   if (!imageUrl) return "";
-  const d = sourceNode.data as Record<string, any>;
-  const name = String(d?.name || d?.segmentId || d?.sourceNodeId || sourceNode.id);
+  const name = getCanvasNodeLabel(sourceNode);
   return [
-    `请根据 @图1（${name}）作为主要视觉参考，生成一张 16:9 动画预生产分镜构图图。`,
+    `请根据 @${name} 作为主要视觉参考，生成一张 16:9 动画预生产分镜构图图。`,
     "要求：保留参考图中的主体视觉特征，画面构图清晰，适合后续视频生成；补充镜头景别、人物/物体位置、动作状态、环境氛围和光影方向。",
   ].join("\n");
+}
+
+/** The visible @name is for people; the source node ID keeps generation stable. */
+function sourceImageReference(sourceNode?: Node): AssetReference[] {
+  if (!sourceNode || !extractNodeImage(sourceNode)) return [];
+  return [{
+    nodeId: sourceNode.id,
+    label: getCanvasNodeLabel(sourceNode),
+    role: roleForNode(sourceNode),
+    mediaType: "image",
+  }];
 }
 
 /** 创建标准节点（供拖线创建 / 面板 / 插入菜单共用）。 */
@@ -721,6 +733,7 @@ export function createNode(
   switch (kind) {
     case "storyboard": {
       const defaultPrompt = defaultStoryboardPromptForSource(sourceNode);
+      const sourceReferences = sourceImageReference(sourceNode);
       return {
         id,
         type: "storyboardNode",
@@ -732,6 +745,7 @@ export function createNode(
           duration: 0,
           preview: defaultPrompt,
           prompt: defaultPrompt,
+          promptDocument: createPromptDocument(defaultPrompt, sourceReferences),
           imageUrl: "",
           status: "none",
           assetChips: [],
@@ -754,7 +768,12 @@ export function createNode(
     case "video":
       {
         const d = (sourceNode?.data || {}) as Record<string, any>;
-        const inheritedPrompt = String(d?.prompt || d?.preview || "");
+        const sourceReferences = sourceImageReference(sourceNode);
+        const sourceMention = sourceReferences[0] ? `@${sourceReferences[0].label}` : "";
+        const inheritedPrompt = String(d?.prompt || d?.preview || "").trim();
+        const prompt = sourceMention && !inheritedPrompt.includes(sourceMention)
+          ? [inheritedPrompt, `以 ${sourceMention} 作为首帧和主体外观参考。`].filter(Boolean).join("\n")
+          : inheritedPrompt;
         const inheritedSegmentId = String(d?.segmentId || id);
         const generatedStartFrameId = isGeneratedCanvasImage(sourceNode) ? sourceNode?.id : undefined;
         return {
@@ -766,7 +785,8 @@ export function createNode(
             segmentId: inheritedSegmentId,
             scene: String(d?.scene || "视频片段"),
             duration: Number(d?.duration || 5),
-            prompt: inheritedPrompt,
+            prompt,
+            promptDocument: createPromptDocument(prompt, sourceReferences),
             videoUrl: "",
             status: "none",
             videoOperation: generatedStartFrameId ? "image_to_video" : "text_to_video",

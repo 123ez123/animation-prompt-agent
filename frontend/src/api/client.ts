@@ -152,7 +152,7 @@ export const rewriteAssetPromptByStyle = (pid: string, aid: string) =>
   api.post(`/projects/${pid}/assets/${aid}/rewrite-prompt-by-style`).then((r) => r.data as Promise<{ prompt: string; asset_id: string; style_skill_id: string }>);
 export const rewriteAssetPromptByFeedback = (pid: string, aid: string, prompt: string, feedback: string) =>
   api.post(`/projects/${pid}/assets/${aid}/rewrite-prompt-by-feedback`, { prompt, feedback })
-    .then((r) => r.data as Promise<{ prompt: string; asset_id: string; feedback: string }>);
+    .then((r) => r.data as Promise<{ prompt: string; asset_id: string; feedback: string; asset?: Record<string, unknown> }>);
 export const createStateAsset = (
   pid: string,
   aid: string,

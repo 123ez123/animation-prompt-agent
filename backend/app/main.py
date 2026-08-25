@@ -60,8 +60,8 @@ async def enforce_tenant_boundary(request: Request, call_next):
 
 
 @app.on_event("startup")
-def _cleanup_orphaned_jobs():
-    """启动时清理因服务器重启而中断的后台任务。"""
+async def _cleanup_orphaned_jobs():
+    """启动后恢复可重放任务；尚未接入恢复器的旧任务才显式失败。"""
     db = SessionLocal()
     try:
         # queued/pending 同样依赖本进程的 asyncio task；重启后不会自行恢复，不能
@@ -71,7 +71,20 @@ def _cleanup_orphaned_jobs():
             Job.status.in_(["pending", "running"]),
             and_(Job.status == "failed", Job.error == restart_error),
         )).all()
+        recoverable_ai_kinds = {"analyze", "generate_prompts", "generate_director_statements"}
+        ai_jobs_to_resume: list[str] = []
         for job in orphaned:
+            if job.kind in recoverable_ai_kinds and job.status in {"pending", "running"}:
+                try:
+                    previous = json.loads(job.result or "{}")
+                except (json.JSONDecodeError, TypeError):
+                    previous = {}
+                previous.update({"stage": "recovering", "message": "服务恢复后正在继续任务…"})
+                job.status = "running"
+                job.error = ""
+                job.result = json.dumps(previous, ensure_ascii=False)
+                ai_jobs_to_resume.append(job.id)
+                continue
             job.status = "failed"
             job.error = restart_error
             try:
@@ -110,6 +123,11 @@ def _cleanup_orphaned_jobs():
                 break
         if orphaned:
             db.commit()
+        if ai_jobs_to_resume:
+            from .routers.ai import resume_persisted_job
+            for job_id in ai_jobs_to_resume:
+                import asyncio
+                asyncio.create_task(resume_persisted_job(job_id))
         # 外部启动器在旧进程退出后才会完成重启/恢复，因此最终结果由新进程
         # 启动时补写到审计日志，管理员能看到完整的“请求 -> 完成”链路。
         from .services.operation_logs import add_operation_log

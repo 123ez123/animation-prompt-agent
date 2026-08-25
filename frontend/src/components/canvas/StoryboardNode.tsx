@@ -442,14 +442,13 @@ function StoryboardNode({ data, selected, id }: NodeProps) {
                 width: "100%",
                 height: "100%",
                 objectFit: "cover",
-                cursor: "pointer",
+                // Clicking the image is a normal node-selection gesture. The
+                // explicit top-right fullscreen action is the only way to open
+                // the image viewer, so canvas navigation remains predictable.
+                cursor: "default",
               }}
               onLoad={(event) => {
                 setImageSize({ width: event.currentTarget.naturalWidth, height: event.currentTarget.naturalHeight });
-              }}
-              onClick={(e) => {
-                e.stopPropagation();
-                if (onImageClick) onImageClick(imageUrl, displayName);
               }}
               onError={handleImgError}
             />

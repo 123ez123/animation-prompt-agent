@@ -282,7 +282,7 @@ function StoryboardNode({ data, selected, id }: NodeProps) {
           <Handle
             key={side}
             id={`quick-${side}`}
-            type="source"
+            type={side === "left" ? "target" : "source"}
             position={side === "left" ? Position.Left : Position.Right}
             className="canvas-quick-connect-handle"
             aria-label={`${side === "left" ? "上游" : "下游"}新建节点`}

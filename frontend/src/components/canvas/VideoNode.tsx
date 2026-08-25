@@ -269,7 +269,7 @@ function VideoNode({ data, selected, id }: NodeProps) {
           <Handle
             key={side}
             id={`quick-${side}`}
-            type="source"
+            type={side === "left" ? "target" : "source"}
             position={side === "left" ? Position.Left : Position.Right}
             className="canvas-quick-connect-handle"
             title={`拖动新建${side === "left" ? "上游" : "下游"}节点；点击打开菜单`}

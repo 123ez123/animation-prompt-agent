@@ -2100,7 +2100,7 @@ function InnerCanvas({
         isValidConnection={isValidCanvasConnection}
         onConnectStart={onConnectStart}
         onConnectEnd={onConnectEnd}
-        connectionMode={ConnectionMode.Loose}
+        connectionMode={ConnectionMode.Strict}
         connectionLineComponent={CanvasConnectionLine}
         nodeTypes={nodeTypes}
         edgeTypes={edgeTypes}

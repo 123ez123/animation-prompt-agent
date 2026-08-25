@@ -341,7 +341,7 @@ function StoryboardNode({ data, selected, id }: NodeProps) {
                 : "0 0 8px rgba(112,167,255,0.2)",
             }}
           >
-            {isReady ? "✓" : segmentId.replace(/^.*?(S\d+)$/, "$1")}
+            {isReady ? "✓" : (segmentId.match(/(?:^|[^A-Z])(S\d+)$/)?.[1] || "AI")}
           </span>
           <strong style={{ color: "#c5f955", fontSize: 12, letterSpacing: "0.02em" }}>
             {segmentId}
@@ -513,19 +513,6 @@ function StoryboardNode({ data, selected, id }: NodeProps) {
           </div>
         )}
 
-        {/* Segment ID watermark */}
-        <span
-          style={{
-            position: "absolute",
-            top: 6,
-            right: 8,
-            fontSize: 10,
-            color: "rgba(255,255,255,0.15)",
-            fontWeight: 600,
-          }}
-        >
-          {segmentId}
-        </span>
         {imageUrl && (
           <div className="canvas-media-actions">
             <Tooltip title="放大查看"><button aria-label="放大查看图片" onClick={(event) => { event.stopPropagation(); onImageClick?.(imageUrl, segmentId); }}><FullscreenOutlined /></button></Tooltip>

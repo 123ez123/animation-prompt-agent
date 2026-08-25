@@ -1679,17 +1679,15 @@ html, body, #root {
 .canvas-selection-dock button:hover { color: #e0f2fe; background: rgba(96,165,250,.17); transform: translateY(-1px); }
 .canvas-selection-dock button.canvas-selection-dock-danger:hover { color: #fecaca; background: rgba(248,113,113,.16); }
 
-/* Lightweight generation feedback: one composited glass layer, no canvas-wide filter. */
+/* Generation feedback intentionally stays quiet: the media itself is the
+   primary content, so this is a status overlay rather than another card. */
 .canvas-generation-stage {
   position: absolute;
   inset: 0;
   overflow: hidden;
   display: grid;
   place-items: center;
-  background:
-    radial-gradient(circle at 22% 18%, rgba(96, 165, 250, .22), transparent 42%),
-    radial-gradient(circle at 82% 78%, rgba(167, 139, 250, .2), transparent 45%),
-    #0a0f19;
+  background: linear-gradient(145deg, #101827, #0a0f18);
 }
 
 .canvas-generation-backdrop {
@@ -1698,38 +1696,23 @@ html, body, #root {
   width: calc(100% + 20px);
   height: calc(100% + 20px);
   object-fit: cover;
-  opacity: .38;
-  filter: blur(10px) saturate(.8);
-  transform: scale(1.04);
+  opacity: .16;
+  filter: saturate(.7);
+  transform: scale(1.01);
 }
 
 .canvas-generation-glass {
   position: relative;
-  width: calc(100% - 28px);
-  min-height: 104px;
-  border: 1px solid rgba(255, 255, 255, .2);
-  border-radius: 14px;
-  background: linear-gradient(135deg, rgba(20, 29, 44, .62), rgba(13, 17, 29, .4));
-  box-shadow: 0 12px 34px rgba(0, 0, 0, .28), inset 0 1px rgba(255, 255, 255, .12);
-  backdrop-filter: blur(14px) saturate(1.25);
-  -webkit-backdrop-filter: blur(14px) saturate(1.25);
+  width: auto;
+  min-height: 0;
   display: flex;
   flex-direction: column;
   align-items: center;
   justify-content: center;
-  overflow: hidden;
-  animation: canvas-glass-breathe 2.2s ease-in-out infinite;
+  text-align: center;
 }
 
-.canvas-generation-glass::before {
-  content: "";
-  position: absolute;
-  inset: -70% -35%;
-  background: linear-gradient(105deg, transparent 38%, rgba(255, 255, 255, .2) 50%, transparent 62%);
-  transform: translateX(-55%) rotate(7deg);
-  animation: canvas-glass-sweep 2.4s ease-in-out infinite;
-  pointer-events: none;
-}
+.canvas-generation-glass::before { content: none; }
 
 .canvas-generation-glass-image { color: #f7cf87; }
 .canvas-generation-glass-video { color: #c4b5fd; }
@@ -1737,32 +1720,33 @@ html, body, #root {
 .canvas-generation-orbit {
   position: relative;
   z-index: 1;
-  width: 35px;
-  height: 35px;
+  width: 36px;
+  height: 36px;
   border-radius: 50%;
-  border: 1px solid currentColor;
+  border: 1px solid color-mix(in srgb, currentColor 72%, transparent);
   display: grid;
   place-items: center;
   font-size: 16px;
-  box-shadow: 0 0 22px color-mix(in srgb, currentColor 38%, transparent);
-  animation: canvas-orbit-pulse 1.45s ease-in-out infinite;
+  background: rgba(8, 13, 22, .42);
+  box-shadow: 0 0 14px color-mix(in srgb, currentColor 20%, transparent);
+  animation: canvas-orbit-pulse 1.7s ease-in-out infinite;
 }
 
 .canvas-generation-title {
   position: relative;
   z-index: 1;
-  margin-top: 8px;
+  margin-top: 9px;
   color: currentColor;
   font-size: 11px;
   font-weight: 700;
-  letter-spacing: .02em;
+  letter-spacing: .01em;
 }
 
 .canvas-generation-subtitle {
   position: relative;
   z-index: 1;
   margin-top: 3px;
-  color: rgba(226, 232, 240, .64);
+  color: rgba(203, 213, 225, .64);
   font-size: 9px;
 }
 
@@ -1808,20 +1792,9 @@ html, body, #root {
   background: rgba(91, 70, 160, .74);
 }
 
-@keyframes canvas-glass-sweep {
-  0%, 18% { transform: translateX(-62%) rotate(7deg); opacity: 0; }
-  42% { opacity: 1; }
-  75%, 100% { transform: translateX(62%) rotate(7deg); opacity: 0; }
-}
-
-@keyframes canvas-glass-breathe {
-  0%, 100% { border-color: rgba(255, 255, 255, .15); }
-  50% { border-color: rgba(255, 255, 255, .32); }
-}
-
 @keyframes canvas-orbit-pulse {
-  0%, 100% { transform: scale(.94); opacity: .72; }
-  50% { transform: scale(1.06); opacity: 1; }
+  0%, 100% { transform: scale(.96); opacity: .72; }
+  50% { transform: scale(1.03); opacity: 1; }
 }
 
 @keyframes canvas-node-running {
@@ -1830,8 +1803,6 @@ html, body, #root {
 }
 
 @media (prefers-reduced-motion: reduce) {
-  .canvas-generation-glass,
-  .canvas-generation-glass::before,
   .canvas-generation-orbit { animation: none; }
   .canvas-node--running::after { animation: none; }
 }

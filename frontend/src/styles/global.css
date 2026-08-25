@@ -1590,6 +1590,95 @@ html, body, #root {
   backdrop-filter: blur(8px);
 }
 
+/* Canvas interaction layer — presentation only.  It intentionally sits on
+   top of the existing node data/task system rather than replacing it. */
+.react-flow__node .storyboard-node-card,
+.react-flow__node .video-node-card,
+.react-flow__node .asset-node-card,
+.react-flow__node .export-image-node-card {
+  box-shadow: 0 8px 22px rgba(0, 0, 0, .34), inset 0 1px rgba(255,255,255,.055);
+  transition: box-shadow .16s ease, filter .16s ease, transform .16s ease;
+}
+
+.react-flow__node:hover .storyboard-node-card,
+.react-flow__node:hover .video-node-card,
+.react-flow__node:hover .asset-node-card,
+.react-flow__node:hover .export-image-node-card {
+  transform: translateY(-2px);
+  filter: brightness(1.06);
+  box-shadow: 0 14px 34px rgba(0, 0, 0, .44), 0 0 0 1px rgba(255,255,255,.08), inset 0 1px rgba(255,255,255,.08);
+}
+
+.react-flow__node.selected .storyboard-node-card { box-shadow: 0 0 0 2px rgba(112,167,255,.42), 0 16px 38px rgba(27,83,143,.28) !important; }
+.react-flow__node.selected .video-node-card { box-shadow: 0 0 0 2px rgba(167,139,250,.44), 0 16px 38px rgba(104,71,180,.28) !important; }
+.react-flow__node.selected .asset-node-card { box-shadow: 0 0 0 2px rgba(251,191,36,.38), 0 14px 32px rgba(133,93,22,.22) !important; }
+
+/* Shared state priority: active work and errors remain legible even while a
+   node is selected.  These classes only decorate existing node data. */
+.canvas-node--running { box-shadow: 0 0 0 2px rgba(96, 220, 170, .54), 0 0 22px rgba(74, 222, 128, .22) !important; }
+.canvas-node--running::after {
+  content: "";
+  position: absolute;
+  inset: -3px;
+  border: 2px solid rgba(110, 231, 183, .78);
+  border-radius: inherit;
+  pointer-events: none;
+  animation: canvas-node-running 1.35s ease-in-out infinite;
+}
+.canvas-node--failed { box-shadow: 0 0 0 2px rgba(248, 113, 113, .68), 0 12px 32px rgba(127, 29, 29, .3) !important; }
+.canvas-node--approved:not(.canvas-node--running):not(.canvas-node--failed) { box-shadow: 0 0 0 1px rgba(250, 204, 21, .4), 0 10px 28px rgba(113, 88, 19, .18) !important; }
+
+.react-flow__handle.canvas-quick-connect-handle {
+  opacity: .78;
+  transition: transform .14s ease, opacity .14s ease, box-shadow .14s ease;
+}
+.react-flow__node:hover .react-flow__handle.canvas-quick-connect-handle,
+.react-flow__handle.canvas-quick-connect-handle:hover {
+  opacity: 1;
+  transform: scale(1.42);
+  box-shadow: 0 0 0 4px rgba(255,255,255,.11), 0 0 18px currentColor;
+}
+.react-flow__handle.connecting { opacity: 1; transform: scale(1.42); }
+.react-flow__handle.valid { background: #5eead4 !important; box-shadow: 0 0 0 5px rgba(45,212,191,.18), 0 0 20px rgba(45,212,191,.82) !important; }
+.react-flow__handle.connecting:not(.valid) { background: #fb7185 !important; box-shadow: 0 0 0 5px rgba(251,113,133,.14), 0 0 18px rgba(251,113,133,.65) !important; }
+
+.react-flow__edge.selected path {
+  filter: drop-shadow(0 0 4px rgba(147,197,253,.72));
+}
+.react-flow__edge.selected .react-flow__edge-path {
+  stroke-width: 2.8px;
+}
+
+.canvas-selection-dock {
+  position: absolute;
+  left: 50%;
+  bottom: 62px;
+  z-index: 11;
+  display: flex;
+  align-items: center;
+  gap: 4px;
+  transform: translateX(-50%);
+  padding: 4px 6px;
+  border: 1px solid rgba(100,116,139,.65);
+  border-radius: 9px;
+  background: rgba(12,18,29,.94);
+  box-shadow: 0 8px 24px rgba(0,0,0,.36);
+  backdrop-filter: blur(14px);
+}
+.canvas-selection-dock-label { padding: 0 5px; color: #cbd5e1; font-size: 11px; font-weight: 650; white-space: nowrap; }
+.canvas-selection-dock button {
+  width: 30px;
+  height: 30px;
+  border: 0;
+  border-radius: 6px;
+  color: #aab9ca;
+  background: transparent;
+  cursor: pointer;
+  transition: background .14s ease, color .14s ease, transform .14s ease;
+}
+.canvas-selection-dock button:hover { color: #e0f2fe; background: rgba(96,165,250,.17); transform: translateY(-1px); }
+.canvas-selection-dock button.canvas-selection-dock-danger:hover { color: #fecaca; background: rgba(248,113,113,.16); }
+
 /* Lightweight generation feedback: one composited glass layer, no canvas-wide filter. */
 .canvas-generation-stage {
   position: absolute;
@@ -1735,10 +1824,16 @@ html, body, #root {
   50% { transform: scale(1.06); opacity: 1; }
 }
 
+@keyframes canvas-node-running {
+  0%, 100% { opacity: .45; transform: scale(.995); }
+  50% { opacity: 1; transform: scale(1.008); }
+}
+
 @media (prefers-reduced-motion: reduce) {
   .canvas-generation-glass,
   .canvas-generation-glass::before,
   .canvas-generation-orbit { animation: none; }
+  .canvas-node--running::after { animation: none; }
 }
 
 .canvas-mention-menu {

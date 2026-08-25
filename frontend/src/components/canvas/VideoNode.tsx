@@ -223,8 +223,10 @@ function VideoNode({ data, selected, id }: NodeProps) {
 
   return (
     <div
-      className="video-node-card"
+      className={`video-node-card${isGen ? " canvas-node--running" : status === "failed" ? " canvas-node--failed" : approvedVersionId ? " canvas-node--approved" : ""}`}
       title={resolutionTip}
+      aria-busy={isGen || undefined}
+      aria-invalid={status === "failed" || undefined}
       onMouseEnter={() => setHovered(true)}
       onMouseLeave={() => setHovered(false)}
       style={{

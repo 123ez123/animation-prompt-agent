@@ -24,6 +24,9 @@ function GradientEdge({
   const label = data?.label ? String(data.label) : "";
   const workflowOnly = Boolean(data?.workflowOnly);
   const showLabel = Boolean(label && (selected || highlighted));
+  const disconnect = typeof data?.onDisconnect === "function"
+    ? data.onDisconnect as () => void
+    : () => window.dispatchEvent(new CustomEvent("canvas-edge-disconnect", { detail: { edgeId: id } }));
   const [edgePath, labelX, labelY] = getBezierPath({
     sourceX,
     sourceY,
@@ -48,13 +51,13 @@ function GradientEdge({
         }}
         markerEnd={markerEnd}
       />
-      {showLabel && (
+      {(showLabel || selected) && (
         <EdgeLabelRenderer>
           <div
             style={{
               position: "absolute",
               transform: `translate(-50%, -50%) translate(${labelX}px, ${labelY}px)`,
-              pointerEvents: "none",
+              pointerEvents: selected ? "all" : "none",
               padding: "1px 6px",
               borderRadius: 5,
               border: "1px solid rgba(96,165,250,0.25)",
@@ -67,7 +70,16 @@ function GradientEdge({
               whiteSpace: "nowrap",
             }}
           >
-            {label}
+            {label && <span>{label}</span>}
+            {selected && (
+              <button
+                type="button"
+                aria-label="断开连线"
+                title="断开连线"
+                onClick={(event) => { event.stopPropagation(); disconnect(); }}
+                style={{ marginLeft: label ? 5 : 0, border: 0, borderRadius: 4, width: 16, height: 16, padding: 0, color: "#fecaca", background: "rgba(248,113,113,.16)", cursor: "pointer", lineHeight: 1 }}
+              >×</button>
+            )}
           </div>
         </EdgeLabelRenderer>
       )}

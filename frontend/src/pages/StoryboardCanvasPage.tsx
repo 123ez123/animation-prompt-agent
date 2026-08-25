@@ -33,6 +33,7 @@ import {
   PlayCircleOutlined,
   StepBackwardOutlined,
   StepForwardOutlined,
+  EyeOutlined,
 } from "@ant-design/icons";
 import {
   ReactFlow,
@@ -73,6 +74,7 @@ import {
 import { resolveUrl } from "../api/utils";
 import ExpandableTextArea from "../components/common/ExpandableTextArea";
 import { CANVAS_MODEL_CAPABILITIES, evaluateGenerationSpec, type GenerationOperation } from "../utils/canvasGenerationSpec";
+import { evaluateCanvasConnection } from "../utils/canvasConnectionPolicy";
 import {
   collectInputImages,
   collectInputMedia,
@@ -901,6 +903,7 @@ function InnerCanvas({
   const [isNodeDragging, setIsNodeDragging] = useState(false);
   const [draggingNodeId, setDraggingNodeId] = useState<string | null>(null);
   const [visibleNodeIds, setVisibleNodeIds] = useState<Set<string>>(new Set());
+  const [edgeVisibility, setEdgeVisibility] = useState<"all" | "related">("all");
   const [viewportRevision, setViewportRevision] = useState(0);
   const [playlistOpen, setPlaylistOpen] = useState(false);
   const [playlistIndex, setPlaylistIndex] = useState(0);
@@ -1135,6 +1138,24 @@ function InnerCanvas({
     [setEdges],
   );
 
+  // Selected edges expose an inline × action.  Disconnecting only removes the
+  // canvas relation; PromptDocument references deliberately remain intact.
+  useEffect(() => {
+    const disconnect = (event: Event) => {
+      const edgeId = String((event as CustomEvent<{ edgeId?: string }>).detail?.edgeId || "");
+      if (!edgeId) return;
+      const nextEdges = edges.filter((edge) => edge.id !== edgeId);
+      if (nextEdges.length === edges.length) return;
+      snapshotHistory(nodes, edges);
+      setEdges(nextEdges);
+      onLayoutChange(nodes, nextEdges);
+      if (pid) debouncedSave(pid, nodes, nextEdges, saveTimerRef);
+      message.success("已断开连线；已有 @资产引用仍被保留");
+    };
+    window.addEventListener("canvas-edge-disconnect", disconnect);
+    return () => window.removeEventListener("canvas-edge-disconnect", disconnect);
+  }, [edges, nodes, onLayoutChange, pid, saveTimerRef, setEdges, snapshotHistory]);
+
   // ── Connection handler (create edges between nodes) ──
   // Multi-connect: if multiple source nodes are selected, connect ALL of them to the target.
   const onConnectStart = useCallback((_event: unknown, params: { nodeId?: string | null; handleId?: string | null }) => {
@@ -1142,6 +1163,19 @@ function InnerCanvas({
       ? { nodeId: params.nodeId, handleId: params.handleId || "" }
       : null;
   }, []);
+
+  // React Flow calls this while a wire is hovering a target.  Returning the
+  // policy result lets its built-in valid/invalid connection state communicate
+  // before the user releases the pointer; onConnect remains the final UI gate.
+  const isValidCanvasConnection = useCallback((connection: { source?: string | null; target?: string | null }) => {
+    const source = nodes.find((node) => node.id === connection.source);
+    const target = nodes.find((node) => node.id === connection.target);
+    const direct = evaluateCanvasConnection(source, target, edges, CANVAS_MODEL_CAPABILITIES);
+    if (direct.allowed) return true;
+    // Loose mode can report the physical Handle order instead of the intended
+    // semantic direction.  Accept the inverted form when the policy does.
+    return evaluateCanvasConnection(target, source, edges, CANVAS_MODEL_CAPABILITIES).allowed;
+  }, [nodes, edges]);
 
   const onConnect = useCallback(
     (connection: any) => {
@@ -1175,19 +1209,21 @@ function InnerCanvas({
       const allSourceIds = [draggedSource, ...selectedSources.map((n) => n.id)]
         .filter((id, i, arr) => arr.indexOf(id) === i); // dedup
 
-      // Build edges for each source→target, skipping duplicates
-      const existingEdges = new Set(edges.map((e) => `${e.source}->${e.target}`));
+      // Build edges for each source→target.  The policy is shared by normal
+      // dragging and quick-connect, so invalid links explain themselves before
+      // users reach a generation request.
       const newEdges: Edge[] = [];
+      const rejectedReasons = new Set<string>();
 
       for (const sourceId of allSourceIds) {
-        const key = `${sourceId}->${normalizedTarget}`;
-        if (existingEdges.has(key)) continue;
         const srcNode = nodes.find((n) => n.id === sourceId);
         if (!srcNode) continue;
-        if (!canConnectNodes(srcNode, targetNode)) {
-          message.warning("声音资产只能连接到视频节点");
+        const decision = evaluateCanvasConnection(srcNode, targetNode, [...edges, ...newEdges], CANVAS_MODEL_CAPABILITIES);
+        if (!decision.allowed) {
+          if (decision.reason) rejectedReasons.add(decision.reason);
           continue;
         }
+        const key = `${sourceId}->${normalizedTarget}`;
         const edgeType = inferEdgeType(srcNode, targetNode);
         const marker = getMarkerEnd(edgeType);
         newEdges.push({
@@ -1200,7 +1236,12 @@ function InnerCanvas({
         });
       }
 
-      if (newEdges.length === 0) return;
+      if (newEdges.length === 0) {
+        const reason = [...rejectedReasons][0];
+        if (reason) message.warning(reason);
+        return;
+      }
+      if (rejectedReasons.size > 0) message.warning(`部分连线未建立：${[...rejectedReasons][0]}`);
 
       // 用户主动连到独立构图节点，说明这一次确实要使用上游素材；
       // 将它从“自由生图”切换为“分镜参考图”，避免和自动误连线混淆。
@@ -1641,11 +1682,15 @@ function InnerCanvas({
     if (isNodeDragging && draggingNodeId && edgesWithLabels.length > 160) {
       return edgesWithLabels.filter((edge) => edge.source === draggingNodeId || edge.target === draggingNodeId);
     }
+    const selectedNodeIds = new Set(nodes.filter((node) => node.selected).map((node) => node.id));
+    if (edgeVisibility === "related" && selectedNodeIds.size > 0) {
+      return edgesWithLabels.filter((edge) => selectedNodeIds.has(edge.source) || selectedNodeIds.has(edge.target));
+    }
     const shouldCullEdges = nodes.length >= 120 && nodeDetail !== "full" && visibleNodeIds.size > 0;
     if (!shouldCullEdges) return edgesWithLabels;
     // 只有两端都在当前视图内的边才需要绘制；画布外节点的边会随节点一起被裁剪。
     return edgesWithLabels.filter((edge) => visibleNodeIds.has(edge.source) && visibleNodeIds.has(edge.target));
-  }, [edgesWithLabels, isNodeDragging, draggingNodeId, nodes.length, nodeDetail, visibleNodeIds]);
+  }, [edgesWithLabels, isNodeDragging, draggingNodeId, nodes, edgeVisibility, nodeDetail, visibleNodeIds]);
 
   // React Flow 的节点裁剪完成后，从真实 DOM 读取仍挂载的节点 ID。该同步只在
   // 视图手势结束、缩放等级变化或节点列表变化后执行一次，不在 pointermove 中扫描。
@@ -2006,6 +2051,15 @@ function InnerCanvas({
 
   const selectedNode = useMemo(() => nodes.find((n) => n.selected) || null, [nodes]);
   const selectedData = (selectedNode?.data || {}) as Record<string, any>;
+  const selectedNodeLabel = selectedNode?.type === "storyboardNode"
+    ? "构图节点"
+    : selectedNode?.type === "videoNode"
+      ? "视频节点"
+      : selectedNode?.type === "assetNode"
+        ? "资产节点"
+        : selectedNode?.type === "exportImageNode"
+          ? "结果节点"
+          : "文字节点";
   const selectedImages = useMemo(
     () => (selectedNode ? collectInputImages(selectedNode.id, nodes, edges) : []),
     // 坐标变化不会改变输入参考图，避免拖动时反复遍历节点/连线。
@@ -2036,6 +2090,7 @@ function InnerCanvas({
         onEdgesChange={onEdgesChange}
         onNodesDelete={handleNodesDelete}
         onConnect={onConnect}
+        isValidConnection={isValidCanvasConnection}
         onConnectStart={onConnectStart}
         onConnectEnd={onConnectEnd}
         connectionMode={ConnectionMode.Loose}
@@ -2551,6 +2606,33 @@ function InnerCanvas({
 
       </div>
 
+      {/* Selection dock: canvas-level actions stay consistent across node
+          types, while generation-specific controls remain inside their nodes. */}
+      {selectedNode && !isLocked && (
+        <div
+          className="canvas-selection-dock"
+          role="toolbar"
+          aria-label={`${selectedNodeLabel}操作`}
+        >
+          <span className="canvas-selection-dock-label">{selectedNodeLabel}</span>
+          <Tooltip title="仅显示相关连线">
+            <button aria-label="仅显示相关连线" onClick={() => setEdgeVisibility("related")}><EyeOutlined /></button>
+          </Tooltip>
+          <Tooltip title="定位到此节点">
+            <button aria-label="定位到此节点" onClick={() => fitView({ padding: 0.3, duration: 320, nodes: [selectedNode] })}><AimOutlined /></button>
+          </Tooltip>
+          <Tooltip title="复制节点 Ctrl+C">
+            <button aria-label="复制节点" onClick={handleCopy}><CopyOutlined /></button>
+          </Tooltip>
+          <Tooltip title="原地克隆">
+            <button aria-label="原地克隆节点" onClick={() => { handleCopy(); window.setTimeout(handlePaste, 0); }}><ScissorOutlined /></button>
+          </Tooltip>
+          <Tooltip title="删除节点 Del">
+            <button className="canvas-selection-dock-danger" aria-label="删除节点" onClick={deleteSelectedElements}><DeleteOutlined /></button>
+          </Tooltip>
+        </div>
+      )}
+
       {/* ── Floating toolbar (bottom-center) ── */}
       <div
         style={{
@@ -2739,6 +2821,28 @@ function InnerCanvas({
             }}
           >
             <AimOutlined />
+          </button>
+        </Tooltip>
+
+        {/* Edge focus: reduces visual noise without touching stored edges. */}
+        <Tooltip title={edgeVisibility === "related" ? "显示全部连线" : "仅显示选中节点相关连线"}>
+          <button
+            aria-label={edgeVisibility === "related" ? "显示全部连线" : "仅显示相关连线"}
+            onClick={() => {
+              if (edgeVisibility === "all" && !nodes.some((node) => node.selected)) {
+                message.info("请先选中节点，再查看相关连线");
+                return;
+              }
+              setEdgeVisibility((mode) => mode === "all" ? "related" : "all");
+            }}
+            style={{
+              width: 30, height: 30, borderRadius: 6, border: "none",
+              background: edgeVisibility === "related" ? "rgba(112,167,255,0.14)" : "transparent",
+              color: edgeVisibility === "related" ? "#93c5fd" : "#93a0b2", cursor: "pointer",
+              display: "flex", alignItems: "center", justifyContent: "center", fontSize: 14, transition: "all 0.15s",
+            }}
+          >
+            <EyeOutlined />
           </button>
         </Tooltip>
 

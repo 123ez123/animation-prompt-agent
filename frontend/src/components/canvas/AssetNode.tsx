@@ -50,6 +50,7 @@ function AssetNode({ data, selected, id }: NodeProps) {
 
   return (
     <div
+      className="asset-node-card"
       title={resolutionTip}
       onMouseEnter={() => setHovered(true)}
       onMouseLeave={() => setHovered(false)}

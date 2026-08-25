@@ -222,8 +222,10 @@ function StoryboardNode({ data, selected, id }: NodeProps) {
 
   return (
     <div
-      className="storyboard-node-card"
+      className={`storyboard-node-card${isRendering ? " canvas-node--running" : status === "failed" ? " canvas-node--failed" : approvedVersionId ? " canvas-node--approved" : ""}`}
       title={resolutionTip}
+      aria-busy={isRendering || undefined}
+      aria-invalid={status === "failed" || undefined}
       onMouseEnter={() => setHovered(true)}
       onMouseLeave={() => setHovered(false)}
       style={{

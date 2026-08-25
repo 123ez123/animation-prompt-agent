@@ -58,6 +58,7 @@ function ExportImageNode({ data, selected }: NodeProps) {
 
   return (
     <div
+      className={`export-image-node-card${status === "generating" ? " canvas-node--running" : isFailed ? " canvas-node--failed" : hasImage ? " canvas-node--approved" : ""}`}
       style={{
         width: NODE_W,
         background: selected

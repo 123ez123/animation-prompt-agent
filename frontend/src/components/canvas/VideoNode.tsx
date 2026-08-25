@@ -82,6 +82,7 @@ function VideoNode({ data, selected, id }: NodeProps) {
   const [draftPrompt, setDraftPrompt] = useState(savedPrompt);
   const [draftPromptDocument, setDraftPromptDocument] = useState<PromptDocument>(() => normalizePromptDocument(savedPromptDocument, savedPrompt));
   const [versionOpen, setVersionOpen] = useState(false);
+  const [compareVersionId, setCompareVersionId] = useState<string | null>(null);
   // 视频解码器是画布扩容后最昂贵的资源。默认只画 poster，用户明确播放时
   // 才挂载真实 video；节点离开完整视图时会由父级卸载整个节点内容。
   const [videoPlayerOpen, setVideoPlayerOpen] = useState(false);
@@ -114,6 +115,8 @@ function VideoNode({ data, selected, id }: NodeProps) {
   const compact = canvasDetail !== "full";
   const minimal = canvasDetail === "minimal";
   const videoVersions = versions.filter((item) => item.kind === "video" && item.url);
+  const currentVideoVersion = videoVersions.find((version) => version.id === currentVersionId) || videoVersions[videoVersions.length - 1];
+  const compareVideoVersion = videoVersions.find((version) => version.id === compareVersionId);
   const referenceMedia: InputMedia[] = useMemo(() => {
     if (!promptExpanded && !selected) return [];
     return collectInputMedia(id, getNodes(), getEdges());
@@ -761,6 +764,17 @@ function VideoNode({ data, selected, id }: NodeProps) {
         onCancel={() => setVersionOpen(false)}
       >
         <div style={{ display: "grid", gap: 10, maxHeight: "70vh", overflow: "auto" }}>
+          {currentVideoVersion && compareVideoVersion && currentVideoVersion.id !== compareVideoVersion.id && (
+            <div style={{ display: "grid", gridTemplateColumns: "1fr 1fr", gap: 10, padding: 10, border: "1px solid rgba(167,139,250,.36)", borderRadius: 8, background: "rgba(76,47,122,.16)" }}>
+              {[{ label: "当前版本", version: currentVideoVersion }, { label: "对比版本", version: compareVideoVersion }].map(({ label, version }) => (
+                <div key={version.id} style={{ minWidth: 0 }}>
+                  <div style={{ color: "#ddd6fe", fontSize: 11, fontWeight: 700, marginBottom: 5 }}>{label}</div>
+                  {version.thumbnailUrl ? <img src={version.thumbnailUrl} alt={label} style={{ width: "100%", aspectRatio: "16 / 9", objectFit: "cover", borderRadius: 5 }} /> : <video src={version.url} preload="metadata" muted controls style={{ width: "100%", aspectRatio: "16 / 9", objectFit: "cover", borderRadius: 5 }} />}
+                  <div style={{ color: "#a5b4fc", fontSize: 10, marginTop: 4, overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }}>{version.prompt || "未记录提示词"}</div>
+                </div>
+              ))}
+            </div>
+          )}
           {videoVersions.length === 0 ? (
             <div style={{ color: "#6b7280" }}>还没有生成版本</div>
           ) : (
@@ -799,6 +813,7 @@ function VideoNode({ data, selected, id }: NodeProps) {
                   </div>
                 </div>
                 <Space direction="vertical" size={6}>
+                  <Button size="small" onClick={(e) => { e.stopPropagation(); setCompareVersionId(version.id); }}>比较</Button>
                   <Button
                     size="small"
                     disabled={version.id === currentVersionId}

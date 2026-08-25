@@ -74,6 +74,7 @@ function StoryboardNode({ data, selected, id }: NodeProps) {
   const [draftPrompt, setDraftPrompt] = useState(promptText);
   const [draftPromptDocument, setDraftPromptDocument] = useState<PromptDocument>(() => normalizePromptDocument(savedPromptDocument, promptText));
   const [versionOpen, setVersionOpen] = useState(false);
+  const [compareVersionId, setCompareVersionId] = useState<string | null>(null);
   const [imageSize, setImageSize] = useState<{ width: number; height: number } | null>(null);
   const [mentionMenuOpen, setMentionMenuOpen] = useState(false);
   const [hovered, setHovered] = useState(false);
@@ -219,6 +220,8 @@ function StoryboardNode({ data, selected, id }: NodeProps) {
     operation: connectedImages.length ? "image_to_image" : "text_to_image",
     parameters: { ratio },
   }, CANVAS_MODEL_CAPABILITIES), [connectedImages, ratio]);
+  const currentImageVersion = imageVersions.find((version) => version.id === currentVersionId) || imageVersions[imageVersions.length - 1];
+  const compareImageVersion = imageVersions.find((version) => version.id === compareVersionId);
 
   return (
     <div
@@ -778,6 +781,17 @@ function StoryboardNode({ data, selected, id }: NodeProps) {
         onCancel={() => setVersionOpen(false)}
       >
         <div style={{ display: "grid", gap: 10, maxHeight: "70vh", overflow: "auto" }}>
+          {currentImageVersion && compareImageVersion && currentImageVersion.id !== compareImageVersion.id && (
+            <div style={{ display: "grid", gridTemplateColumns: "1fr 1fr", gap: 10, padding: 10, border: "1px solid rgba(112,167,255,.34)", borderRadius: 8, background: "rgba(30,58,95,.18)" }}>
+              {[{ label: "当前版本", version: currentImageVersion }, { label: "对比版本", version: compareImageVersion }].map(({ label, version }) => (
+                <div key={version.id} style={{ minWidth: 0 }}>
+                  <div style={{ color: "#bfdbfe", fontSize: 11, fontWeight: 700, marginBottom: 5 }}>{label}</div>
+                  <img src={version.url} alt={label} style={{ width: "100%", aspectRatio: "16 / 9", objectFit: "cover", borderRadius: 5 }} />
+                  <div style={{ color: "#94a3b8", fontSize: 10, marginTop: 4, overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }}>{version.prompt || "未记录提示词"}</div>
+                </div>
+              ))}
+            </div>
+          )}
           {imageVersions.length === 0 ? (
             <div style={{ color: "#6b7280" }}>还没有生成版本</div>
           ) : (
@@ -811,6 +825,7 @@ function StoryboardNode({ data, selected, id }: NodeProps) {
                   </div>
                 </div>
 	                <Space direction="vertical" size={6}>
+	                  <Button size="small" onClick={(e) => { e.stopPropagation(); setCompareVersionId(version.id); }}>比较</Button>
 	                  <Button
 	                    size="small"
 	                    disabled={version.id === currentVersionId}

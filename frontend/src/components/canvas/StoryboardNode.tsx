@@ -222,6 +222,9 @@ function StoryboardNode({ data, selected, id }: NodeProps) {
   }, CANVAS_MODEL_CAPABILITIES), [connectedImages, ratio]);
   const currentImageVersion = imageVersions.find((version) => version.id === currentVersionId) || imageVersions[imageVersions.length - 1];
   const compareImageVersion = imageVersions.find((version) => version.id === compareVersionId);
+  // A fresh node has no media to inspect.  Its primary surface should be the
+  // prompt input and generate action, not an empty image placeholder.
+  const isEmptyDraft = !imageUrl && !isRendering;
 
   return (
     <div
@@ -450,6 +453,45 @@ function StoryboardNode({ data, selected, id }: NodeProps) {
               <span style={{ fontSize: 10, color: "#f4a54d" }}>图片加载失败</span>
             </div>
           </>
+        ) : selected && !compact ? (
+          <div className="canvas-empty-prompt" onClick={(event) => event.stopPropagation()} onMouseDown={(event) => event.stopPropagation()}>
+            <div className="canvas-empty-prompt-title"><PictureOutlined /> 新构图</div>
+            <textarea
+              ref={textareaRef}
+              aria-label="新构图提示词"
+              autoFocus
+              value={draftPrompt}
+              onFocus={() => setEditingPrompt(true)}
+              onChange={(event) => {
+                const next = event.target.value;
+                setDraftPrompt(next);
+                setDraftPromptDocument((document) => ({ ...document, text: next }));
+                const cursor = event.target.selectionStart ?? next.length;
+                setMentionMenuOpen(/@[^\s@]*$/.test(next.slice(0, cursor)));
+              }}
+              onBlur={() => {
+                if (draftPrompt !== promptText && draftPrompt.trim()) firePromptChange(draftPrompt);
+                setEditingPrompt(false);
+              }}
+              onKeyDown={(event) => {
+                if (event.key === "Escape") {
+                  setDraftPrompt(promptText);
+                  setEditingPrompt(false);
+                }
+              }}
+              placeholder="描述想生成的画面；输入 @ 可引用资产"
+            />
+            {mentionMenuOpen && pickerImages.length > 0 && (
+              <div className="canvas-mention-menu">
+                {pickerImages.map((img) => (
+                  <button key={img.nodeId} onPointerDown={(event) => { event.preventDefault(); event.stopPropagation(); insertMentionAtCursor(img); }}>
+                    <span>{img.connected ? "已连接" : "当前画布"}</span>{img.name || img.nodeId}
+                  </button>
+                ))}
+              </div>
+            )}
+            <div className="canvas-empty-prompt-hint">先写提示词，再选择模型并生成</div>
+          </div>
         ) : (
           <div style={{ textAlign: "center", padding: 16 }}>
             <PictureOutlined style={{ fontSize: 32, color: "#303947" }} />
@@ -493,7 +535,7 @@ function StoryboardNode({ data, selected, id }: NodeProps) {
       </div>
 
       {/* ── Prompt preview / editor ── */}
-      {selected && !compact && <div
+      {selected && !compact && !isEmptyDraft && <div
         style={{
           position: "relative",
           zIndex: 1,

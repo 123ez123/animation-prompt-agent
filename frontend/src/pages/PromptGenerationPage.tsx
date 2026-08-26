@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useRef, useState } from "react";
-import { useParams } from "react-router-dom";
+import { useNavigate, useParams } from "react-router-dom";
 import {
   Typography,
   Card,
@@ -15,7 +15,7 @@ import {
   Select,
   Popconfirm,
 } from "antd";
-import { RobotOutlined, CopyOutlined, CheckCircleOutlined, DeleteOutlined, LoadingOutlined, FormOutlined, ReloadOutlined, StopOutlined } from "@ant-design/icons";
+import { RobotOutlined, CopyOutlined, CheckCircleOutlined, DeleteOutlined, LoadingOutlined, FormOutlined, ReloadOutlined, StopOutlined, PictureOutlined } from "@ant-design/icons";
 import {
   getProject,
   getDocument,
@@ -60,6 +60,7 @@ function normalizeGenerationSpec(prompt: string): string {
 
 export default function PromptGenerationPage() {
   const { pid } = useParams<{ pid: string }>();
+  const navigate = useNavigate();
   const { message } = App.useApp();
   const [project, setProject] = useState<any>(null);
   const [prompts, setPrompts] = useState<PromptItem[]>([]);
@@ -354,6 +355,9 @@ export default function PromptGenerationPage() {
               danger={isDirty}
             >
               {saving ? "保存中…" : isDirty ? "立即保存 *" : "已保存"}
+            </Button>
+            <Button icon={<PictureOutlined />} disabled={jobRunning} onClick={() => navigate(`/projects/${pid}/continuous-storyboard`)}>
+              连续分镜
             </Button>
           </Space>
         }

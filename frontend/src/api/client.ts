@@ -367,6 +367,80 @@ export const renderVideo = (
     ...options,
   }).then((r) => r.data);
 
+// ── 连续多宫格分镜 ──
+export type ContinuousStoryboardMode = "bw" | "color";
+export interface ContinuousStoryboardPanel {
+  panel_id: string;
+  order: number;
+  performance: boolean;
+  bridge_type: "none" | "in" | "out" | "in_out" | string;
+  shot_type: string;
+  camera_angle: string;
+  camera_motion: string;
+  duration_sec: number;
+  narrative_beat: string;
+  status?: string;
+  render_versions?: Record<string, Array<Record<string, any>>>;
+  approved_version?: Record<string, string>;
+  qa?: Record<string, any>;
+  [key: string]: any;
+}
+export interface ContinuousStoryboardGroup {
+  group_id: string;
+  order: number;
+  title: string;
+  density_mode: string;
+  layout: string;
+  panel_capacity: number;
+  performance_panel_count: number;
+  status: string;
+  panels: ContinuousStoryboardPanel[];
+  sheet_versions?: Array<Record<string, any>>;
+  video_prompt_versions?: Array<Record<string, any>>;
+  current_sheet_version?: Record<string, string>;
+  current_video_prompt_version?: Record<string, string>;
+  [key: string]: any;
+}
+export interface ContinuousStoryboardState {
+  planning_status: string;
+  active_render_mode: ContinuousStoryboardMode;
+  default_provider: string;
+  groups: ContinuousStoryboardGroup[];
+  character_scale_specs: Array<Record<string, any>>;
+  scene_continuity_specs: Array<Record<string, any>>;
+  source_stale?: boolean;
+  source_stale_reason?: string;
+  [key: string]: any;
+}
+export const getContinuousStoryboard = (pid: string) =>
+  api.get(`/projects/${pid}/continuous-storyboard`).then((r) => r.data as Promise<{ data: ContinuousStoryboardState; version: number }>);
+export const createContinuousStoryboardPlan = (pid: string) =>
+  api.post(`/projects/${pid}/continuous-storyboard/plan`).then((r) => r.data as Promise<{ data: ContinuousStoryboardState; version: number }>);
+export const compileContinuousStoryboardImagePrompts = (pid: string) =>
+  api.post(`/projects/${pid}/continuous-storyboard/compile-image-prompts`).then((r) => r.data as Promise<{ job_id: string; total: number }>);
+export const saveContinuousStoryboardPlan = (pid: string, data: ContinuousStoryboardState, version: number) =>
+  api.put(`/projects/${pid}/continuous-storyboard/plan`, { data, version }).then((r) => r.data as Promise<{ ok: boolean; version: number }>);
+export const confirmContinuousStoryboardPlan = (pid: string) =>
+  api.post(`/projects/${pid}/continuous-storyboard/plan/confirm`).then((r) => r.data as Promise<{ ok: boolean; version: number }>);
+export const renderContinuousStoryboardGroup = (pid: string, groupId: string, mode: ContinuousStoryboardMode, provider = "default") =>
+  api.post(`/projects/${pid}/continuous-storyboard/groups/${encodeURIComponent(groupId)}/render`, { mode, provider }).then((r) => r.data as Promise<{ job_id: string }>);
+export const previewContinuousStoryboardImagePrompt = (pid: string, groupId: string, mode: ContinuousStoryboardMode) =>
+  api.get(`/projects/${pid}/continuous-storyboard/groups/${encodeURIComponent(groupId)}/image-prompt`, { params: { mode } }).then((r) => r.data as Promise<{ prompt: string; reference_tags: string[]; layout: string; panel_capacity: number }>);
+export const renderContinuousStoryboardPanel = (pid: string, panelId: string, mode: ContinuousStoryboardMode, provider = "default") =>
+  api.post(`/projects/${pid}/continuous-storyboard/panels/${encodeURIComponent(panelId)}/render`, { mode, provider }).then((r) => r.data as Promise<{ job_id: string }>);
+export const batchRenderContinuousStoryboard = (pid: string, mode: ContinuousStoryboardMode, provider = "default", groupIds?: string[]) =>
+  api.post(`/projects/${pid}/continuous-storyboard/batch-render`, { mode, provider, group_ids: groupIds }).then((r) => r.data as Promise<{ job_id: string; total: number }>);
+export const approveContinuousStoryboardPanel = (pid: string, panelId: string, mode: ContinuousStoryboardMode, versionId?: string) =>
+  api.post(`/projects/${pid}/continuous-storyboard/panels/${encodeURIComponent(panelId)}/approve`, { mode, version_id: versionId }).then((r) => r.data);
+export const composeContinuousStoryboardSheet = (pid: string, groupId: string, mode: ContinuousStoryboardMode) =>
+  api.post(`/projects/${pid}/continuous-storyboard/groups/${encodeURIComponent(groupId)}/compose-sheet`, { mode }).then((r) => r.data);
+export const compileContinuousStoryboardVideoPrompt = (pid: string, groupId: string, mode: ContinuousStoryboardMode) =>
+  api.post(`/projects/${pid}/continuous-storyboard/groups/${encodeURIComponent(groupId)}/compile-video-prompt`, { mode }).then((r) => r.data);
+export const exportContinuousStoryboardGroup = (pid: string, groupId: string, mode: ContinuousStoryboardMode) =>
+  api.get(`/projects/${pid}/continuous-storyboard/groups/${encodeURIComponent(groupId)}/export`, { params: { mode }, responseType: "blob" }).then((r) => r.data as Blob);
+export const exportContinuousStoryboardEpisode = (pid: string, mode: ContinuousStoryboardMode) =>
+  api.get(`/projects/${pid}/continuous-storyboard/export`, { params: { mode }, responseType: "blob" }).then((r) => r.data as Blob);
+
 export const previewVideoManifest = (
   pid: string,
   nodeId: string,

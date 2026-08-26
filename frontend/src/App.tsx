@@ -12,6 +12,7 @@ const GlobalVisualDirectionPage = lazy(() => import("./pages/GlobalVisualDirecti
 const AssetManagementPage = lazy(() => import("./pages/AssetManagementPage"));
 const ArtDirectionPage = lazy(() => import("./pages/ArtDirectionPage"));
 const PromptGenerationPage = lazy(() => import("./pages/PromptGenerationPage"));
+const ContinuousStoryboardPage = lazy(() => import("./pages/ContinuousStoryboardPage"));
 const StoryboardCanvasPage = lazy(() => import("./pages/StoryboardCanvasPage"));
 const MusicGenerationPage = lazy(() => import("./pages/MusicGenerationPage"));
 const SkillEditorPage = lazy(() => import("./pages/SkillEditorPage"));
@@ -34,6 +35,7 @@ export default function App() {
             <Route path="/projects/:pid/assets" element={<AssetManagementPage />} />
             <Route path="/projects/:pid/art-direction" element={<ArtDirectionPage />} />
             <Route path="/projects/:pid/prompts" element={<PromptGenerationPage />} />
+            <Route path="/projects/:pid/continuous-storyboard" element={<ContinuousStoryboardPage />} />
             <Route path="/projects/:pid/storyboard" element={<StoryboardCanvasPage />} />
             <Route path="/projects/:pid/music" element={<MusicGenerationPage />} />
             <Route path="/skill-editor" element={<SkillEditorPage />} />

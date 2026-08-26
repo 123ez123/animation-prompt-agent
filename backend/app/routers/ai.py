@@ -35,7 +35,7 @@ from ..services.auth import current_user, can_access_project
 from ..services.project_context import get_project_visual_style
 from ..services.provenance import stable_fingerprint
 from ..services.job_recovery import get_resume_data, set_resume_data
-from ..services.character_scale import canonical_height_m, character_scale_entries, scale_contract_text
+from ..services.character_scale import canonical_height_m, character_scale_entries, normalize_height_m, scale_contract_text
 
 logger = logging.getLogger(__name__)
 
@@ -298,6 +298,125 @@ def _repair_analysis_asset_schema(result: dict) -> None:
         asset.setdefault("path", "")
 
 
+_TRANSFORMATION_STATE_RE = re.compile(
+    r"变身|变形|巨大化|巨化|缩小|微缩|迷你形态|兽形|机甲形态|神将形态|完全体|终极形态|合体|解体|展开为|切换为.{0,8}形态"
+)
+_EXPLICIT_SCALE_CHANGE_RE = re.compile(r"变大|增大|长高|膨胀|巨大|缩小|微缩|迷你|体型.{0,6}(?:变化|改变)|尺寸.{0,6}(?:变化|改变)")
+_EXPLICIT_SAME_SCALE_RE = re.compile(r"尺寸不变|身高不变|体量不变|等比例变身|保持原(?:有)?身高|不改变身高")
+
+
+def _scale_evidence_sentence(text: str, match: re.Match[str] | None = None) -> str:
+    compact = re.sub(r"\s+", " ", str(text or "")).strip()
+    if not compact:
+        return ""
+    if match:
+        start = max(0, match.start() - 45)
+        end = min(len(compact), match.end() + 45)
+        return compact[start:end].strip(" ，。；;：:")
+    for sentence in re.split(r"[。！？!?；;\n]", compact):
+        if _TRANSFORMATION_STATE_RE.search(sentence) or _EXPLICIT_SCALE_CHANGE_RE.search(sentence):
+            return sentence.strip()[:140]
+    return compact[:140]
+
+
+def _explicit_transformation_height(text: str) -> tuple[float | None, str, str]:
+    """Read only explicit size statements; never treat travel distance as height."""
+    patterns = [
+        re.compile(r"(?:身高|高度|高达|高约|变高到|长到|增大到|放大到|变为|变成|达到)\s*(\d+(?:\.\d+)?)\s*(?:米|m)(?:高|的高度)?", re.I),
+        re.compile(r"(\d+(?:\.\d+)?)\s*(?:米|m)\s*(?:高|身高|高度)", re.I),
+    ]
+    for pattern in patterns:
+        match = pattern.search(text)
+        if match:
+            height = normalize_height_m(match.group(1))
+            if height is not None:
+                return height, _scale_evidence_sentence(text, match), "high"
+    floor_pattern = re.compile(r"(?:高达|约有|相当于|等于|约等于|足有)\s*(\d+(?:\.\d+)?)\s*层(?:楼|建筑)?(?:高|的高度)?")
+    match = floor_pattern.search(text)
+    if match:
+        floors = float(match.group(1))
+        height = normalize_height_m(floors * 3)
+        if height is not None:
+            return height, _scale_evidence_sentence(text, match) + "（按每层约3m换算）", "medium"
+    return None, "", ""
+
+
+def _classify_analysis_state_scales(parsed: dict) -> None:
+    """Classify only real character states and mark uncertain transformation scale.
+
+    Script analysis may identify a visual form without proving its height.  Such a
+    form is deliberately marked ``unknown`` so the asset page asks for confirmation
+    instead of silently inheriting or hallucinating a number.
+    """
+    assets = parsed.get("assets", [])
+    segments = parsed.get("segments", [])
+    for asset in assets:
+        if asset.get("type") != "character" or not asset.get("base_asset_id"):
+            continue
+        asset_id = str(asset.get("id") or "")
+        base_id = str(asset.get("base_asset_id") or "")
+        context_parts = [
+            str(asset.get("name") or ""), str(asset.get("state_name") or ""),
+            str(asset.get("state_changes") or ""), str(asset.get("notes") or ""),
+            str(asset.get("scale_evidence") or ""),
+        ]
+        asset_context = "\n".join(part for part in context_parts if part)
+        preliminary_transformation = (
+            str(asset.get("state_kind") or "").strip().lower() == "transformation"
+            or str(asset.get("scale_mode") or "").strip().lower() in {"override", "unknown"}
+            or bool(_TRANSFORMATION_STATE_RE.search(asset_context))
+        )
+        for segment in segments:
+            ids = {str(value) for value in segment.get("asset_ids", [])}
+            if asset_id in ids or (
+                preliminary_transformation and base_id in ids
+                and _TRANSFORMATION_STATE_RE.search(str(segment.get("original_script_text") or ""))
+            ):
+                context_parts.append(str(segment.get("original_script_text") or ""))
+        context = "\n".join(part for part in context_parts if part)
+
+        declared_kind = str(asset.get("state_kind") or "").strip().lower()
+        declared_mode = str(asset.get("scale_mode") or "").strip().lower()
+        transformation = (
+            declared_kind == "transformation"
+            or declared_mode in {"override", "unknown"}
+            or bool(_TRANSFORMATION_STATE_RE.search(context))
+        )
+        if not transformation:
+            asset["state_kind"] = "appearance"
+            asset["scale_mode"] = "inherit"
+            asset["scale_confidence"] = str(asset.get("scale_confidence") or "high")
+            asset["scale_requires_confirmation"] = False
+            continue
+
+        asset["state_kind"] = "transformation"
+        explicit_height = normalize_height_m(asset.get("canonical_height_m"))
+        evidence = str(asset.get("scale_evidence") or "").strip()
+        confidence = str(asset.get("scale_confidence") or "").strip().lower()
+        if explicit_height is None:
+            explicit_height, extracted_evidence, extracted_confidence = _explicit_transformation_height(context)
+            evidence = evidence or extracted_evidence
+            confidence = confidence or extracted_confidence
+
+        if _EXPLICIT_SAME_SCALE_RE.search(context) and explicit_height is None:
+            mode = "inherit"
+            confidence = confidence or "high"
+        elif explicit_height is not None:
+            mode = "override"
+            asset["canonical_height_m"] = explicit_height
+            confidence = confidence or "high"
+        else:
+            # A named transformation is a real visual state, but it does not prove
+            # a size change or a usable number. Keep it pending for human review.
+            mode = "unknown"
+            confidence = confidence or ("medium" if _EXPLICIT_SCALE_CHANGE_RE.search(context) else "low")
+
+        asset["scale_mode"] = mode
+        asset["scale_evidence"] = evidence or _scale_evidence_sentence(context)
+        asset["scale_confidence"] = confidence
+        asset["scale_requires_confirmation"] = mode == "unknown" or not bool(asset.get("height_confirmed"))
+
+
 def _repair_analysis_variant_lineage(assets: list[dict]) -> None:
     """Re-parent explicit transformations to their direct source state.
 
@@ -464,6 +583,8 @@ def _prior_analysis_asset_registry(results: list[dict], limit: int = 7000) -> st
             rows.append(
                 f"- {asset.get('id', '')}｜{asset.get('type', '')}｜{asset.get('name', '')}｜"
                 f"base={asset.get('base_asset_id', '')}｜state={asset.get('state_name', '')}｜"
+                f"state_kind={asset.get('state_kind', '')}｜scale_mode={asset.get('scale_mode', '')}｜"
+                f"height_m={asset.get('canonical_height_m', '')}｜scale_evidence={asset.get('scale_evidence', '')}｜"
                 f"voice_of={asset.get('character_asset_id', '')}"
             )
     return "\n".join(rows)[:limit]
@@ -671,6 +792,9 @@ def _video_prompt_provenance(
             "status": asset.get("status", ""),
             "canonical_height_m": canonical_height_m(asset, asset_map),
             "height_measurement_note": asset.get("height_measurement_note", ""),
+            "state_kind": asset.get("state_kind", ""),
+            "scale_mode": asset.get("scale_mode", ""),
+            "scale_evidence": asset.get("scale_evidence", ""),
         })
     anchor = art_anchors.get(str(segment.get("scene") or ""), {})
     return {
@@ -685,6 +809,7 @@ def _video_prompt_provenance(
             "director_description": segment.get("director_description", ""),
             "director_fields": segment.get("director_fields", {}),
             "duration": segment.get("duration"),
+            "state_transitions": segment.get("state_transitions", []),
         }),
     }
 
@@ -831,8 +956,9 @@ def _ensure_context_state_assets(parsed: dict) -> None:
     asset_map = {str(a.get("id", "")): a for a in assets}
 
     state_rules = [
-        ("hospital", re.compile(r"病号服|住院服|病房|住院|医院|病床|手术"), "病号服状态", "换成病号服/住院服，保留同一身份、脸型、体型比例和核心辨识特征"),
-        ("swim", re.compile(r"泳衣|泳装|泳池|游泳|海边下水|潜水|湿身"), "泳池训练状态", "换成保守运动训练服或下水训练服，加入湿发、衣物水痕和发梢水滴，保留同一身份、脸型和体型比例；不要强调皮肤和身体曲线"),
+        ("hospital", re.compile(r"病号服|住院服|病房|住院|医院|病床|手术"), "病号服状态", "换成病号服/住院服，保留同一身份、脸型、体型比例和核心辨识特征", "appearance", "inherit"),
+        ("swim", re.compile(r"泳衣|泳装|泳池|游泳|海边下水|潜水|湿身"), "泳池训练状态", "换成保守运动训练服或下水训练服，加入湿发、衣物水痕和发梢水滴，保留同一身份、脸型和体型比例；不要强调皮肤和身体曲线", "appearance", "inherit"),
+        ("transformed", _TRANSFORMATION_STATE_RE, "变身后形态", "按剧本建立变身后的可见轮廓、结构与装备状态；身份核心锚点保持一致，体量必须根据剧本证据单独确认", "transformation", "unknown"),
     ]
 
     existing = {
@@ -850,10 +976,20 @@ def _ensure_context_state_assets(parsed: dict) -> None:
                 continue
             if str(base.get("name", "")) and str(base.get("name", "")) not in text:
                 continue
-            for suffix, trigger, state_name, changes in state_rules:
-                if not trigger.search(text):
+            for suffix, trigger, state_name, changes, state_kind, scale_mode in state_rules:
+                trigger_match = trigger.search(text)
+                if not trigger_match:
                     continue
+                if state_kind == "transformation":
+                    # A transformation word in a multi-character segment belongs
+                    # only to the named subject in the same punctuation clause.
+                    clause_start = max(text.rfind(mark, 0, trigger_match.start()) for mark in ("，", "。", "；", "！", "？", "\n")) + 1
+                    clause_ends = [text.find(mark, trigger_match.end()) for mark in ("，", "。", "；", "！", "？", "\n")]
+                    clause_end = min((value for value in clause_ends if value >= 0), default=len(text))
+                    if str(base.get("name") or "") not in text[clause_start:clause_end]:
+                        continue
                 state_id = f"{base_id}_{suffix}"
+                resolved_state_id = state_id
                 if state_id not in asset_map and (base_id, state_name) not in existing:
                     state_asset = {
                         "id": state_id,
@@ -864,6 +1000,11 @@ def _ensure_context_state_assets(parsed: dict) -> None:
                         "base_asset_id": base_id,
                         "state_name": state_name,
                         "state_changes": changes,
+                        "state_kind": state_kind,
+                        "scale_mode": scale_mode,
+                        "scale_evidence": _scale_evidence_sentence(text) if state_kind == "transformation" else "",
+                        "scale_confidence": "low" if state_kind == "transformation" else "high",
+                        "scale_requires_confirmation": state_kind == "transformation",
                         "status": "",
                         "path": "",
                         "original_filename": "",
@@ -871,8 +1012,26 @@ def _ensure_context_state_assets(parsed: dict) -> None:
                     assets.append(state_asset)
                     asset_map[state_id] = state_asset
                     existing.add((base_id, state_name))
-                if state_id in asset_map:
-                    rewritten = [state_id if aid == base_id else aid for aid in rewritten]
+                elif state_id not in asset_map:
+                    resolved_state_id = next((
+                        str(item.get("id") or "") for item in assets
+                        if str(item.get("base_asset_id") or "") == base_id
+                        and str(item.get("state_name") or "") == state_name
+                    ), "")
+                if resolved_state_id in asset_map:
+                    if state_kind == "transformation":
+                        if resolved_state_id not in rewritten:
+                            rewritten.append(resolved_state_id)
+                        transitions = seg.setdefault("state_transitions", [])
+                        if not any(str(item.get("to_asset_id") or "") == resolved_state_id for item in transitions if isinstance(item, dict)):
+                            transitions.append({
+                                "from_asset_id": base_id,
+                                "to_asset_id": resolved_state_id,
+                                "trigger": _scale_evidence_sentence(text),
+                                "timing": "按剧本动作落点，待视频提示词细化",
+                            })
+                    else:
+                        rewritten = [resolved_state_id if aid == base_id else aid for aid in rewritten]
         seg["asset_ids"] = list(dict.fromkeys(rewritten))
 
 
@@ -892,13 +1051,18 @@ def _normalize_segment_state_asset_refs(assets: list[dict], segments: list[dict]
     for segment in segments:
         ids = list(dict.fromkeys(str(value) for value in segment.get("asset_ids", []) if str(value)))
         referenced = set(ids)
+        preserved_transition_pairs = {
+            (str(item.get("from_asset_id") or ""), str(item.get("to_asset_id") or ""))
+            for item in segment.get("state_transitions", []) or []
+            if isinstance(item, dict)
+        }
         inherited_ancestors: set[str] = set()
         for asset_id in ids:
             cursor = parent_by_id.get(asset_id, "")
             visited = {asset_id}
             while cursor and cursor not in visited:
                 visited.add(cursor)
-                if cursor in referenced:
+                if cursor in referenced and (cursor, asset_id) not in preserved_transition_pairs:
                     inherited_ancestors.add(cursor)
                 cursor = parent_by_id.get(cursor, "")
         segment["asset_ids"] = [asset_id for asset_id in ids if asset_id not in inherited_ancestors]
@@ -1124,6 +1288,12 @@ def _build_batch_multimodal_prompt(
         height_m = canonical_height_m(a, asset_map)
         if a.get("type") == "character" and height_m is not None:
             line += f"；标准站立高度={height_m:g}m"
+        if a.get("type") == "character" and a.get("state_kind") == "transformation":
+            line += f"；形态体量模式={a.get('scale_mode') or 'unknown'}"
+            if a.get("scale_evidence"):
+                line += f"；体量证据={_safe_visual_asset_text(a.get('scale_evidence'))}"
+            if a.get("scale_mode") == "unknown" or a.get("scale_requires_confirmation"):
+                line += "；体量待人工确认，AI预填值仅供审核，确认前禁止作为生成事实或继承母体高度"
         if a.get("state_changes"):
             line += f"；状态变化={_safe_visual_asset_text(a.get('state_changes'))}"
         if a.get("type") == "sound" and a.get("voice_profile"):
@@ -1171,6 +1341,7 @@ def _build_batch_multimodal_prompt(
 戏剧目标：{seg.get('beat_goal', '')}
 时长：{seg.get('duration', '?')}s
 关联资产：{asset_refs}
+形态切换：{json.dumps(seg.get('state_transitions') or [], ensure_ascii=False)}
 {prev_text}
 {next_text}"""
         segment_blocks.append(block)
@@ -1266,6 +1437,7 @@ def _build_batch_multimodal_prompt(
 - 已提供“全局角色体量设定”时，最终提示词必须原样保留每个角色的米制标准高度、身体落点参照和同框比例，并明确景别/透视不得改变真实体量；禁止根据图片画面占比重新猜测身高
 - 每段必须增加“体量参照物”区块：先观察本段真正上传的场景/道具参考图，选择图中确实可见的门框、工作台、车辆、楼层或家具作为第三尺度证据，写成“角色A头顶约到角色B膝盖”“角色C约等于图中两扇门叠高/约5层楼高（15m）”；严禁引用图中不存在的物体
 - 如果真实比例导致原动作够不到工作台、门把手或另一角色，必须保持剧情目的并重新设计合理调度，例如让大角色俯身递到地面附近；禁止发明踏板、梯子或垫脚物，也禁止缩放角色迁就动作
+- 分段存在“形态切换”时，必须按 state_transitions 明确写出变身前资产、变身后资产和发生时段；切换前后分别使用各自已确认高度，禁止把两个形态混成同一尺寸。体量模式为 unknown 时不得猜测具体高度，应明确标记体量尚未确认
 - 三人以上、多人同房间、正反打、桌边对坐、门窗/桌椅/杯子等位置关系必须包含“GEO 空间图”区块，写清画面左/右、门/窗/桌/椅地标、角色坐站位置、朝向、距离和道具移动路径
 - 同一物理房间的连续分段必须重复或明确更新 GEO 空间图，禁止只写“延续上一段”
 - 输出设置不得臆造界面没有提供的帧率、分辨率或编码参数；未提供时只写“使用平台当前设置/最高可用原生分辨率”，不要写 24fps、25fps、30fps 等具体帧率
@@ -1354,6 +1526,12 @@ def _build_single_multimodal_prompt(
         height_m = canonical_height_m(a, asset_map)
         if a.get("type") == "character" and height_m is not None:
             line += f"；标准站立高度={height_m:g}m"
+        if a.get("type") == "character" and a.get("state_kind") == "transformation":
+            line += f"；形态体量模式={a.get('scale_mode') or 'unknown'}"
+            if a.get("scale_evidence"):
+                line += f"；体量证据={_safe_visual_asset_text(a.get('scale_evidence'))}"
+            if a.get("scale_mode") == "unknown" or a.get("scale_requires_confirmation"):
+                line += "；体量待人工确认，AI预填值仅供审核，确认前禁止作为生成事实或继承母体高度"
         if a.get("state_changes"):
             line += f"；状态变化={_safe_visual_asset_text(a.get('state_changes'))}"
         if a.get("type") == "sound" and a.get("voice_profile"):
@@ -1380,6 +1558,7 @@ def _build_single_multimodal_prompt(
 原文：{seg.get('original_script_text', '')}
 导演阐述：{seg.get('director_description', '')}
 戏剧目标：{seg.get('beat_goal', '')}
+形态切换：{json.dumps(seg.get('state_transitions') or [], ensure_ascii=False)}
 {prev_text}
 {next_text}
 
@@ -1439,6 +1618,7 @@ def _build_single_multimodal_prompt(
 - 已提供“全局角色体量设定”时，最终提示词必须原样保留每个角色的米制标准高度、身体落点参照和同框比例，并明确景别/透视不得改变真实体量；禁止根据图片画面占比重新猜测身高
 - 必须增加“体量参照物”区块：先观察真正上传的场景/道具参考图，选择图中确实可见的门框、工作台、车辆、楼层或家具作为第三尺度证据，写清角色与该物体的具体高度关系；严禁引用图中不存在的物体
 - 如果真实比例导致动作够不到工作台、门把手或另一角色，必须保持剧情目的并重新设计合理调度；禁止发明踏板、梯子或垫脚物，也禁止缩放角色迁就动作
+- 当前分段存在“形态切换”时，必须按 state_transitions 明确写出变身前资产、变身后资产和发生时段；切换前后分别使用各自已确认高度，禁止混成同一尺寸。体量模式为 unknown 时不得猜测具体高度
 - 三人以上、多人同房间、正反打、桌边对坐、门窗/桌椅/杯子等位置关系必须包含“GEO 空间图”区块，写清画面左/右、门/窗/桌/椅地标、角色坐站位置、朝向、距离和道具移动路径
 - 同一物理房间的连续分段必须重复或明确更新 GEO 空间图，禁止只写“延续上一段”
 - 输出设置不得臆造界面没有提供的帧率、分辨率或编码参数；未提供时只写“使用平台当前设置/最高可用原生分辨率”，不要写 24fps、25fps、30fps 等具体帧率
@@ -1476,6 +1656,88 @@ def _messages_without_images(messages: list[dict[str, Any]]) -> list[dict[str, A
                 text_parts.append("（参考图因多模态服务不可用未能读取；请使用上方资产名称、notes 和空间规则锁定。）")
         stripped.append({"role": msg.get("role", "user"), "content": "\n".join(text_parts)})
     return stripped
+
+
+def _build_video_prompt_feedback_messages(
+    messages: list[dict[str, Any]],
+    *,
+    segment_id: str,
+    current_prompt: str,
+    feedback: str,
+) -> list[dict[str, Any]]:
+    """Turn a normal single-segment multimodal request into a scoped edit request."""
+    edited = [dict(message) for message in messages]
+    base_system = str(edited[0].get("content") or "") if edited else ""
+    edit_system = f"""{base_system}
+
+当前任务不是从零生成，而是按客户意见定向修改一条已经存在的视频提示词。
+只允许修改客户明确点名的摄影、景别、机位、运镜、调度、表演或节奏表达。
+必须保留剧本事件、原文对白、人物关系、场景、既定总时长、角色形态与体量、全部 @imageN / @AudioN / @资产引用及音色绑定。
+只输出修改后的完整提示词，不输出差异说明、分析或解释。"""
+    edit_instruction = f"""
+
+## 当前提示词（唯一待修改对象：{segment_id}）
+{current_prompt}
+
+## 客户修改意见
+{feedback}
+
+## 编辑边界（最高优先级）
+- 只修改 {segment_id}，不要生成或复述其他分段。
+- 以“当前提示词”为底稿做最小必要改动；未被客户点名的内容保持原意和结构。
+- 可以按意见修改镜头景别（例如把镜头 1 改为大特写）、机位、运镜、调度、表演或节奏。
+- 不得改写、删减或新增剧情事实与原文台词；不得改变总时长。
+- 不得删除、替换或重新编号任何 @imageN、@AudioN、@资产引用；对白与音色的对应关系必须原样保留。
+- 若客户意见与上述事实约束冲突，保留事实，只执行其中不冲突的摄影表达部分。
+- 输出修改后的完整可执行视频提示词；不要输出“修改如下”、解释、分析或 Markdown 代码块。
+"""
+    if edited:
+        edited[0] = {**edited[0], "content": edit_system}
+    else:
+        edited.append({"role": "system", "content": edit_system})
+    if len(edited) < 2:
+        edited.append({"role": "user", "content": edit_instruction})
+    else:
+        user_content = edited[1].get("content", "")
+        if isinstance(user_content, list):
+            edited[1] = {
+                **edited[1],
+                "content": [*user_content, {"type": "text", "text": edit_instruction}],
+            }
+        else:
+            edited[1] = {**edited[1], "content": f"{user_content}{edit_instruction}"}
+    return edited
+
+
+def _voice_bound_dialogue(prompt: str) -> set[str]:
+    """Extract dialogue text that is explicitly bound to an @Audio reference."""
+    return {
+        match.strip()
+        for match in re.findall(r"@Audio\d+[^\n]{0,80}?[：:]\s*[“\"]([^”\"\n]+)[”\"]", prompt, flags=re.IGNORECASE)
+        if match.strip()
+    }
+
+
+def _video_prompt_feedback_violations(original: str, revised: str, expected_duration: Any) -> list[str]:
+    violations: list[str] = []
+    if not revised.strip():
+        return ["返回结果为空"]
+    if _prompt_declares_wrong_duration(revised, expected_duration):
+        violations.append(f"总时长必须保持为 {expected_duration} 秒")
+    if not _has_usable_shot_plan(revised):
+        violations.append("必须保留可执行的生成规格和逐镜头规划")
+
+    ref_pattern = re.compile(r"@(image\d+|audio\d+|资产[^\s：:；，,。\n]+)", flags=re.IGNORECASE)
+    original_refs = {value.lower() for value in ref_pattern.findall(original)}
+    revised_refs = {value.lower() for value in ref_pattern.findall(revised)}
+    missing_refs = sorted(original_refs - revised_refs)
+    if missing_refs:
+        violations.append(f"不得丢失或改号的资产引用：{', '.join('@' + value for value in missing_refs)}")
+
+    missing_dialogue = sorted(_voice_bound_dialogue(original) - _voice_bound_dialogue(revised))
+    if missing_dialogue:
+        violations.append("不得删改已绑定音色的原文台词：" + "；".join(missing_dialogue))
+    return violations
 
 
 def _directing_asset_errors(episode_data: dict) -> list[str]:
@@ -2192,6 +2454,173 @@ async def regenerate_single_prompt(pid: str, body: dict, db: Session = Depends(g
     }
 
 
+@router.post("/projects/{pid}/ai/rewrite-prompt-by-feedback")
+async def rewrite_single_prompt_by_feedback(pid: str, body: dict, db: Session = Depends(get_db)):
+    """按客户意见最小化修改一条视频提示词，并保护该段的事实与资产绑定。"""
+    segment_id = str(body.get("segment_id") or "").strip()
+    feedback = str(body.get("feedback") or "").strip()
+    requested_prompt = str(body.get("prompt") or "").strip()
+    if not segment_id:
+        raise HTTPException(400, "请提供 segment_id")
+    if not feedback:
+        raise HTTPException(400, "请填写客户修改意见")
+    if len(feedback) > 1200:
+        raise HTTPException(400, "客户修改意见不能超过 1200 字")
+
+    ep_doc = db.query(Document).filter_by(project_id=pid, kind="episode").first()
+    prompt_doc = db.query(Document).filter_by(project_id=pid, kind="prompts").first()
+    if not ep_doc:
+        raise HTTPException(400, "请先完成剧本分析")
+    if not prompt_doc:
+        raise HTTPException(400, "请先生成视频提示词")
+
+    episode_data = json.loads(ep_doc.data)
+    segments = episode_data.get("segments", [])
+    idx = next((i for i, item in enumerate(segments) if item.get("segment_id") == segment_id), None)
+    if idx is None:
+        raise HTTPException(404, f"分段 {segment_id} 不存在")
+    segment = segments[idx]
+    prompts_data = json.loads(prompt_doc.data)
+    prompt_item = next(
+        (item for item in prompts_data.get("prompts", []) if item.get("segment_id") == segment_id),
+        None,
+    )
+    if not prompt_item:
+        raise HTTPException(404, f"分段 {segment_id} 尚未生成提示词")
+    current_prompt = requested_prompt or str(prompt_item.get("prompt") or "").strip()
+    if not current_prompt:
+        raise HTTPException(400, "当前分段没有可修改的视频提示词")
+
+    selected_skill_id, skill_text = _require_video_prompt_skill(db, pid)
+    project = db.query(Project).filter_by(id=pid).first()
+    assets = episode_data.get("assets", [])
+    asset_map = {item.get("id", ""): item for item in assets}
+    visual_style = get_project_visual_style(db, pid)
+    anchors = _load_art_direction_anchors(db, pid)
+    base_messages = _build_single_multimodal_prompt(
+        skill_text=skill_text,
+        full_script=project.script_text if project else "",
+        overview=episode_data.get("episode", {}).get("director_overview", ""),
+        visual_style=visual_style,
+        segments=segments,
+        current_idx=idx,
+        total=len(segments),
+        asset_map=asset_map,
+        seg_asset_ids=segment.get("asset_ids", []),
+        pid=pid,
+        art_anchors=anchors,
+    )
+    messages = _build_video_prompt_feedback_messages(
+        base_messages,
+        segment_id=segment_id,
+        current_prompt=current_prompt,
+        feedback=feedback,
+    )
+
+    fallback_text_only = False
+    try:
+        response = await llm_client.chat(messages, max_tokens=16384, reasoning_effort="low")
+    except Exception as error:
+        logger.warning("视频提示词意见修改的多模态请求失败，降级为纯文本: %s", error)
+        fallback_text_only = True
+        response = await llm_client.chat(
+            _messages_without_images(messages),
+            max_tokens=16384,
+            reasoning_effort="low",
+        )
+    revised = _clean_prompt_output(response)
+    expected_duration = segment.get("duration")
+    violations = _video_prompt_feedback_violations(current_prompt, revised, expected_duration)
+    if violations:
+        correction = (
+            "上一版不能保存，因为违反以下硬约束：\n- "
+            + "\n- ".join(violations)
+            + f"\n\n上一版结果：\n{revised}\n\n请以原提示词为底稿再次完整输出，只修复客户点名内容和上述违规项，不要解释。"
+        )
+        correction_content = messages[1].get("content", "") if len(messages) > 1 else ""
+        if isinstance(correction_content, list):
+            correction_content = [*correction_content, {"type": "text", "text": correction}]
+        else:
+            correction_content = f"{correction_content}\n\n{correction}"
+        retry_messages = [messages[0], {"role": "user", "content": correction_content}]
+        try:
+            response = await llm_client.chat(retry_messages, max_tokens=16384, reasoning_effort="low")
+        except Exception as error:
+            logger.warning("视频提示词意见修改严格重试失败，降级为纯文本: %s", error)
+            fallback_text_only = True
+            response = await llm_client.chat(
+                _messages_without_images(retry_messages),
+                max_tokens=16384,
+                reasoning_effort="low",
+            )
+        revised = _clean_prompt_output(response)
+        violations = _video_prompt_feedback_violations(current_prompt, revised, expected_duration)
+    if violations:
+        raise HTTPException(502, "AI 修改结果未通过保护校验：" + "；".join(violations))
+
+    revised = _ensure_shot_plan_contract(revised, segment_id, expected_duration)
+    # The LLM call can take a while. Refresh before replacing only this segment
+    # so edits to other cards made during the request are never overwritten.
+    db.refresh(prompt_doc)
+    prompts_data = json.loads(prompt_doc.data)
+    latest_item = next(
+        (item for item in prompts_data.get("prompts", []) if item.get("segment_id") == segment_id),
+        None,
+    )
+    if not latest_item:
+        raise HTTPException(409, "该提示词在修改期间已被删除，请刷新后重试")
+    previous_saved_prompt = str(latest_item.get("prompt") or "")
+    latest_item["prompt"] = revised
+    history = latest_item.get("feedback_history") if isinstance(latest_item.get("feedback_history"), list) else []
+    latest_item["feedback_history"] = [
+        *history[-19:],
+        {
+            "feedback": feedback,
+            "before_hash": stable_fingerprint(current_prompt),
+            "after_hash": stable_fingerprint(revised),
+            "updated_at": datetime.now().isoformat(timespec="seconds"),
+        },
+    ]
+    prompt_doc.data = json.dumps(prompts_data, ensure_ascii=False)
+    prompt_doc.version += 1
+    prompt_doc.updated_at = datetime.now().isoformat(timespec="seconds")
+
+    storyboard_doc = db.query(Document).filter_by(project_id=pid, kind="storyboard").first()
+    if storyboard_doc:
+        storyboard_data = json.loads(storyboard_doc.data)
+        changed = _sync_storyboard_prompt_nodes(
+            storyboard_data,
+            [{"segment_id": segment_id, "prompt": revised}],
+            {segment_id: previous_saved_prompt},
+        )
+        if changed:
+            storyboard_doc.data = json.dumps(storyboard_data, ensure_ascii=False)
+            storyboard_doc.version += 1
+            storyboard_doc.updated_at = datetime.now().isoformat(timespec="seconds")
+
+    add_operation_log(
+        db,
+        project_id=pid,
+        action="ai.prompt.rewrite_by_feedback",
+        message=f"按客户意见修改视频提示词：{segment_id}",
+        detail={
+            "segment_id": segment_id,
+            "feedback": feedback,
+            "video_prompt_skill": selected_skill_id,
+            "fallback_text_only": fallback_text_only,
+        },
+    )
+    db.commit()
+    return {
+        "ok": True,
+        "segment_id": segment_id,
+        "prompt": revised,
+        "feedback": feedback,
+        "version": prompt_doc.version,
+        "fallback_text_only": fallback_text_only,
+    }
+
+
 def _extract_progress(result: dict | None) -> str | None:
     """从 job.result 里提取一行可读的进度摘要，避免把完整 result 塞进列表。"""
     if not result:
@@ -2396,6 +2825,7 @@ async def _run_analysis(pid: str, job_id: str, script_text: str):
 - 剧本中再次出现同一角色、场景、道具或载具时，优先使用已有资产 id。
 - 只有资产库中确实没有对应对象时，才创建新资产。
 - 角色出现新状态（湿身、受伤、换装、病号服、泳衣、校服、睡衣、制服、战斗服、礼服、防护服、职业装、妆容/发型变化、战损等）时，基于已有主资产创建 state_variant 状态资产。
+- 只有剧本明确出现变身、变形、巨大化、缩小、合体、兽形、迷你形态等可见形态变化时，才建立 transformation 状态；普通角色不要预设变身状态。
 - 不要因为集数变化、镜头变化或情绪变化，把同一个角色改成新基础资产。"""
 
         # 精简版导演规则（完整版见 legacy/references/directing-rules.md）
@@ -2418,6 +2848,9 @@ async def _run_analysis(pid: str, job_id: str, script_text: str):
 - 同一角色、地点、道具或载具出现任何会影响画面的可见状态变化时，必须新增状态资产，而不是把多个状态混在同一个资产 notes 里；角色状态包括湿身、服装破损、轻微擦痕、换装、病号服、泳衣、校服、睡衣、制服、战斗服、礼服、防护服、职业装、囚服、妆容/发型变化、年龄阶段变化、表面磨损；场景/道具状态包括修复、破损、发光、雨夜场景、火灾场景、被破坏道具。涉及受伤/划伤时，资产 notes 和 state_changes 必须写成“服装破损、轻微擦痕、疲惫姿态”，禁止写血迹、伤口、流血或暴力过程细节
 - 状态识别必须根据剧本文字里的可见结果推导：如果剧本写住院/手术/病房且角色会入镜，需拆“病号服/住院状态”；写游泳/泳池/泳馆/海边下水/潜水，需拆“泳衣/湿身状态”；“地下水、积水、水位、水雾、雨水、洪水”只能作为环境状态，不得误判为角色游泳/下水状态；写上学/训练/比赛/婚礼/执行任务等，需判断校服、训练服、比赛服、礼服、制服或防护服是否成为当前可见状态
 - 状态资产仍使用原资产 type，并填写 state_variant=true、base_asset_id=主资产ID、state_name=状态名、state_changes=只变化的服装/发型/妆容/部位/材质/污损/天气/损伤；notes 必须说明“同一身份/脸型/体型比例/基础结构/场地几何，只改变指定状态”
+- 每个角色状态必须分类：普通换装/湿身/受伤/战损写 state_kind=appearance、scale_mode=inherit；变身/变形/巨大化/缩小/合体/迷你形态/兽形/机甲形态写 state_kind=transformation。没有这些剧本证据的普通角色禁止创建 transformation 状态
+- transformation 必须给出 scale_mode：剧本明确“尺寸/身高不变”时为 inherit；明确给出身高或可换算楼层高度时为 override，并填写 canonical_height_m、scale_evidence、scale_confidence；只写了变身但未证明尺寸时必须为 unknown、canonical_height_m=null，禁止猜测
+- 同一分段实际表现变身过程时，asset_ids 必须同时保留变身前和变身后资产，并填写 state_transitions=[{{"from_asset_id":"变身前ID","to_asset_id":"变身后ID","trigger":"剧本证据","timing":"按动作落点"}}]；变身完成后的普通分段只引用当前形态
 - 状态资产默认从角色/场景/道具的主资产母图派生；互不依赖的平行状态分别引用同一主资产，例如 C01 -> C01_hospital、C01 -> C01_swimsuit
 - 如果新状态必须继承上一状态已经形成的服装、装备或外观变化，必须引用直接父状态，不得退回最初母体；例如 C01 -> C01_race（赛车服和头盔）-> C01_race_dirty（保留赛车服和头盔，只新增赛后污损与疲惫）
 - 累积状态的 state_changes 只描述相对直接父状态新增的变化，不重复改写父状态，不得丢失父状态已确定的服装、头盔、装备和结构；禁止循环引用，状态链最多 3 层
@@ -2426,7 +2859,7 @@ async def _run_analysis(pid: str, job_id: str, script_text: str):
         system_prompt = f"""你是专业动画剧本分析师与前期拆分规划师。分析剧本，输出JSON（不要代码块）。
 {compact_rules}
 {reuse_instruction}
-格式: {{"overview":"本批剧情摘要150-300字，只总结本批剧情事实、人物变化和悬而未决的信息；不是总导演阐述","assets":[{{"id":"C01","type":"character","name":"名","notes":"默认状态描述","state_variant":false,"base_asset_id":"","state_name":"","state_changes":""}},{{"id":"V01","type":"sound","name":"名 音色","notes":"角色音色资产，用于该角色所有对白和可听表演","status":"","path":"","sound_kind":"voice","character_asset_id":"C01","voice_profile":"清亮但克制的少女声线，中速，情绪爆发时略带气声","sample_text":"你把杯子推过来。"}},{{"id":"C01_wet","type":"character","name":"名 湿身状态","notes":"同一身份、脸型、体型比例和服装基础结构，只增加湿发、湿衣和水痕","state_variant":true,"base_asset_id":"C01","state_name":"湿身","state_changes":"头发湿贴、衣服吸水变深、皮肤有水珠"}}],"segments":[{{"segment_id":"S01","order":1,"duration":10,"scene":"场景 内/外 日/夜","source_anchor":"本段开头原文短锚点","beat_goal":"状态变化","starting_state":"起始","ending_beat":"落点","timing_breakdown":{{"dialogue_sec":3,"pause_reaction_sec":2,"action_sec":3,"camera_transition_sec":1,"safety_buffer_sec":1}},"timing_method":"3秒完整对白、2秒人物反应、3秒动作完成、1秒镜头调整和1秒口型余量","timing_confidence":"medium","director_description":"","director_fields":{{}},"asset_ids":["C01","V01"],"forced_split":false,"split_reason":""}}]}}"""
+格式: {{"overview":"本批剧情摘要150-300字，只总结本批剧情事实、人物变化和悬而未决的信息；不是总导演阐述","assets":[{{"id":"C01","type":"character","name":"名","notes":"默认状态描述","state_variant":false,"base_asset_id":"","state_name":"","state_changes":""}},{{"id":"V01","type":"sound","name":"名 音色","notes":"角色音色资产，用于该角色所有对白和可听表演","status":"","path":"","sound_kind":"voice","character_asset_id":"C01","voice_profile":"清亮但克制的少女声线，中速，情绪爆发时略带气声","sample_text":"你把杯子推过来。"}},{{"id":"C01_wet","type":"character","name":"名 湿身状态","notes":"同一身份、脸型、体型比例和服装基础结构，只增加湿发、湿衣和水痕","state_variant":true,"base_asset_id":"C01","state_name":"湿身","state_changes":"头发湿贴、衣服吸水变深、皮肤有水珠","state_kind":"appearance","scale_mode":"inherit","canonical_height_m":null,"scale_evidence":"","scale_confidence":"high"}},{{"id":"C01_mecha","type":"character","name":"名 完全变身形态","notes":"同一身份的变身后机械形态","state_variant":true,"base_asset_id":"C01","state_name":"完全变身形态","state_changes":"按剧本重组为完整机甲轮廓","state_kind":"transformation","scale_mode":"unknown","canonical_height_m":null,"scale_evidence":"剧本只说明完成变身，未说明尺寸","scale_confidence":"low"}}],"segments":[{{"segment_id":"S01","order":1,"duration":10,"scene":"场景 内/外 日/夜","source_anchor":"本段开头原文短锚点","beat_goal":"状态变化","starting_state":"起始","ending_beat":"落点","timing_breakdown":{{"dialogue_sec":3,"pause_reaction_sec":2,"action_sec":3,"camera_transition_sec":1,"safety_buffer_sec":1}},"timing_method":"3秒完整对白、2秒人物反应、3秒动作完成、1秒镜头调整和1秒口型余量","timing_confidence":"medium","director_description":"","director_fields":{{}},"asset_ids":["C01","C01_mecha","V01"],"state_transitions":[{{"from_asset_id":"C01","to_asset_id":"C01_mecha","trigger":"角色完成变身","timing":"按动作落点"}}],"forced_split":false,"split_reason":""}}]}}"""
 
         script_batches = _split_script_for_analysis(script_text)
         batch_results: list[dict] = []
@@ -2454,6 +2887,7 @@ async def _run_analysis(pid: str, job_id: str, script_text: str):
 跨批硬规则：
 - 当前批再次出现同一人物、地点、道具、载具或音色时，直接在 segment.asset_ids 使用注册表中的原 ID；不要再输出一张同义新资产卡。
 - 同一角色的迷你形态、兽形、超人形态、机甲/神将形态、换装、战后或损坏形态必须输出为 state_variant，并用 base_asset_id 指向注册表中的对应身份或明确直接父状态；不得建立第二个母体。
+- 迷你/兽形/机甲/神将等形态还必须按 transformation 规则输出 scale_mode 和尺寸证据；没有明确尺寸时标 unknown，禁止沿用母体身高冒充已确认值。
 - 同一角色跨形态共用同一个角色音色 ID；只有剧本明确说明声线发生本质变化时才新增状态音色。
 - 同一地点仅因时间、天气、破坏或战斗阶段变化时建立地点状态资产；名称轻微变化不得另建新地点母体。
 """
@@ -2520,6 +2954,7 @@ async def _run_analysis(pid: str, job_id: str, script_text: str):
             series_id,
         )
         _repair_analysis_variant_lineage(merged_assets)
+        _classify_analysis_state_scales({"assets": merged_assets, "segments": parsed.get("segments", [])})
         _repair_segment_character_and_voice_refs(merged_assets, parsed.get("segments", []))
         _normalize_segment_state_asset_refs(merged_assets, parsed.get("segments", []))
         total_duration = sum(s.get("duration", 0) for s in parsed.get("segments", []))
@@ -2694,7 +3129,7 @@ def _prompt_declares_wrong_duration(prompt: str, expected_duration: int | float 
     if not expected_duration:
         return False
     # 只检查“总时长”声明；时间轴应由模型完整重写，不能用字符串替换数字。
-    match = re.search(r"总时长\s*[：:]\s*(\d+(?:\.\d+)?)\s*秒", prompt or "")
+    match = re.search(r"总时长\s*[：:]\s*(\d+(?:\.\d+)?)\s*(?:秒|s\b)", prompt or "", flags=re.IGNORECASE)
     if not match:
         return False
     return abs(float(match.group(1)) - float(expected_duration)) > 0.25

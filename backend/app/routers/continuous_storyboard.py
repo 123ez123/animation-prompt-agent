@@ -110,6 +110,9 @@ def _episode_source_fingerprint(episode: dict, prompts: dict, global_visual: dic
             "id": item.get("id"), "path": item.get("path"), "version": item.get("currentVersionId"),
             "canonical_height_m": item.get("canonical_height_m"),
             "height_measurement_note": item.get("height_measurement_note"),
+            "state_kind": item.get("state_kind"),
+            "scale_mode": item.get("scale_mode"),
+            "scale_evidence": item.get("scale_evidence"),
         } for item in assets if isinstance(item, dict)],
         "visual": global_visual.get("published_revision") or global_visual.get("source_provenance", {}),
         "anchors": {name: {"version": value.get("final_version_id"), "path": value.get("image_path")} for name, value in anchors.items() if isinstance(value, dict)},
@@ -214,6 +217,9 @@ def _asset_specs(episode: dict) -> list[dict]:
         specs.append({
             "character_asset_id": asset.get("id"), "display_name": asset.get("name") or asset.get("id"),
             "variant_id": "default", "scale_unit": scale, "canonical_height_m": canonical_height_m(asset, asset_map),
+            "state_kind": asset.get("state_kind", ""), "scale_mode": asset.get("scale_mode", ""),
+            "scale_evidence": asset.get("scale_evidence", ""),
+            "scale_requires_confirmation": bool(asset.get("scale_requires_confirmation")),
             "head_body_ratio": None, "body_build": notes[:240], "immutable_features": [],
             "scale_relations": [], "source": "asset_analysis", "confirmed": False,
         })
@@ -513,6 +519,19 @@ def _active_scale_entries(state: dict, active_ids: set[str]) -> list[dict]:
     return entries
 
 
+def _active_scale_warnings(state: dict, active_ids: set[str]) -> str:
+    pending = [
+        str(spec.get("display_name") or spec.get("character_asset_id"))
+        for spec in state.get("character_scale_specs", [])
+        if str(spec.get("character_asset_id") or "") in active_ids
+        and spec.get("state_kind") == "transformation"
+        and (spec.get("scale_mode") == "unknown" or spec.get("scale_requires_confirmation"))
+    ]
+    if not pending:
+        return ""
+    return "【变身体量待确认】" + "、".join(pending) + "尚未确认变身后尺寸；禁止继承母体高度、按名称猜测或输出伪造比例。"
+
+
 def _scale_rules(state: dict, panel: dict) -> str:
     specs = {str(item.get("character_asset_id")): item for item in state.get("character_scale_specs", [])}
     blocking = panel.get("character_blocking") or []
@@ -526,7 +545,10 @@ def _scale_rules(state: dict, panel: dict) -> str:
         name = spec.get("display_name") or item.get("asset_id") or "角色"
         if spec:
             height = spec.get("canonical_height_m")
-            size_rule = f"角色标准站立高度固定为 {float(height):g}m" if height not in (None, "") else f"标准相对体量为 {spec.get('scale_unit', 1.0)}（资产库尚未填写身高）"
+            if spec.get("state_kind") == "transformation" and (spec.get("scale_mode") == "unknown" or spec.get("scale_requires_confirmation")):
+                size_rule = "变身后体量待确认，禁止继承母体高度或猜测尺寸"
+            else:
+                size_rule = f"角色标准站立高度固定为 {float(height):g}m" if height not in (None, "") else f"标准相对体量为 {spec.get('scale_unit', 1.0)}（资产库尚未填写身高）"
             parts.append(f"{name} 的{size_rule}；画面高度约占 {item.get('screen_height_ratio', '按构图')}；固定在画面{item.get('screen_position', '指定位置')}、{item.get('depth_plane', '中景')}，朝向 {item.get('facing', '按剧情')}。")
     return "\n".join(parts) or "角色比例遵循已确认的角色设定图与场面调度，不因填满画面而改变叙事体量。"
 
@@ -537,7 +559,10 @@ def _panel_scale_contract(state: dict, panel: dict) -> str:
         for item in panel.get("character_blocking", []) or []
         if item.get("asset_id")
     }
-    return scale_contract_text(_active_scale_entries(state, active_ids))
+    return "\n".join(filter(None, [
+        scale_contract_text(_active_scale_entries(state, active_ids)),
+        _active_scale_warnings(state, active_ids),
+    ]))
 
 
 def _group_scale_contract(state: dict, group: dict) -> str:
@@ -547,7 +572,10 @@ def _group_scale_contract(state: dict, group: dict) -> str:
         for item in panel.get("character_blocking", []) or []
         if item.get("asset_id")
     }
-    return scale_contract_text(_active_scale_entries(state, active_ids))
+    return "\n".join(filter(None, [
+        scale_contract_text(_active_scale_entries(state, active_ids)),
+        _active_scale_warnings(state, active_ids),
+    ]))
 
 
 def _panel_prompt(state: dict, episode: dict, group: dict, panel: dict, mode: str, reference_tags: list[str]) -> str:
@@ -941,8 +969,13 @@ def _compile_video_prompt(state: dict, episode: dict, group: dict, mode: str) ->
     active_assets = {item.get("asset_id") for panel in group.get("panels", []) for item in panel.get("character_blocking", []) or []}
     if active_assets:
         scale_contract = scale_contract_text(_active_scale_entries(state, {str(aid) for aid in active_assets if aid}))
+        scale_warning = _active_scale_warnings(state, {str(aid) for aid in active_assets if aid})
         if scale_contract:
             parts.append(scale_contract)
+            if scale_warning:
+                parts.append(scale_warning)
+        elif scale_warning:
+            parts.append(scale_warning)
         else:
             parts.append("角色比例：" + "；".join(f"{specs[aid].get('display_name')}={specs[aid].get('scale_unit', 1.0)}" for aid in active_assets if aid in specs) + "。")
     start = 0.0

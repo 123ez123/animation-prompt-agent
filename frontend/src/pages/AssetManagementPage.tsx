@@ -72,6 +72,11 @@ interface AssetItem {
   base_asset_id?: string;
   state_name?: string;
   state_changes?: string;
+  state_kind?: "appearance" | "transformation" | string;
+  scale_mode?: "inherit" | "override" | "unknown" | string;
+  scale_evidence?: string;
+  scale_confidence?: "low" | "medium" | "high" | string;
+  scale_requires_confirmation?: boolean;
   series_id?: string;
   library_asset_id?: string;
   reuse_status?: "new" | "reused" | string;
@@ -142,6 +147,28 @@ function sortAssetsForDisplay(items: AssetItem[]): AssetItem[] {
     for (const asset of group) appendTree(asset);
   }
   return result;
+}
+
+const TRANSFORMATION_TEXT_RE = /变身|变形|巨大化|巨化|缩小|微缩|迷你|兽形|机甲形态|完全体|终极形态|合体/;
+
+function isTransformationScaleAsset(asset: AssetItem): boolean {
+  if (asset.type !== "character" || !asset.base_asset_id) return false;
+  if (asset.state_kind === "transformation" || ["override", "unknown"].includes(asset.scale_mode || "")) return true;
+  return TRANSFORMATION_TEXT_RE.test(`${asset.name || ""} ${asset.state_name || ""} ${asset.state_changes || ""}`);
+}
+
+function effectiveCharacterHeight(asset: AssetItem, items: AssetItem[]): number | null {
+  let current: AssetItem | undefined = asset;
+  const visited = new Set<string>();
+  while (current && !visited.has(current.id)) {
+    visited.add(current.id);
+    if (current.base_asset_id && current.scale_mode === "unknown") return null;
+    if (!(current.base_asset_id && current.scale_mode === "inherit") && current.canonical_height_m != null) {
+      return Number(current.canonical_height_m);
+    }
+    current = current.base_asset_id ? items.find((item) => item.id === current?.base_asset_id) : undefined;
+  }
+  return null;
 }
 
 const TYPE_CONFIG: Record<string, { label: string; color: string; bg: string }> = {
@@ -786,6 +813,11 @@ export default function AssetManagementPage() {
       base_asset_id: a.base_asset_id || "",
       state_name: a.state_name || "",
       state_changes: a.state_changes || "",
+      state_kind: a.state_kind || "",
+      scale_mode: a.scale_mode || "",
+      scale_evidence: a.scale_evidence || "",
+      scale_confidence: a.scale_confidence || "",
+      scale_requires_confirmation: Boolean(a.scale_requires_confirmation),
       series_id: a.series_id || data.project?.series_id || data.episode?.series_id || "",
       library_asset_id: a.library_asset_id || "",
       reuse_status: a.reuse_status || "",
@@ -852,7 +884,9 @@ export default function AssetManagementPage() {
   const selectedAssetStyleId = publishedVisual?.visual_skill_id || episodeData?.asset_style_skill_id || "cinematic-stylized-3d";
   const inheritedStyleName = assetStyleSkills.find((skill) => skill.id === selectedAssetStyleId)?.name || selectedAssetStyleId;
   const draftAssetStyleId = globalVisual?.visual_skill_id || selectedAssetStyleId;
-  const characterScaleAssets = assets.filter((asset) => asset.type === "character" && !asset.base_asset_id);
+  const characterScaleAssets = assets.filter((asset) =>
+    asset.type === "character" && (!asset.base_asset_id || isTransformationScaleAsset(asset))
+  );
   const draftAssetStyleName = assetStyleSkills.find((skill) => skill.id === draftAssetStyleId)?.name || draftAssetStyleId;
   const hasPendingAssetStyleChange = Boolean(publishedVisual && draftAssetStyleId !== selectedAssetStyleId);
   const displayAssets = sortAssetsForDisplay(assets).filter((asset) => {
@@ -874,7 +908,7 @@ export default function AssetManagementPage() {
         const cfg = TYPE_CONFIG[asset.type] || { label: asset.type, color: "var(--text-muted)", bg: "transparent" };
         const isStateAsset = !!(asset.state_variant || asset.base_asset_id);
         const baseAsset = assets.find((a) => a.id === asset.base_asset_id);
-        const effectiveHeightM = asset.canonical_height_m ?? baseAsset?.canonical_height_m;
+        const effectiveHeightM = effectiveCharacterHeight(asset, assets);
         const isReusedAsset = asset.reuse_status === "reused" || !!asset.reused_from_project_id;
 	        const isReady = asset.status === "ready" && !!asset.path;
 	        const isSoundAsset = asset.type === "sound";
@@ -956,9 +990,15 @@ export default function AssetManagementPage() {
             size="small"
             style={{ marginBottom: 8 }}
           />
-          {asset.type === "character" && effectiveHeightM != null && (
-            <Tag color="blue" style={{ width: "fit-content", marginBottom: 8 }}>
-              {isStateAsset ? "继承" : "标准站立高度"} {Number(effectiveHeightM).toFixed(3).replace(/0+$/, "").replace(/\.$/, "")}m
+          {asset.type === "character" && (effectiveHeightM != null || isTransformationScaleAsset(asset)) && (
+            <Tag color={asset.scale_mode === "unknown" || asset.scale_requires_confirmation ? "gold" : asset.scale_mode === "override" ? "purple" : "blue"} style={{ width: "fit-content", marginBottom: 8 }}>
+              {asset.scale_mode === "unknown"
+                ? "变身体量待确认"
+                : asset.scale_requires_confirmation
+                  ? `AI预填高度 ${effectiveHeightM == null ? "待填写" : `${Number(effectiveHeightM).toFixed(3).replace(/0+$/, "").replace(/\.$/, "")}m`} · 待确认`
+                : effectiveHeightM == null
+                  ? "独立高度待填写"
+                  : `${isStateAsset ? (asset.scale_mode === "override" ? "独立高度" : "继承高度") : "标准站立高度"} ${Number(effectiveHeightM).toFixed(3).replace(/0+$/, "").replace(/\.$/, "")}m`}
             </Tag>
           )}
           {showAssetDetails ? (
@@ -1302,15 +1342,58 @@ export default function AssetManagementPage() {
             extra: <Typography.Text type="secondary">单位：米（m）</Typography.Text>,
             children: <>
               <Typography.Paragraph type="secondary" style={{ marginBottom: 12 }}>
-                标准高度会与角色图片一起传给后续 AI，并自动计算同框比例。湿身、受伤、换装等状态资产继承主资产高度；景别和透视不能改变真实体量。
+                系统只展示主角色和剧本识别出的变身/巨大化/缩小等形态。湿身、受伤、换装等普通状态继续继承主角色；变身体量没有剧本证据时会标记“待确认”，不会擅自猜测。
               </Typography.Paragraph>
-              <div style={{ display: "grid", gridTemplateColumns: "repeat(auto-fit, minmax(360px, 1fr))", gap: 10 }}>
-                {characterScaleAssets.map((asset) => (
-                  <div key={asset.id} style={{ display: "grid", gridTemplateColumns: "minmax(0, 1fr) 150px 104px", gap: 8, alignItems: "center", padding: "9px 10px", border: "1px solid var(--border-default)", borderRadius: 8, background: "var(--bg-input)" }}>
+              <div style={{ display: "grid", gap: 10 }}>
+                {characterScaleAssets.map((asset) => {
+                  const isTransformation = isTransformationScaleAsset(asset);
+                  const mode = isTransformation ? (asset.scale_mode || "unknown") : "override";
+                  const parentAsset = assets.find((item) => item.id === asset.base_asset_id);
+                  const inheritedHeight = parentAsset ? effectiveCharacterHeight(parentAsset, assets) : null;
+                  const shownHeight = mode === "inherit" ? inheritedHeight : (asset.canonical_height_m ?? null);
+                  return (
+                  <div key={asset.id} className="character-scale-row">
                     <div style={{ minWidth: 0 }}>
-                      <Typography.Text strong ellipsis title={asset.name}>{asset.name}</Typography.Text>
+                      <Space size={6} wrap>
+                        <Typography.Text strong ellipsis title={asset.name}>{asset.name}</Typography.Text>
+                        {isTransformation && <Tag color={mode === "unknown" || asset.scale_requires_confirmation ? "gold" : mode === "override" ? "purple" : "blue"}>
+                          {mode === "unknown" ? "体量待确认" : asset.scale_requires_confirmation ? "AI预填·待确认" : mode === "override" ? "独立体量" : "继承体量"}
+                        </Tag>}
+                        {isTransformation && mode === "override" && shownHeight != null && asset.scale_requires_confirmation && (
+                          <Button
+                            size="small"
+                            type="link"
+                            style={{ paddingInline: 2, height: 22 }}
+                            onClick={() => handleCharacterScaleChange(asset.id, { height_confirmed: true, scale_requires_confirmation: false })}
+                          >确认 {Number(shownHeight).toFixed(3).replace(/0+$/, "").replace(/\.$/, "")}m</Button>
+                        )}
+                      </Space>
                       <div><Typography.Text type="secondary" style={{ fontSize: 11 }}>{asset.id}</Typography.Text></div>
+                      {isTransformation && asset.scale_evidence && (
+                        <Typography.Text type="secondary" ellipsis={{ tooltip: asset.scale_evidence }} style={{ display: "block", fontSize: 11 }}>
+                          剧本依据：{asset.scale_evidence}
+                        </Typography.Text>
+                      )}
                     </div>
+                    {isTransformation ? (
+                      <Select
+                        aria-label={`${asset.name} 体量模式`}
+                        size="small"
+                        value={mode}
+                        onChange={(value) => handleCharacterScaleChange(asset.id, {
+                          state_kind: "transformation",
+                          scale_mode: value,
+                          canonical_height_m: value === "inherit" || value === "unknown" ? null : asset.canonical_height_m,
+                          height_confirmed: value === "inherit" || (value === "override" && asset.canonical_height_m != null),
+                          scale_requires_confirmation: value === "unknown" || (value === "override" && asset.canonical_height_m == null),
+                        })}
+                        options={[
+                          { value: "unknown", label: "待确认" },
+                          { value: "inherit", label: "与变身前相同" },
+                          { value: "override", label: "独立尺寸" },
+                        ]}
+                      />
+                    ) : <Tag color="blue" style={{ width: "fit-content" }}>基础形态</Tag>}
                     <Select
                       aria-label={`${asset.name} 高度测量口径`}
                       size="small"
@@ -1324,18 +1407,26 @@ export default function AssetManagementPage() {
                     />
                     <InputNumber
                       aria-label={`${asset.name} 标准站立高度`}
-                      value={asset.canonical_height_m ?? null}
+                      value={shownHeight}
+                      disabled={mode === "inherit"}
                       min={0.001}
                       max={10000}
                       precision={3}
                       step={0.01}
-                      placeholder="未设置"
+                      placeholder={mode === "unknown" ? "待确认" : "未设置"}
                       addonAfter="m"
-                      onChange={(value) => handleCharacterScaleChange(asset.id, { canonical_height_m: value == null ? null : Number(value), height_measurement_note: asset.height_measurement_note || "标准站立高度", height_confirmed: value != null })}
+                      onChange={(value) => handleCharacterScaleChange(asset.id, {
+                        canonical_height_m: value == null ? null : Number(value),
+                        height_measurement_note: asset.height_measurement_note || (isTransformation ? "机体标准站立高度" : "标准站立高度"),
+                        height_confirmed: value != null,
+                        state_kind: isTransformation ? "transformation" : asset.state_kind,
+                        scale_mode: isTransformation && value != null ? "override" : mode,
+                        scale_requires_confirmation: isTransformation && value == null,
+                      })}
                       style={{ width: "100%" }}
                     />
                   </div>
-                ))}
+                )})}
               </div>
             </>,
           }]}

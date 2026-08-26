@@ -68,7 +68,14 @@ def canonical_height_m(asset: dict, asset_map: dict[str, dict]) -> float | None:
         if current_id in visited:
             return None
         visited.add(current_id)
-        height = normalize_height_m(current.get("canonical_height_m"))
+        scale_mode = str(current.get("scale_mode") or "").strip().lower()
+        is_state = bool(current.get("base_asset_id"))
+        # Appearance-only states inherit even if an obsolete local value remains.
+        # An unresolved transformation must not silently collapse back to the base
+        # height, otherwise downstream prompts would present a guess as fact.
+        if is_state and (scale_mode == "unknown" or bool(current.get("scale_requires_confirmation"))):
+            return None
+        height = None if is_state and scale_mode == "inherit" else normalize_height_m(current.get("canonical_height_m"))
         if height is not None:
             return height
         # Compatibility for the short-lived continuous-storyboard local field.
@@ -88,7 +95,14 @@ def character_scale_entries(asset_ids: Iterable[object], asset_map: dict[str, di
         asset = asset_map.get(asset_id) or {}
         if asset.get("type") != "character":
             continue
-        identity_id = str(asset.get("base_asset_id") or asset.get("id") or asset_id)
+        is_independent_form = bool(asset.get("base_asset_id")) and (
+            str(asset.get("scale_mode") or "").lower() == "override"
+            or (
+                str(asset.get("state_kind") or "").lower() == "transformation"
+                and normalize_height_m(asset.get("canonical_height_m")) is not None
+            )
+        )
+        identity_id = asset_id if is_independent_form else str(asset.get("base_asset_id") or asset.get("id") or asset_id)
         if identity_id in seen_identity_ids:
             continue
         seen_identity_ids.add(identity_id)
@@ -102,6 +116,8 @@ def character_scale_entries(asset_ids: Iterable[object], asset_map: dict[str, di
             "height_m": height,
             "measurement_note": str(asset.get("height_measurement_note") or "标准站立高度").strip(),
             "inherited": not bool(normalize_height_m(asset.get("canonical_height_m"))),
+            "state_name": str(asset.get("state_name") or "").strip(),
+            "state_kind": str(asset.get("state_kind") or "").strip(),
         })
     return entries
 
@@ -164,5 +180,5 @@ def scale_contract_text(entries: list[dict], reference_tags: dict[str, str] | No
         "- 至少一个同框建立镜头必须让角色站在同一地面基准线上、完整露出足底至头顶，"
         "用画面中的实际像素高度直接证明比例；禁止通过前后景透视、裁切、坐姿或垫高规避比例。"
     )
-    lines.append("- 景别和透视可以变化但不得改变真实体量；忽略角色名称或单独资产图暗示的大小，状态资产继承主资产高度。")
+    lines.append("- 景别和透视可以变化但不得改变真实体量；忽略角色名称或单独资产图暗示的大小。普通外观状态继承主资产高度；已确认独立体量的变身形态使用自己的标准高度。")
     return "【全局角色体量设定｜硬约束】\n" + "\n".join(lines)

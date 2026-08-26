@@ -14,14 +14,17 @@ import {
   Tooltip,
   Select,
   Popconfirm,
+  Modal,
+  Input,
 } from "antd";
-import { RobotOutlined, CopyOutlined, CheckCircleOutlined, DeleteOutlined, LoadingOutlined, FormOutlined, ReloadOutlined, StopOutlined, PictureOutlined } from "@ant-design/icons";
+import { RobotOutlined, CopyOutlined, CheckCircleOutlined, DeleteOutlined, LoadingOutlined, FormOutlined, ReloadOutlined, StopOutlined, PictureOutlined, CommentOutlined } from "@ant-design/icons";
 import {
   getProject,
   getDocument,
   saveDocument,
   generatePrompts,
   regeneratePrompt,
+  rewriteVideoPromptByFeedback,
   deletePromptCard,
   cancelJob,
   listVideoPromptSkills,
@@ -78,6 +81,9 @@ export default function PromptGenerationPage() {
   const [videoPromptSkillId, setVideoPromptSkillId] = useState("animation");
   const [videoPromptSkillVersion, setVideoPromptSkillVersion] = useState(0);
   const [savingVideoPromptSkill, setSavingVideoPromptSkill] = useState(false);
+  const [feedbackPrompt, setFeedbackPrompt] = useState<PromptItem | null>(null);
+  const [feedbackText, setFeedbackText] = useState("");
+  const [feedbackRewriting, setFeedbackRewriting] = useState(false);
   const { regenerating, setRegenerating } = usePromptRegenStore();
 
   // The debounce callback must always save the newest text, not the render
@@ -276,6 +282,52 @@ export default function PromptGenerationPage() {
       }
     } finally {
       setRegenerating(segId, false);
+    }
+  };
+
+  const openFeedbackRewrite = (item: PromptItem) => {
+    setFeedbackPrompt(item);
+    setFeedbackText("");
+  };
+
+  const handleRewriteByFeedback = async () => {
+    if (!pid || !feedbackPrompt || !feedbackText.trim()) return;
+    const currentItem = promptsRef.current.find((item) => item.segment_id === feedbackPrompt.segment_id);
+    if (!currentItem?.prompt.trim()) {
+      message.warning("当前分段还没有可修改的视频提示词");
+      return;
+    }
+    setFeedbackRewriting(true);
+    try {
+      const result = await rewriteVideoPromptByFeedback(
+        pid,
+        currentItem.segment_id,
+        normalizeGenerationSpec(currentItem.prompt),
+        feedbackText.trim(),
+      );
+      const nextPrompts = promptsRef.current.map((item) =>
+        item.segment_id === result.segment_id ? { ...item, prompt: result.prompt } : item,
+      );
+      promptsRef.current = nextPrompts;
+      setPrompts(nextPrompts);
+      if (typeof result.version === "number") {
+        docVersionRef.current = result.version;
+        setDocVersion(result.version);
+      }
+      setIsDirty(false);
+      setFeedbackPrompt(null);
+      setFeedbackText("");
+      operationReceipt.recordSuccess(
+        `${result.segment_id} 已按客户意见修改`,
+        "只更新了当前分段；对白、时长与资产引用已执行保护校验",
+      );
+      message.success(`${result.segment_id} 提示词已按意见修改并保存`);
+    } catch (error: any) {
+      const detail = getApiErrorMessage(error) || "按客户意见修改提示词失败";
+      operationReceipt.recordError(`${feedbackPrompt.segment_id} 客户意见修改失败`, detail);
+      if (!showApiErrorModal(error, "llm", "修改提示词失败")) message.error(detail);
+    } finally {
+      setFeedbackRewriting(false);
     }
   };
 
@@ -503,6 +555,16 @@ export default function PromptGenerationPage() {
                   }
                   extra={
                     <Space size={4}>
+                      <Tooltip title="给修改意见，让 AI 只调整当前分段">
+                        <Button
+                          size="small"
+                          icon={<CommentOutlined />}
+                          onClick={() => openFeedbackRewrite(item)}
+                          disabled={jobRunning || !!regenerating[item.segment_id] || feedbackRewriting || !item.prompt}
+                        >
+                          按意见修改
+                        </Button>
+                      </Tooltip>
                       <Tooltip title="重新生成本段提示词">
                         <Button
                           size="small"
@@ -559,6 +621,36 @@ export default function PromptGenerationPage() {
           </div>
         </div>
       )}
+
+      <Modal
+        title={feedbackPrompt ? `按客户意见修改 · ${feedbackPrompt.segment_id}` : "按客户意见修改"}
+        open={!!feedbackPrompt}
+        onCancel={() => {
+          if (!feedbackRewriting) {
+            setFeedbackPrompt(null);
+            setFeedbackText("");
+          }
+        }}
+        onOk={() => void handleRewriteByFeedback()}
+        okText="AI 修改提示词"
+        confirmLoading={feedbackRewriting}
+        okButtonProps={{ disabled: !feedbackText.trim() }}
+        cancelButtonProps={{ disabled: feedbackRewriting }}
+        destroyOnClose
+      >
+        <Typography.Paragraph type="secondary" style={{ fontSize: 12 }}>
+          只修改当前分段，不会重新生成其他段。系统会保护剧本事实、对白、总时长、资产与音色引用；镜头景别、机位、运镜和节奏可按意见调整。
+        </Typography.Paragraph>
+        <Input.TextArea
+          value={feedbackText}
+          onChange={(event) => setFeedbackText(event.target.value)}
+          rows={5}
+          maxLength={1200}
+          showCount
+          placeholder="例如：第一个镜头改成大特写，先抓住角色眼神；其他镜头、对白、时长和资产引用保持不变。"
+          autoFocus
+        />
+      </Modal>
     </div>
   );
 }

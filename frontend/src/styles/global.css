@@ -148,6 +148,27 @@ html, body, #root {
   font-variant-numeric: tabular-nums;
 }
 
+.character-scale-row {
+  display: grid;
+  grid-template-columns: minmax(220px, 1fr) 150px 170px 120px;
+  gap: 8px;
+  align-items: center;
+  padding: 10px;
+  border: 1px solid var(--border-default);
+  border-radius: 8px;
+  background: var(--bg-input);
+}
+
+@media (max-width: 760px) {
+  .character-scale-row {
+    grid-template-columns: 1fr 1fr;
+  }
+
+  .character-scale-row > :first-child {
+    grid-column: 1 / -1;
+  }
+}
+
 .app-sidebar .ant-menu-item-selected .workflow-nav-label b {
   color: var(--color-primary);
 }

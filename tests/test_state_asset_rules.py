@@ -8,6 +8,7 @@ import inspect
 from pathlib import Path
 
 from backend.app.routers.ai import (
+    _classify_analysis_state_scales,
     _ensure_context_state_assets,
     _enforce_segment_duration_limit,
     _normalize_state_asset_bases,
@@ -136,6 +137,73 @@ def test_context_state_asset_is_created_for_hospital_clothes() -> None:
     assert parsed["segments"][0]["asset_ids"] == ["C01_hospital", "V01"]
 
 
+def test_script_analysis_classifies_only_real_transformation_states() -> None:
+    parsed = {
+        "assets": [
+            {"id": "C01", "type": "character", "name": "虎机", "canonical_height_m": 1.2},
+            {"id": "C01_wet", "type": "character", "name": "虎机 湿身", "base_asset_id": "C01", "state_name": "湿身", "state_changes": "外壳带水珠"},
+            {"id": "C01_mecha", "type": "character", "name": "虎机 完全变身形态", "base_asset_id": "C01", "state_name": "完全变身", "state_changes": "变身后高达15米"},
+            {"id": "C02", "type": "character", "name": "阿呜", "canonical_height_m": 1.55},
+        ],
+        "segments": [
+            {"segment_id": "S01", "original_script_text": "虎机冲进雨里。", "asset_ids": ["C01_wet", "C02"]},
+            {"segment_id": "S02", "original_script_text": "虎机完成变身，变身后高达15米。", "asset_ids": ["C01", "C01_mecha"]},
+        ],
+    }
+
+    _classify_analysis_state_scales(parsed)
+
+    wet = parsed["assets"][1]
+    transformed = parsed["assets"][2]
+    assert wet["state_kind"] == "appearance"
+    assert wet["scale_mode"] == "inherit"
+    assert transformed["state_kind"] == "transformation"
+    assert transformed["scale_mode"] == "override"
+    assert transformed["canonical_height_m"] == 15
+    assert "15米" in transformed["scale_evidence"]
+    assert not any(asset.get("state_kind") == "transformation" for asset in parsed["assets"] if asset["id"] == "C02")
+
+
+def test_unsized_transformation_stays_pending_instead_of_inheriting() -> None:
+    parsed = {
+        "assets": [
+            {"id": "C01", "type": "character", "name": "虎机", "canonical_height_m": 1.2},
+            {"id": "C01_mecha", "type": "character", "name": "虎机 机甲形态", "base_asset_id": "C01", "state_name": "机甲形态", "state_changes": "展开装甲完成变身"},
+        ],
+        "segments": [{"original_script_text": "虎机展开装甲完成变身。", "asset_ids": ["C01", "C01_mecha"]}],
+    }
+
+    _classify_analysis_state_scales(parsed)
+
+    state = parsed["assets"][1]
+    assert state["scale_mode"] == "unknown"
+    assert state.get("canonical_height_m") is None
+    assert state["scale_requires_confirmation"] is True
+
+
+def test_fallback_transformation_keeps_before_and_after_assets_in_transition_segment() -> None:
+    parsed = {
+        "assets": [
+            {"id": "C01", "type": "character", "name": "虎机"},
+            {"id": "C02", "type": "character", "name": "阿呜"},
+        ],
+        "segments": [{
+            "segment_id": "S01",
+            "original_script_text": "虎机抬头完成变身，阿呜后退一步。",
+            "asset_ids": ["C01", "C02"],
+        }],
+    }
+
+    _ensure_context_state_assets(parsed)
+
+    transformed = next(asset for asset in parsed["assets"] if asset.get("state_kind") == "transformation")
+    assert transformed["base_asset_id"] == "C01"
+    assert not any(asset.get("base_asset_id") == "C02" for asset in parsed["assets"])
+    assert parsed["segments"][0]["asset_ids"] == ["C01", "C02", transformed["id"]]
+    assert parsed["segments"][0]["state_transitions"][0]["from_asset_id"] == "C01"
+    assert parsed["segments"][0]["state_transitions"][0]["to_asset_id"] == transformed["id"]
+
+
 def test_segment_state_reference_replaces_its_base_and_keeps_other_assets() -> None:
     from backend.app.routers.ai import _normalize_segment_state_asset_refs
 
@@ -152,6 +220,24 @@ def test_segment_state_reference_replaces_its_base_and_keeps_other_assets() -> N
     _normalize_segment_state_asset_refs(assets, segments)
 
     assert segments[0]["asset_ids"] == ["C01_race_dirty", "C02", "V01", "L01"]
+
+
+def test_segment_transition_preserves_before_and_after_state_assets() -> None:
+    from backend.app.routers.ai import _normalize_segment_state_asset_refs
+
+    assets = [
+        {"id": "C01", "type": "character", "name": "虎机"},
+        {"id": "C01_mecha", "type": "character", "name": "虎机 完全体", "base_asset_id": "C01", "state_kind": "transformation", "scale_mode": "override", "canonical_height_m": 12},
+    ]
+    segments = [{
+        "segment_id": "S01",
+        "asset_ids": ["C01", "C01_mecha"],
+        "state_transitions": [{"from_asset_id": "C01", "to_asset_id": "C01_mecha", "trigger": "完成变身"}],
+    }]
+
+    _normalize_segment_state_asset_refs(assets, segments)
+
+    assert segments[0]["asset_ids"] == ["C01", "C01_mecha"]
 
 
 def test_segment_state_reference_does_not_collapse_sibling_states() -> None:

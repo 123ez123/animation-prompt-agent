@@ -60,7 +60,7 @@ ASSET_DESIGN_METHOD = """专业资产设计方法（不改变上方既定构图�
 - 再诊断可能导致生成失败的歧义：主体数量、身份、比例、材质、色彩、光位、背景、视图一致性必须明确；删掉重复、空泛和互相冲突的形容词。
 - 用连贯、紧凑的中文描述具体可见事实，不堆砌“杰作、最佳、超高质量”等空泛质量词。
 - 材质写清基材与表面处理；灯光写清主光方向、软硬、色温和光比；配色采用主色/辅色/点缀色层级。只有上游已有依据时才使用约 60/30/10 的比例，不得凭空覆盖项目配色。
-- 生成主资产时强化可复用身份锚点和稳定剪影；生成状态资产时执行“最小变化、完整保留”，只改变 state_changes，明确保留父级身份、结构、服装/装备、材质、比例、光线逻辑和既定版式。
+- 生成主资产时强化可复用身份锚点和稳定剪影；普通外观状态执行“最小变化、完整保留”，只改变 state_changes；变身/变形/巨大化/缩小/合体等 transformation 状态必须保留身份核心锚点，但允许按已确认的 state_changes 与独立体量改变轮廓、结构和身高比例。
 - 尽量用正面可见结果表达限制，例如“空旷的纯色棚拍背景”“朴素无品牌的哑光表面”；安全、无人、无文字等平台硬门禁仍必须保留。
 - 不使用真实人物姓名、品牌或影视 IP 作为风格捷径；把需要的视觉特征写成可执行描述。"""
 
@@ -1086,6 +1086,8 @@ def create_state_asset(pid: str, aid: str, body: dict, db: Session = Depends(get
             index += 1
             new_id = f"{aid}_state{index:02d}"
 
+        state_text = f"{state_name} {state_changes}"
+        is_transformation = bool(re.search(r"变身|变形|巨大化|巨化|缩小|微缩|迷你|兽形|机甲形态|完全体|终极形态|合体", state_text))
         new_asset = {
             "id": new_id,
             "type": base.get("type", "prop"),
@@ -1093,12 +1095,22 @@ def create_state_asset(pid: str, aid: str, body: dict, db: Session = Depends(get
             "name_edited": bool(custom_name),
             "status": "",
             "path": "",
-            "notes": f"同一身份、比例、基础结构或场地几何，只改变当前状态：{state_changes}",
+            "notes": (
+                f"同一身份的变身形态，保留核心辨识锚点，轮廓、结构与体量按当前状态单独确认：{state_changes}"
+                if is_transformation else
+                f"同一身份、比例、基础结构或场地几何，只改变当前状态：{state_changes}"
+            ),
             "original_filename": "",
             "state_variant": True,
             "base_asset_id": aid,
             "state_name": state_name,
             "state_changes": state_changes,
+            "state_kind": "transformation" if is_transformation else "appearance",
+            "scale_mode": "unknown" if is_transformation else "inherit",
+            "canonical_height_m": None,
+            "scale_evidence": state_changes if is_transformation else "",
+            "scale_confidence": "low" if is_transformation else "high",
+            "scale_requires_confirmation": is_transformation,
         }
         insert_at = assets.index(base) + 1
         assets.insert(insert_at, new_asset)
@@ -1347,6 +1359,7 @@ async def _generate_asset_image_now(pid: str, aid: str, body: dict, db: Session,
     asset_notes = asset.get("source_notes") or asset.get("notes", "")
     base_asset = _find_asset(data, str(asset.get("base_asset_id", ""))) if asset.get("base_asset_id") else None
     is_state_variant = bool(asset.get("state_variant") or asset.get("base_asset_id"))
+    is_transformation_state = is_state_variant and str(asset.get("state_kind") or "").lower() == "transformation"
     is_cumulative_variant = bool(base_asset and base_asset.get("base_asset_id"))
     parent_state_text = " ".join([
         str((base_asset or {}).get("name", "")),
@@ -1470,7 +1483,19 @@ async def _generate_asset_image_now(pid: str, aid: str, body: dict, db: Session,
             state_story_context = story_context or base_context or "无"
             if asset_type == "character":
                 state_story_context = "仅用于理解状态来源；生成图必须是纯色棚拍资产板，不允许出现剧情场景。"
-            if is_cumulative_variant:
+            if is_transformation_state:
+                height = asset.get("canonical_height_m")
+                scale_rule = (
+                    f"变身后标准站立高度固定为 {float(height):g}m，不得继承父状态身高"
+                    if str(asset.get("scale_mode") or "").lower() == "override" and height not in (None, "")
+                    else "变身后体量尚未确认；资产图只建立形态身份，不得在图中伪造具体米制尺寸"
+                )
+                state_reference_rule = (
+                    "参考图只锁定同一身份的脸部/核心徽记、主配色和关键机械记忆点；"
+                    "允许严格按照 state_changes 改变整体剪影、骨架结构、肢体比例、装备和体量。"
+                    f"{scale_rule}。"
+                )
+            elif is_cumulative_variant:
                 state_reference_rule = (
                     "参考图是本状态的直接父状态，必须完整保留父状态已经确定的身份、脸型、体型比例、结构、"
                     "服装、头盔、装备和材质；本次只增加 state_changes 指定的新变化。不得退回最初母体，也不得重新设计。"
@@ -1480,6 +1505,11 @@ async def _generate_asset_image_now(pid: str, aid: str, body: dict, db: Session,
                     "参考图是主资产母图，只用于锁定基础身份、脸型、体型比例、结构或场景几何；"
                     "本次只增加 state_changes 指定的新变化，不使用无关状态变体作为参考。"
                 )
+            state_edit_rule = (
+                "这是体量或结构会变化的变身形态：允许按已确认状态改变身高、体型比例、骨架和结构；不得换成无关身份，必须保留核心辨识锚点。"
+                if is_transformation_state else
+                "不要换脸、不要改变身高体型比例、不要改变角色核心辨识特征、不要换地点结构或重新设计。"
+            )
             prompt_user = f"""资产类型: {type_cn}状态资产
 状态资产名称: {asset_name}
 基础资产: {asset.get("base_asset_id", "")} {base_name}
@@ -1493,7 +1523,7 @@ async def _generate_asset_image_now(pid: str, aid: str, body: dict, db: Session,
 {director_overview or "暂无已确认总导演阐述；不得使用未确认草稿"}
 视觉风格: {style}
 
-请写一条中文 image-to-image prompt。必须明确：{state_reference_rule}允许改变当前状态需要的服装或装备，例如病号服、泳衣/下水训练服、校服、睡衣、制服、战斗服、礼服、防护服、职业装；但如果角色可能是儿童或青少年，泳池/游泳/下水状态必须写成保守运动训练服或下水训练服，只描述湿发、衣物水痕、发梢水滴，不强调皮肤、裸露、身体曲线或性感。不要换脸、不要改变身高体型比例、不要改变角色核心辨识特征、不要换地点结构或重新设计。"""
+请写一条中文 image-to-image prompt。必须明确：{state_reference_rule}允许改变当前状态需要的服装或装备，例如病号服、泳衣/下水训练服、校服、睡衣、制服、战斗服、礼服、防护服、职业装；但如果角色可能是儿童或青少年，泳池/游泳/下水状态必须写成保守运动训练服或下水训练服，只描述湿发、衣物水痕、发梢水滴，不强调皮肤、裸露、身体曲线或性感。{state_edit_rule}"""
         else:
             memory_hook = ""
             if asset_type == "character":
@@ -1600,10 +1630,16 @@ async def _generate_asset_image_now(pid: str, aid: str, body: dict, db: Session,
                 "角色状态背景硬约束：必须使用纯色中性棚拍背景，禁止出现剧情场景、建筑、雨夜环境、泵站、楼梯、护栏、井口或控制台。"
             )
         if is_state_variant and not is_cumulative_variant and "母图派生硬约束" not in image_prompt:
-            image_prompt = (
-                f"{image_prompt.strip()}\n\n"
+            mother_rule = (
+                "母图派生硬约束：本变身状态只能以主资产母图锁定同一身份的核心徽记、主配色、脸部或机械记忆点；"
+                "允许按 state_changes 和已确认体量重构剪影、骨架、肢体比例与机械结构，不得变成无关角色。"
+                if is_transformation_state else
                 "母图派生硬约束：本状态图只能以主资产母图为参考分叉生成，锁定同一脸型、五官、发际线、体型比例、骨架和核心辨识特征；"
                 "不得使用任何其他状态变体作为参考，不得连续多代图生图，不得让清晰度、脸型或比例随状态累积漂移。"
+            )
+            image_prompt = (
+                f"{image_prompt.strip()}\n\n"
+                f"{mother_rule}"
             )
         if is_state_variant and "状态安全硬约束" not in image_prompt:
             image_prompt = (

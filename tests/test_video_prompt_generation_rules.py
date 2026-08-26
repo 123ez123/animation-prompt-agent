@@ -12,7 +12,7 @@ from pathlib import Path
 from PIL import Image
 
 from backend.app.config import settings
-from backend.app.routers.ai import _build_batch_multimodal_prompt, _is_usable_voice_asset, _messages_without_images, _prompt_declares_wrong_duration, _sync_storyboard_prompt_nodes
+from backend.app.routers.ai import _build_batch_multimodal_prompt, _build_video_prompt_feedback_messages, _is_usable_voice_asset, _messages_without_images, _prompt_declares_wrong_duration, _sync_storyboard_prompt_nodes, _video_prompt_feedback_violations
 from backend.app.routers.storyboard import _annotate_storyboard_input_changes, _build_video_content, _compress_video_prompt, _is_input_image_privacy_rejection, _is_storyboard_confirmation_media, _privacy_fallback_media, _should_retry_without_visuals, _video_reference_manifest, _render_video
 from backend.app.services.provenance import stable_fingerprint
 from backend.app.services.character_scale import canonical_height_m, character_scale_entries, scale_contract_text
@@ -22,6 +22,45 @@ def test_prompt_duration_check_detects_model_retiming() -> None:
     assert _prompt_declares_wrong_duration("生成规格\n总时长：8 秒", 13)
     assert not _prompt_declares_wrong_duration("生成规格\n总时长：13 秒", 13)
     assert not _prompt_declares_wrong_duration("没有总时长声明", 13)
+
+
+def test_video_prompt_feedback_request_is_scoped_to_current_segment() -> None:
+    messages = _build_video_prompt_feedback_messages(
+        [
+            {"role": "system", "content": "动画视频提示词 Skill"},
+            {"role": "user", "content": [{"type": "text", "text": "分段和资产上下文"}]},
+        ],
+        segment_id="S01",
+        current_prompt="片段：S01；镜头数：1；总时长：8s；画幅：16:9。\n镜头规划\n镜头 1：中景。",
+        feedback="第一个镜头改成大特写",
+    )
+
+    assert "不是从零生成" in messages[0]["content"]
+    edit_text = messages[1]["content"][-1]["text"]
+    assert "唯一待修改对象：S01" in edit_text
+    assert "第一个镜头改成大特写" in edit_text
+    assert "不得删除、替换或重新编号任何 @imageN、@AudioN、@资产引用" in edit_text
+    assert "只修改 S01" in edit_text
+
+
+def test_video_prompt_feedback_contract_protects_duration_references_and_dialogue() -> None:
+    original = """片段：S01；镜头数：1；总时长：8s；画幅：16:9。
+当前参考素材
+@image1 @资产虎机；@Audio1 @资产虎机音色
+对白 / 音色绑定
+虎机（@Audio1）：“准备出发！”
+镜头规划
+镜头 1：中景，虎机看向镜头。"""
+    valid = original.replace("中景", "大特写")
+    assert _video_prompt_feedback_violations(original, valid, 8) == []
+
+    invalid = """片段：S01；镜头数：1；总时长：6s；画幅：16:9。
+镜头规划
+镜头 1：大特写，虎机看向镜头。"""
+    violations = _video_prompt_feedback_violations(original, invalid, 8)
+    assert any("8 秒" in item for item in violations)
+    assert any("@image1" in item and "@audio1" in item for item in violations)
+    assert any("准备出发" in item for item in violations)
 
 
 def test_video_privacy_rejection_can_trigger_reference_fallback() -> None:
@@ -64,6 +103,35 @@ def test_state_character_inherits_project_level_height_and_ratios_use_metres() -
     assert "工作台约0.9m" in text
     assert "禁止发明踏板、梯子、垫脚物" in text
     assert "同一地面基准线" in text
+
+
+def test_transformation_override_is_a_distinct_scale_identity() -> None:
+    assets = {
+        "C01": {"id": "C01", "type": "character", "name": "虎机", "canonical_height_m": 1.2},
+        "C01_mecha": {
+            "id": "C01_mecha", "type": "character", "name": "虎机 完全变身", "base_asset_id": "C01",
+            "state_kind": "transformation", "scale_mode": "override", "canonical_height_m": 12,
+        },
+    }
+
+    entries = character_scale_entries(["C01", "C01_mecha"], assets)
+    text = scale_contract_text(entries)
+
+    assert [entry["height_m"] for entry in entries] == [1.2, 12]
+    assert "虎机:虎机 完全变身=1:10" in text
+
+
+def test_unconfirmed_transformation_does_not_silently_inherit_base_height() -> None:
+    assets = {
+        "C01": {"id": "C01", "type": "character", "name": "虎机", "canonical_height_m": 1.2},
+        "C01_mecha": {
+            "id": "C01_mecha", "type": "character", "name": "虎机 机甲形态", "base_asset_id": "C01",
+            "state_kind": "transformation", "scale_mode": "unknown", "canonical_height_m": None,
+        },
+    }
+
+    assert canonical_height_m(assets["C01_mecha"], assets) is None
+    assert character_scale_entries(["C01_mecha"], assets) == []
 
 
 def test_ai_prompt_regeneration_syncs_untouched_canvas_nodes_but_preserves_manual_edits() -> None:
@@ -346,6 +414,36 @@ def test_batch_prompt_carries_asset_images_and_geo_rules() -> None:
         assert "多模态服务不可用" in stripped[1]["content"]
     finally:
         shutil.rmtree(Path(settings.data_dir) / "projects" / pid, ignore_errors=True)
+
+
+def test_batch_prompt_carries_transformation_timeline_and_both_heights() -> None:
+    messages = _build_batch_multimodal_prompt(
+        skill_text="测试 Skill",
+        full_script="虎机由普通形态变成完全机甲形态。",
+        overview="变身过程保持身份连续。",
+        visual_style="3D动画",
+        segments=[{
+            "segment_id": "S01", "original_script_text": "虎机完成变身。", "director_description": "",
+            "beat_goal": "形态切换", "duration": 8, "asset_ids": ["C01", "C01_mecha"],
+            "state_transitions": [{"from_asset_id": "C01", "to_asset_id": "C01_mecha", "trigger": "完成变身", "timing": "4秒"}],
+        }],
+        asset_map={
+            "C01": {"id": "C01", "type": "character", "name": "虎机", "canonical_height_m": 1.2},
+            "C01_mecha": {"id": "C01_mecha", "type": "character", "name": "虎机 完全机甲", "base_asset_id": "C01", "state_kind": "transformation", "scale_mode": "override", "canonical_height_m": 12, "scale_evidence": "变身后12米高"},
+        },
+        pid="unit_transform_prompt",
+        art_anchors={},
+    )
+    user_text = "\n".join(
+        str(block.get("text") or "")
+        for block in messages[1]["content"]
+        if isinstance(block, dict) and block.get("type") == "text"
+    )
+
+    assert "虎机:虎机 完全机甲=1:10" in user_text
+    assert '"from_asset_id": "C01"' in user_text
+    assert '"to_asset_id": "C01_mecha"' in user_text
+    assert "切换前后分别使用各自已确认高度" in user_text
 
 
 def test_batch_prompt_carries_voice_assets_without_image_blocks() -> None:

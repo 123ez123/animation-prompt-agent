@@ -99,6 +99,21 @@ def test_sheet_and_video_prompt_use_shared_physical_scale_contract() -> None:
         assert "禁止发明踏板、梯子、垫脚物" in text
 
 
+def test_unconfirmed_transformation_is_exposed_as_pending_not_guessed() -> None:
+    episode = _episode()
+    episode["assets"].append({
+        "id": "C_AWU_MECHA", "type": "character", "name": "阿呜 机甲形态",
+        "base_asset_id": "C_AWU", "state_kind": "transformation", "scale_mode": "unknown",
+        "state_name": "机甲形态", "state_changes": "完成变身但剧本未说明尺寸",
+    })
+    episode["segments"][0]["asset_ids"] = ["C_AWU", "C_AWU_MECHA", "C_MINI"]
+    state = build_plan("p", episode, {"prompts": []}, {}, {"anchors": {}})
+    prompt = _sheet_prompt(state, episode, state["groups"][0], "bw", [])
+
+    assert "【变身体量待确认】" in prompt
+    assert "禁止继承母体高度" in prompt
+
+
 def test_bw_sheet_prompt_requires_hand_drawn_line_storyboard_and_per_panel_blocking() -> None:
     state = build_plan("p", _episode(), {"prompts": []}, {}, {"anchors": {}})
     group = state["groups"][0]

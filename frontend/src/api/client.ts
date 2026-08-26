@@ -208,6 +208,18 @@ export const generatePrompts = (pid: string) =>
   api.post(`/projects/${pid}/ai/generate-prompts`).then((r) => r.data);
 export const regeneratePrompt = (pid: string, segmentId: string) =>
   api.post(`/projects/${pid}/ai/regenerate-prompt`, { segment_id: segmentId }).then((r) => r.data);
+export const rewriteVideoPromptByFeedback = (pid: string, segmentId: string, prompt: string, feedback: string) =>
+  api.post(`/projects/${pid}/ai/rewrite-prompt-by-feedback`, {
+    segment_id: segmentId,
+    prompt,
+    feedback,
+  }).then((r) => r.data as Promise<{
+    ok: boolean;
+    segment_id: string;
+    prompt: string;
+    feedback: string;
+    version: number;
+  }>);
 export interface DirectingSessionMessage {
   role: "user" | "assistant";
   content: string;

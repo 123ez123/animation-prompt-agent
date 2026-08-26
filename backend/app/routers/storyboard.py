@@ -818,7 +818,12 @@ def _video_reference_manifest(
         if asset and asset.get("type") == "character":
             media["canonical_height_m"] = canonical_height_m(asset, assets)
             media["height_measurement_note"] = asset.get("height_measurement_note") or "标准站立高度"
-            media["identity_asset_id"] = asset.get("base_asset_id") or asset_id
+            media["identity_asset_id"] = (
+                asset_id if asset.get("base_asset_id") and str(asset.get("scale_mode") or "").lower() == "override"
+                else asset.get("base_asset_id") or asset_id
+            )
+            media["state_kind"] = asset.get("state_kind", "")
+            media["scale_mode"] = asset.get("scale_mode", "")
         selected.append(media)
         manifest_items.append({
             "asset_id": asset_id,
@@ -829,6 +834,8 @@ def _video_reference_manifest(
             "canonical_height_m": media.get("canonical_height_m"),
             "height_measurement_note": media.get("height_measurement_note", ""),
             "identity_asset_id": media.get("identity_asset_id", ""),
+            "state_kind": media.get("state_kind", ""),
+            "scale_mode": media.get("scale_mode", ""),
         })
 
     seen_extra: set[tuple[str, str]] = set()
@@ -852,7 +859,12 @@ def _video_reference_manifest(
         if asset.get("type") == "character":
             media["canonical_height_m"] = canonical_height_m(asset, assets)
             media["height_measurement_note"] = asset.get("height_measurement_note") or "标准站立高度"
-            media["identity_asset_id"] = asset.get("base_asset_id") or asset_id
+            media["identity_asset_id"] = (
+                asset_id if asset.get("base_asset_id") and str(asset.get("scale_mode") or "").lower() == "override"
+                else asset.get("base_asset_id") or asset_id
+            )
+            media["state_kind"] = asset.get("state_kind", "")
+            media["scale_mode"] = asset.get("scale_mode", "")
         selected.append(media)
         manifest_items.append({
             "asset_id": asset_id,
@@ -863,6 +875,8 @@ def _video_reference_manifest(
             "canonical_height_m": media.get("canonical_height_m"),
             "height_measurement_note": media.get("height_measurement_note", ""),
             "identity_asset_id": media.get("identity_asset_id", ""),
+            "state_kind": media.get("state_kind", ""),
+            "scale_mode": media.get("scale_mode", ""),
         })
 
     image_index = 0

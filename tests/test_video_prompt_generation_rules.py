@@ -12,9 +12,10 @@ from pathlib import Path
 from PIL import Image
 
 from backend.app.config import settings
-from backend.app.routers.ai import _build_batch_multimodal_prompt, _is_usable_voice_asset, _messages_without_images, _prompt_declares_wrong_duration
-from backend.app.routers.storyboard import _annotate_storyboard_input_changes, _compress_video_prompt, _is_input_image_privacy_rejection, _is_storyboard_confirmation_media, _privacy_fallback_media, _should_retry_without_visuals, _video_reference_manifest, _render_video
+from backend.app.routers.ai import _build_batch_multimodal_prompt, _is_usable_voice_asset, _messages_without_images, _prompt_declares_wrong_duration, _sync_storyboard_prompt_nodes
+from backend.app.routers.storyboard import _annotate_storyboard_input_changes, _build_video_content, _compress_video_prompt, _is_input_image_privacy_rejection, _is_storyboard_confirmation_media, _privacy_fallback_media, _should_retry_without_visuals, _video_reference_manifest, _render_video
 from backend.app.services.provenance import stable_fingerprint
+from backend.app.services.character_scale import canonical_height_m, character_scale_entries, scale_contract_text
 
 
 def test_prompt_duration_check_detects_model_retiming() -> None:
@@ -43,6 +44,48 @@ def test_only_ready_voice_files_receive_audio_reference_tags() -> None:
     assert _is_usable_voice_asset({"type": "sound", "sound_kind": "voice", "status": "ready", "path": "/v.wav"})
     assert not _is_usable_voice_asset({"type": "sound", "sound_kind": "voice", "status": "none", "path": ""})
     assert not _is_usable_voice_asset({"type": "sound", "sound_kind": "voice", "status": "ready", "path": ""})
+
+
+def test_state_character_inherits_project_level_height_and_ratios_use_metres() -> None:
+    assets = {
+        "C01": {"id": "C01", "type": "character", "name": "阿呜", "canonical_height_m": 1.6},
+        "C01_wet": {"id": "C01_wet", "type": "character", "name": "阿呜湿身", "base_asset_id": "C01"},
+        "C02": {"id": "C02", "type": "character", "name": "炎狮", "canonical_height_m": 4.8},
+    }
+    assert canonical_height_m(assets["C01_wet"], assets) == 1.6
+    entries = character_scale_entries(["C01_wet", "C02"], assets)
+    text = scale_contract_text(entries, {"C01_wet": "@image1", "C02": "@image2"})
+    assert "@image1 @资产阿呜湿身" in text
+    assert "1.6m" in text and "4.8m" in text
+    assert "阿呜湿身:炎狮=1:3" in text
+    assert "炎狮的完整站立像素高度必须约为阿呜湿身的3倍" in text
+    assert "阿呜湿身从脚底到头顶，大约只相当于炎狮从脚底到大腿中段的高度" in text
+    assert "场景参照物" in text
+    assert "工作台约0.9m" in text
+    assert "禁止发明踏板、梯子、垫脚物" in text
+    assert "同一地面基准线" in text
+
+
+def test_ai_prompt_regeneration_syncs_untouched_canvas_nodes_but_preserves_manual_edits() -> None:
+    storyboard = {"nodes": [
+        {"id": "S01", "type": "storyboardNode", "data": {
+            "segmentId": "S01", "preview": "旧自动提示词", "prompt": "旧自动提示词",
+            "promptDocument": {"text": "旧自动提示词", "segments": [], "references": [{"assetId": "C01", "label": "林夏"}]},
+        }},
+        {"id": "S02", "type": "storyboardNode", "data": {
+            "segmentId": "S02", "preview": "用户手动修改", "prompt": "用户手动修改", "promptUserEdited": True,
+        }},
+    ]}
+    changed = _sync_storyboard_prompt_nodes(
+        storyboard,
+        [{"segment_id": "S01", "prompt": "新自动提示词"}, {"segment_id": "S02", "prompt": "新 S02"}],
+        {"S01": "旧自动提示词", "S02": "旧 S02"},
+    )
+    assert changed == 1
+    assert storyboard["nodes"][0]["data"]["preview"] == "新自动提示词"
+    assert storyboard["nodes"][0]["data"]["promptDocument"]["text"] == "新自动提示词"
+    assert storyboard["nodes"][0]["data"]["promptDocument"]["references"][0]["assetId"] == "C01"
+    assert storyboard["nodes"][1]["data"]["preview"] == "用户手动修改"
 
 
 def test_storyboard_confirmation_images_are_never_video_inputs() -> None:
@@ -80,7 +123,7 @@ def test_video_manifest_inherits_segment_assets_and_canvas_overrides() -> None:
     episode = {
         "segments": [{"segment_id": "S01", "asset_ids": ["C01", "L01", "V01"]}],
         "assets": [
-            {"id": "C01", "type": "character", "name": "林夏", "status": "ready", "path": "/files/p/assets/C01.png"},
+            {"id": "C01", "type": "character", "name": "林夏", "status": "ready", "path": "/files/p/assets/C01.png", "canonical_height_m": 1.68},
             {"id": "L01", "type": "location", "name": "泵站", "status": "ready", "path": "/files/p/assets/L01.png"},
             {"id": "V01", "type": "sound", "name": "林夏音色", "status": "ready", "path": "/files/p/assets/V01.wav"},
         ],
@@ -94,6 +137,7 @@ def test_video_manifest_inherits_segment_assets_and_canvas_overrides() -> None:
     assert media[0]["url"].endswith("C01-v2.png")
     assert any(item["source"] == "canvas_override" for item in manifest["items"])
     assert any(item["source"] == "segment_asset" for item in manifest["items"])
+    assert manifest["items"][0]["canonical_height_m"] == 1.68
     assert all("storyboard" not in item["url"] for item in manifest["items"])
     assert manifest["missing"] == []
 
@@ -251,6 +295,7 @@ def test_batch_prompt_carries_asset_images_and_geo_rules() -> None:
                     "name": "林夏",
                     "notes": "红发，金黄色上衣",
                     "path": f"/files/{pid}/assets/characters/C01-test.png",
+                    "canonical_height_m": 1.6,
                 }
             },
             pid=pid,
@@ -271,6 +316,8 @@ def test_batch_prompt_carries_asset_images_and_geo_rules() -> None:
         assert len(image_blocks) == 1  # only C01; art-direction image is never uploaded
         assert "@image1" in text
         assert "@资产林夏" in text or "@资产 林夏" in text
+        assert "标准站立高度=1.6m" in text
+        assert "全局角色体量设定" in text
         assert "GEO 空间图" in text
         assert "不要写 24fps、25fps、30fps" in text
         assert "职责优先级（必须严格遵守）" in text
@@ -281,6 +328,17 @@ def test_batch_prompt_carries_asset_images_and_geo_rules() -> None:
         assert "ART_DIRECTION_TEXT_MARKER" in text
         assert "美术定调文字约束" in text
         assert "SHOULD_NEVER_BE_UPLOADED" not in str(user_content)
+
+        episode = {
+            "segments": [{"segment_id": "S01", "asset_ids": ["C01"]}],
+            "assets": [{"id": "C01", "type": "character", "name": "林夏", "status": "ready", "path": f"/files/{pid}/assets/characters/C01-test.png", "canonical_height_m": 1.6}],
+        }
+        media, _manifest = _video_reference_manifest(episode, "S01", [])
+        video_content, _stats = _build_video_content(pid, "林夏走向门口。", media)
+        submitted_text = video_content[0]["text"]
+        assert "@image1" in submitted_text
+        assert "标准站立高度=1.6m" in submitted_text
+        assert "全局角色体量设定" in submitted_text
 
         stripped = _messages_without_images(messages)
         assert all("image_url" not in str(msg.get("content", "")) for msg in stripped)

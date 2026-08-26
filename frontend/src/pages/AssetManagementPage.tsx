@@ -4,6 +4,7 @@ import {
   Typography,
   Card,
   Input,
+  InputNumber,
   Button,
   Tag,
   Upload,
@@ -20,6 +21,7 @@ import {
   Switch,
   Progress,
   Alert,
+  Collapse,
 } from "antd";
 import { AppstoreOutlined, AudioOutlined, CommentOutlined, DeleteOutlined, DownloadOutlined, EditOutlined, FullscreenOutlined, HistoryOutlined, InboxOutlined, CheckCircleOutlined, CloseCircleOutlined, MoreOutlined, RobotOutlined, ArrowLeftOutlined, ArrowRightOutlined, LoadingOutlined } from "@ant-design/icons";
 import type { MenuProps } from "antd";
@@ -94,6 +96,9 @@ interface AssetItem {
   renderJobId?: string;
   generation_started_at?: string;
   prompt_stale_reasons?: string[];
+  canonical_height_m?: number | null;
+  height_measurement_note?: string;
+  height_confirmed?: boolean;
 }
 
 const ASSET_TYPE_ORDER: Record<string, number> = {
@@ -367,6 +372,12 @@ export default function AssetManagementPage() {
     } catch (e: any) {
       message.error(`切换版本失败: ${e?.response?.data?.detail || e.message}`);
     }
+  };
+
+  const handleCharacterScaleChange = (aid: string, patch: Partial<AssetItem>) => {
+    editRevisionRef.current += 1;
+    setAssets((previous) => previous.map((asset) => asset.id === aid ? { ...asset, ...patch } : asset));
+    setIsDirty(true);
   };
 
   const handleRewritePromptByStyle = async () => {
@@ -798,6 +809,9 @@ export default function AssetManagementPage() {
       generation_error: a.generation_error || "",
       renderJobId: a.renderJobId || "",
       generation_started_at: a.generation_started_at || "",
+      canonical_height_m: a.canonical_height_m ?? null,
+      height_measurement_note: a.height_measurement_note || "标准站立高度",
+      height_confirmed: Boolean(a.height_confirmed && a.canonical_height_m),
     }));
     setEpisodeData(data);
 
@@ -838,6 +852,7 @@ export default function AssetManagementPage() {
   const selectedAssetStyleId = publishedVisual?.visual_skill_id || episodeData?.asset_style_skill_id || "cinematic-stylized-3d";
   const inheritedStyleName = assetStyleSkills.find((skill) => skill.id === selectedAssetStyleId)?.name || selectedAssetStyleId;
   const draftAssetStyleId = globalVisual?.visual_skill_id || selectedAssetStyleId;
+  const characterScaleAssets = assets.filter((asset) => asset.type === "character" && !asset.base_asset_id);
   const draftAssetStyleName = assetStyleSkills.find((skill) => skill.id === draftAssetStyleId)?.name || draftAssetStyleId;
   const hasPendingAssetStyleChange = Boolean(publishedVisual && draftAssetStyleId !== selectedAssetStyleId);
   const displayAssets = sortAssetsForDisplay(assets).filter((asset) => {
@@ -859,6 +874,7 @@ export default function AssetManagementPage() {
         const cfg = TYPE_CONFIG[asset.type] || { label: asset.type, color: "var(--text-muted)", bg: "transparent" };
         const isStateAsset = !!(asset.state_variant || asset.base_asset_id);
         const baseAsset = assets.find((a) => a.id === asset.base_asset_id);
+        const effectiveHeightM = asset.canonical_height_m ?? baseAsset?.canonical_height_m;
         const isReusedAsset = asset.reuse_status === "reused" || !!asset.reused_from_project_id;
 	        const isReady = asset.status === "ready" && !!asset.path;
 	        const isSoundAsset = asset.type === "sound";
@@ -940,6 +956,11 @@ export default function AssetManagementPage() {
             size="small"
             style={{ marginBottom: 8 }}
           />
+          {asset.type === "character" && effectiveHeightM != null && (
+            <Tag color="blue" style={{ width: "fit-content", marginBottom: 8 }}>
+              {isStateAsset ? "继承" : "标准站立高度"} {Number(effectiveHeightM).toFixed(3).replace(/0+$/, "").replace(/\.$/, "")}m
+            </Tag>
+          )}
           {showAssetDetails ? (
             <Typography.Paragraph
               style={{ color: "var(--text-muted)", marginBottom: 8, fontSize: 11 }}
@@ -1270,6 +1291,56 @@ export default function AssetManagementPage() {
       />}
 
       <PersistentOperationReceipt receipt={operationReceipt.receipt} onClose={operationReceipt.clear} />
+
+      {characterScaleAssets.length > 0 && (
+        <Collapse
+          size="small"
+          style={{ marginBottom: 16 }}
+          items={[{
+            key: "character-scale",
+            label: <Space><span>角色体量设定</span><Tag color="blue">项目全局</Tag></Space>,
+            extra: <Typography.Text type="secondary">单位：米（m）</Typography.Text>,
+            children: <>
+              <Typography.Paragraph type="secondary" style={{ marginBottom: 12 }}>
+                标准高度会与角色图片一起传给后续 AI，并自动计算同框比例。湿身、受伤、换装等状态资产继承主资产高度；景别和透视不能改变真实体量。
+              </Typography.Paragraph>
+              <div style={{ display: "grid", gridTemplateColumns: "repeat(auto-fit, minmax(360px, 1fr))", gap: 10 }}>
+                {characterScaleAssets.map((asset) => (
+                  <div key={asset.id} style={{ display: "grid", gridTemplateColumns: "minmax(0, 1fr) 150px 104px", gap: 8, alignItems: "center", padding: "9px 10px", border: "1px solid var(--border-default)", borderRadius: 8, background: "var(--bg-input)" }}>
+                    <div style={{ minWidth: 0 }}>
+                      <Typography.Text strong ellipsis title={asset.name}>{asset.name}</Typography.Text>
+                      <div><Typography.Text type="secondary" style={{ fontSize: 11 }}>{asset.id}</Typography.Text></div>
+                    </div>
+                    <Select
+                      aria-label={`${asset.name} 高度测量口径`}
+                      size="small"
+                      value={asset.height_measurement_note || "标准站立高度"}
+                      onChange={(value) => handleCharacterScaleChange(asset.id, { height_measurement_note: value })}
+                      options={[
+                        { value: "标准站立高度", label: "标准站立高度" },
+                        { value: "足底至头顶（不含耳朵）", label: "不含耳朵/饰件" },
+                        { value: "机体标准站立高度", label: "机体站立高度" },
+                      ]}
+                    />
+                    <InputNumber
+                      aria-label={`${asset.name} 标准站立高度`}
+                      value={asset.canonical_height_m ?? null}
+                      min={0.001}
+                      max={10000}
+                      precision={3}
+                      step={0.01}
+                      placeholder="未设置"
+                      addonAfter="m"
+                      onChange={(value) => handleCharacterScaleChange(asset.id, { canonical_height_m: value == null ? null : Number(value), height_measurement_note: asset.height_measurement_note || "标准站立高度", height_confirmed: value != null })}
+                      style={{ width: "100%" }}
+                    />
+                  </div>
+                ))}
+              </div>
+            </>,
+          }]}
+        />
+      )}
 
       {batchRunning && (
         <div className="status-banner running" style={{ marginBottom: 16 }}>

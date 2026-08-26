@@ -33,6 +33,7 @@ from ..services.operation_logs import add_operation_log
 from ..services.provenance import stable_fingerprint
 from ..services.storage import project_data_dir
 from ..services.storage_backend import get_storage
+from ..services.character_scale import canonical_height_m, scale_contract_text
 
 router = APIRouter(prefix="/api/projects/{pid}/continuous-storyboard", tags=["continuous-storyboard"])
 
@@ -105,7 +106,11 @@ def _episode_source_fingerprint(episode: dict, prompts: dict, global_visual: dic
             "director": item.get("director_description"), "assets": item.get("asset_ids", []),
         } for item in segments if isinstance(item, dict)],
         "prompts": prompts.get("prompts", []),
-        "assets": [{"id": item.get("id"), "path": item.get("path"), "version": item.get("currentVersionId")} for item in assets if isinstance(item, dict)],
+        "assets": [{
+            "id": item.get("id"), "path": item.get("path"), "version": item.get("currentVersionId"),
+            "canonical_height_m": item.get("canonical_height_m"),
+            "height_measurement_note": item.get("height_measurement_note"),
+        } for item in assets if isinstance(item, dict)],
         "visual": global_visual.get("published_revision") or global_visual.get("source_provenance", {}),
         "anchors": {name: {"version": value.get("final_version_id"), "path": value.get("image_path")} for name, value in anchors.items() if isinstance(value, dict)},
     })
@@ -164,8 +169,8 @@ def _extract_shot_count(prompt: str) -> int:
     return min(max(1, transitions + 1), 16)
 
 
-def _density(text: str, prompt: str) -> tuple[str, int, int]:
-    """Choose storyboard density from the narrative beat; this is an AI-owned decision."""
+def _density(text: str, prompt: str, duration_sec: float | int = 0) -> tuple[str, int, int]:
+    """Choose storyboard density from the narrative beat, not a fixed grid preference."""
     merged = f"{text}\n{prompt}"
     action_terms = len(re.findall(r"打|撞|冲|跑|追|跃|挥|变身|爆|炸|坠|抓|躲|击|战斗|追逐|变形", merged))
     transition_terms = len(re.findall(r"硬切|切至|切换|转至|→|蒙太奇", merged))
@@ -173,9 +178,14 @@ def _density(text: str, prompt: str) -> tuple[str, int, int]:
     dialogue_turns = len(re.findall(r"[“\"].+?[”\"]", merged))
     score = action_terms * 2 + transition_terms * 2 + math.ceil(emotion_terms * 1.5) + math.ceil(dialogue_turns * .5)
     explicit = _extract_shot_count(prompt)
+    # 16 格只留给真正持续升级的动作/多人调度；否则它会稀释单个动作的可读性。
+    if score >= 18 or explicit >= 12:
+        return "action", max(12, explicit), score
     if score >= 12 or explicit >= 8:
         return "action", max(9, explicit), score
-    if score <= 5 and explicit <= 2:
+    # 4 格是极短、单一情绪停顿的特例，而不是所有对白的默认值。完整场景中
+    # 即使只有两句对白，也通常需要建立、信息和反应三个以上的视觉节拍。
+    if score <= 2 and explicit <= 1 and float(duration_sec or 0) <= 5:
         return "dialogue", 4, score
     return "normal", max(9, explicit), score
 
@@ -190,6 +200,7 @@ def _capacity_for(density_mode: str, suggested: int) -> int:
 
 def _asset_specs(episode: dict) -> list[dict]:
     specs: list[dict] = []
+    asset_map = _asset_map(episode)
     for asset in episode.get("assets", []) or []:
         if not isinstance(asset, dict) or asset.get("type") != "character":
             continue
@@ -202,7 +213,7 @@ def _asset_specs(episode: dict) -> list[dict]:
             scale = 2.8
         specs.append({
             "character_asset_id": asset.get("id"), "display_name": asset.get("name") or asset.get("id"),
-            "variant_id": "default", "scale_unit": scale, "canonical_height_cm": None,
+            "variant_id": "default", "scale_unit": scale, "canonical_height_m": canonical_height_m(asset, asset_map),
             "head_body_ratio": None, "body_build": notes[:240], "immutable_features": [],
             "scale_relations": [], "source": "asset_analysis", "confirmed": False,
         })
@@ -218,10 +229,12 @@ def _asset_specs(episode: dict) -> list[dict]:
 
 
 def _normalize_scale_relations(state: dict) -> None:
-    """Use director-entered character height in cm whenever it exists; scale_unit is only a fallback."""
+    """Use the asset library's project-level height in metres; scale_unit is only a fallback."""
     specs = [item for item in state.get("character_scale_specs", []) if isinstance(item, dict)]
     for spec in specs:
-        raw_height = spec.get("canonical_height_cm")
+        raw_height = spec.get("canonical_height_m")
+        if raw_height in (None, "") and spec.get("canonical_height_cm") not in (None, ""):
+            raw_height = float(spec.get("canonical_height_cm")) / 100
         try:
             height = float(raw_height) if raw_height not in (None, "") else 0.0
         except (TypeError, ValueError):
@@ -231,12 +244,17 @@ def _normalize_scale_relations(state: dict) -> None:
             if other.get("character_asset_id") == spec.get("character_asset_id"):
                 continue
             try:
-                other_height = float(other.get("canonical_height_cm")) if other.get("canonical_height_cm") not in (None, "") else 0.0
+                if other.get("canonical_height_m") not in (None, ""):
+                    other_height = float(other.get("canonical_height_m"))
+                elif other.get("canonical_height_cm") not in (None, ""):
+                    other_height = float(other.get("canonical_height_cm")) / 100
+                else:
+                    other_height = 0.0
             except (TypeError, ValueError):
                 other_height = 0.0
             numerator = height or float(spec.get("scale_unit") or 1.0)
             denominator = other_height or float(other.get("scale_unit") or 1.0)
-            relations.append({"target_asset_id": other.get("character_asset_id"), "value": round(numerator / denominator, 3), "tolerance": 0.03, "source": "height_cm" if height and other_height else "asset_scale"})
+            relations.append({"target_asset_id": other.get("character_asset_id"), "value": round(numerator / denominator, 3), "tolerance": 0.03, "source": "height_m" if height and other_height else "asset_scale"})
         spec["scale_relations"] = relations
 
 
@@ -326,7 +344,7 @@ def _build_group(index: int, segment: dict, prompt: str, scene_state_id: str, de
     return {
         "group_id": group_id, "order": index, "title": f"{segment.get('scene') or '场景'} · {segment_id}",
         "scene_state_id": scene_state_id, "source_segment_ids": [segment_id], "density_mode": density_mode,
-        "density_score": _density(str(segment.get("original_script_text") or ""), prompt)[2], "layout": VALID_LAYOUTS[capacity],
+        "density_score": _density(str(segment.get("original_script_text") or ""), prompt, duration)[2], "layout": VALID_LAYOUTS[capacity],
         "panel_capacity": capacity, "performance_panel_count": sum(1 for item in panels if item["performance"]),
         "bridge_in_panel_id": panels[0]["panel_id"] if panels and panels[0].get("bridge_type") == "in" else "",
         "bridge_out_panel_id": panels[-1]["panel_id"] if panels and panels[-1].get("bridge_type") == "out" else "",
@@ -353,7 +371,7 @@ def build_plan(pid: str, episode: dict, prompts: dict, global_visual: dict, art_
             break
         sid = str(segment.get("segment_id") or "")
         prompt = prompt_map.get(sid, "")
-        mode, suggested, _score = _density(str(segment.get("original_script_text") or "") + "\n" + str(segment.get("director_description") or ""), prompt)
+        mode, suggested, _score = _density(str(segment.get("original_script_text") or "") + "\n" + str(segment.get("director_description") or ""), prompt, float(segment.get("duration") or 0))
         capacity = _capacity_for(mode, suggested)
         scene = str(segment.get("scene") or "未命名场景")
         continuation = scene == previous_scene and previous_group is not None
@@ -474,6 +492,27 @@ def _panel_references(pid: str, state: dict, episode: dict, group: dict, panel: 
     return refs[:10], tags[:10]
 
 
+def _active_scale_entries(state: dict, active_ids: set[str]) -> list[dict]:
+    """Translate storyboard state into the shared project-level scale contract."""
+    entries: list[dict] = []
+    for spec in state.get("character_scale_specs", []):
+        asset_id = str(spec.get("character_asset_id") or "")
+        if asset_id not in active_ids:
+            continue
+        height = spec.get("canonical_height_m")
+        if height in (None, ""):
+            continue
+        entries.append({
+            "asset_id": asset_id,
+            "identity_asset_id": asset_id,
+            "name": str(spec.get("display_name") or asset_id),
+            "height_m": float(height),
+            "measurement_note": "标准站立高度",
+            "inherited": False,
+        })
+    return entries
+
+
 def _scale_rules(state: dict, panel: dict) -> str:
     specs = {str(item.get("character_asset_id")): item for item in state.get("character_scale_specs", [])}
     blocking = panel.get("character_blocking") or []
@@ -486,20 +525,29 @@ def _scale_rules(state: dict, panel: dict) -> str:
         spec = specs.get(str(item.get("asset_id") or ""), {})
         name = spec.get("display_name") or item.get("asset_id") or "角色"
         if spec:
-            height = spec.get("canonical_height_cm")
-            size_rule = f"角色设定身高固定为 {height} cm" if height not in (None, "") else f"标准相对体量为 {spec.get('scale_unit', 1.0)}（尚未填写身高）"
+            height = spec.get("canonical_height_m")
+            size_rule = f"角色标准站立高度固定为 {float(height):g}m" if height not in (None, "") else f"标准相对体量为 {spec.get('scale_unit', 1.0)}（资产库尚未填写身高）"
             parts.append(f"{name} 的{size_rule}；画面高度约占 {item.get('screen_height_ratio', '按构图')}；固定在画面{item.get('screen_position', '指定位置')}、{item.get('depth_plane', '中景')}，朝向 {item.get('facing', '按剧情')}。")
-    emitted_pairs: set[tuple[str, str]] = set()
-    for source_id in active_ids:
-        spec = specs.get(source_id, {})
-        for relation in spec.get("scale_relations", []) or []:
-            target_id = str(relation.get("target_asset_id") or "")
-            target = specs.get(target_id, {})
-            pair = tuple(sorted((source_id, target_id)))
-            if target and target_id in active_ids and pair not in emitted_pairs:
-                emitted_pairs.add(pair)
-                parts.append(f"{target.get('display_name')} 与 {spec.get('display_name')} 的高度比例固定为 {relation.get('value')}，允许误差 {relation.get('tolerance', .03)}。")
     return "\n".join(parts) or "角色比例遵循已确认的角色设定图与场面调度，不因填满画面而改变叙事体量。"
+
+
+def _panel_scale_contract(state: dict, panel: dict) -> str:
+    active_ids = {
+        str(item.get("asset_id") or "")
+        for item in panel.get("character_blocking", []) or []
+        if item.get("asset_id")
+    }
+    return scale_contract_text(_active_scale_entries(state, active_ids))
+
+
+def _group_scale_contract(state: dict, group: dict) -> str:
+    active_ids = {
+        str(item.get("asset_id") or "")
+        for panel in group.get("panels", []) or []
+        for item in panel.get("character_blocking", []) or []
+        if item.get("asset_id")
+    }
+    return scale_contract_text(_active_scale_entries(state, active_ids))
 
 
 def _panel_prompt(state: dict, episode: dict, group: dict, panel: dict, mode: str, reference_tags: list[str]) -> str:
@@ -524,6 +572,7 @@ def _panel_prompt(state: dict, episode: dict, group: dict, panel: dict, mode: st
 {bridge_rule}
 {out_rule}
 角色比例与站位：
+{_panel_scale_contract(state, panel)}
 {_scale_rules(state, panel)}
 参考素材：
 {ref_block or '无额外图片参考；仍须遵循以上场景与角色规格。'}
@@ -582,18 +631,20 @@ def _sheet_prompt(state: dict, episode: dict, group: dict, mode: str, reference_
     layout = str(group.get("layout") or "3x3")
     capacity = int(group.get("panel_capacity") or 9)
     mode_rule = (
-        "黑白灰动画分镜稿：明确剪影、景别和动作方向；禁止彩色，禁止文字、字幕、镜号或说明栏。"
+        "手绘影视分镜线稿：使用铅笔、炭笔和墨线的黑白灰线描，保留可见但干净的排线、构图辅助线感与明暗块；人物、场景、道具只以分镜草图表达，不做材质、皮肤、毛发或景深的精细渲染。禁止三维渲染、CGI、卡通成片、写实照片、灰阶电影剧照、黏土质感或彩色；禁止文字、字幕、镜号或说明栏。"
         if mode == "bw" else
         "彩色动画电影关键帧分镜板：所有格共享同一美术风格、主光方向、色温、天气和色彩分级；禁止文字、字幕、镜号或说明栏。"
     )
-    scale = _scale_rules(state, (group.get("panels") or [{}])[0])
+    scale = _group_scale_contract(state, group)
     episode_brief = str(state.get("episode_storyboard_brief") or "").strip()[:4200]
     beats: list[str] = []
+    blocking_rules: list[str] = []
     for index, panel in enumerate(group.get("panels", []), start=1):
         bridge = "这是承接上一板末格的定位格，不推进表演。" if panel.get("bridge_type") == "in" else ""
         bridge += "这是供下一板复用的大全景定位格。" if panel.get("bridge_type") == "out" else ""
         beat = str(panel.get("narrative_beat") or "")[:650]
         beats.append(f"格 {index}：{panel.get('shot_type')}、{panel.get('camera_angle')}；{beat}。{bridge}")
+        blocking_rules.append(f"格 {index}：{_scale_rules(state, panel)}")
     return f"""生成一张且仅一张横向 16:9 动画故事分镜板。整张画布必须是一个完整的 {layout}（共 {capacity} 格）连续宫格，从左到右、从上到下阅读；所有格必须完整显示在同一张图中，不得输出单张镜头、拼贴海报、角色设定页或额外画面。格与格之间使用细而清晰的等宽深色边框，不添加任何可读文字或数字。
 
 {mode_rule}
@@ -605,6 +656,9 @@ def _sheet_prompt(state: dict, episode: dict, group: dict, mode: str, reference_
 
 本板镜头顺序：
 {'\n'.join(beats)}
+
+逐格构图与站位约束（每一格独立执行，不得把任意一格的站位、体量或朝向随意挪用到另一格）：
+{'\n'.join(blocking_rules)}
 
 参考素材会作为图像输入按连续性优先顺序附带：场景光影锚图、上一板定位格、同组黑白板（如有）、当前出场资产。严格继承这些参考图的角色身份、比例、站位和光影；没有有效图片时仍须遵循上述文字约束。
 
@@ -886,7 +940,11 @@ def _compile_video_prompt(state: dict, episode: dict, group: dict, mode: str) ->
     ]
     active_assets = {item.get("asset_id") for panel in group.get("panels", []) for item in panel.get("character_blocking", []) or []}
     if active_assets:
-        parts.append("角色比例：" + "；".join(f"{specs[aid].get('display_name')}={specs[aid].get('scale_unit', 1.0)}" for aid in active_assets if aid in specs) + "。")
+        scale_contract = scale_contract_text(_active_scale_entries(state, {str(aid) for aid in active_assets if aid}))
+        if scale_contract:
+            parts.append(scale_contract)
+        else:
+            parts.append("角色比例：" + "；".join(f"{specs[aid].get('display_name')}={specs[aid].get('scale_unit', 1.0)}" for aid in active_assets if aid in specs) + "。")
     start = 0.0
     for index, panel in enumerate(group.get("panels", []), start=1):
         if not panel.get("performance"):
@@ -1056,6 +1114,8 @@ def get_state(pid: str, db: Session = Depends(get_db)):
     doc, state = _read_doc(db, pid, KIND)
     fingerprint = _episode_source_fingerprint(episode, prompts, global_visual, art_direction)
     response_state = _annotate_stale(state or _default_state(pid, fingerprint), fingerprint)
+    response_state["character_scale_specs"] = _asset_specs(episode)
+    _normalize_scale_relations(response_state)
     response_state.setdefault("image_prompt_status", "not_generated")
     response_state.setdefault("image_prompt_system", CONTINUOUS_STORYBOARD_PROMPT_SYSTEM)
     response_state.setdefault("episode_storyboard_brief", "")
@@ -1080,11 +1140,6 @@ def create_plan(pid: str, db: Session = Depends(get_db)):
                 "image_prompt_status": previous.get("image_prompt_status"),
             })
             state["plan_history"] = history[-5:]
-            old_specs = {str(item.get("character_asset_id")): item for item in previous.get("character_scale_specs", []) if isinstance(item, dict)}
-            for spec in state.get("character_scale_specs", []):
-                old = old_specs.get(str(spec.get("character_asset_id")))
-                if old and old.get("canonical_height_cm") not in (None, ""):
-                    spec["canonical_height_cm"] = old["canonical_height_cm"]
             _normalize_scale_relations(state)
             state["active_render_mode"] = previous.get("active_render_mode") or state["active_render_mode"]
             state["default_provider"] = previous.get("default_provider") or state["default_provider"]
@@ -1280,6 +1335,7 @@ def rebuild_group(pid: str, group_id: str, body: dict, db: Session = Depends(get
         density_mode, suggested, _score = _density(
             str(segment.get("original_script_text") or "") + "\n" + str(segment.get("director_description") or ""),
             prompt,
+            float(segment.get("duration") or 0),
         )
         capacity = _capacity_for(density_mode, suggested)
         bridge_in_source = None

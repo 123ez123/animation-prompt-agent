@@ -25,6 +25,7 @@ from ..models import Document, Job, Project
 from ..services.ai_clients import ark_video_client, image_gen_client
 from ..services.operation_logs import add_operation_log
 from ..services.provenance import stable_fingerprint
+from ..services.character_scale import canonical_height_m, character_scale_entries, scale_contract_text
 from ..services.storage import project_data_dir, storyboard_dir
 
 router = APIRouter(prefix="/api/projects/{pid}/storyboard", tags=["storyboard"])
@@ -814,6 +815,10 @@ def _video_reference_manifest(
             })
             continue
         media["asset_id"] = asset_id
+        if asset and asset.get("type") == "character":
+            media["canonical_height_m"] = canonical_height_m(asset, assets)
+            media["height_measurement_note"] = asset.get("height_measurement_note") or "标准站立高度"
+            media["identity_asset_id"] = asset.get("base_asset_id") or asset_id
         selected.append(media)
         manifest_items.append({
             "asset_id": asset_id,
@@ -821,6 +826,9 @@ def _video_reference_manifest(
             "media_type": str(media.get("media_type") or media.get("mediaType") or "image"),
             "url": str(media.get("url") or ""),
             "source": source,
+            "canonical_height_m": media.get("canonical_height_m"),
+            "height_measurement_note": media.get("height_measurement_note", ""),
+            "identity_asset_id": media.get("identity_asset_id", ""),
         })
 
     seen_extra: set[tuple[str, str]] = set()
@@ -840,6 +848,11 @@ def _video_reference_manifest(
             })
             continue
         seen_extra.add(key)
+        asset = assets.get(asset_id) or {}
+        if asset.get("type") == "character":
+            media["canonical_height_m"] = canonical_height_m(asset, assets)
+            media["height_measurement_note"] = asset.get("height_measurement_note") or "标准站立高度"
+            media["identity_asset_id"] = asset.get("base_asset_id") or asset_id
         selected.append(media)
         manifest_items.append({
             "asset_id": asset_id,
@@ -847,6 +860,9 @@ def _video_reference_manifest(
             "media_type": str(media.get("media_type") or media.get("mediaType") or "image"),
             "url": key[1],
             "source": "canvas_extra",
+            "canonical_height_m": media.get("canonical_height_m"),
+            "height_measurement_note": media.get("height_measurement_note", ""),
+            "identity_asset_id": media.get("identity_asset_id", ""),
         })
 
     image_index = 0
@@ -1465,6 +1481,9 @@ def _build_video_content(
     voice_count = 0
     content: list[dict] = []
     image_ref_lines: list[str] = []
+    scale_entries: list[dict] = []
+    image_tag_by_asset_id: dict[str, str] = {}
+    seen_scale_identities: set[str] = set()
     voice_refs: list[tuple[int, str, str]] = []
     stats = {
         "images": 0, "audio": 0, "skipped": 0,
@@ -1510,7 +1529,21 @@ def _build_video_content(
                 stats["skipped"] += 1
                 continue
             image_count += 1
-            image_ref_lines.append(f"@image{image_count}：{role or '视觉参考'} — {name}")
+            image_tag = f"@image{image_count}"
+            height = ref.get("canonical_height_m")
+            height_note = f"；{ref.get('height_measurement_note') or '标准站立高度'}={float(height):g}m" if height else ""
+            image_ref_lines.append(f"{image_tag}：{role or '视觉参考'} — {name}{height_note}")
+            if asset_id:
+                image_tag_by_asset_id[asset_id] = image_tag
+            identity_id = str(ref.get("identity_asset_id") or asset_id or name)
+            if height and identity_id not in seen_scale_identities:
+                seen_scale_identities.add(identity_id)
+                scale_entries.append({
+                    "asset_id": asset_id,
+                    "name": name,
+                    "height_m": float(height),
+                    "measurement_note": ref.get("height_measurement_note") or "标准站立高度",
+                })
             content.append({"type": "image_url", "image_url": {"url": uri}, "role": "reference_image"})
             stats["images"] += 1
             stats["image_source_bytes"] += source_bytes
@@ -1562,6 +1595,9 @@ def _build_video_content(
             reference_parts.append("【逐句台词—音色绑定｜必须执行】\n" + "\n".join(cue_lines))
     if image_ref_lines:
         reference_parts.append("当前视觉参考素材\n" + "\n".join(image_ref_lines))
+    scale_text = scale_contract_text(scale_entries, image_tag_by_asset_id)
+    if scale_text:
+        reference_parts.append(scale_text)
 
     # 绑定块完整保留；正文按结构压缩，不能再直接切掉尾部镜头与声音约束。
     reference_prefix = "\n\n".join(reference_parts)
@@ -1707,15 +1743,25 @@ async def _render_image(
         TYPE_CN: dict[str, str] = {"character": "角色", "location": "场景", "prop": "道具", "vehicle": "载具"}
 
         asset_tag_lines: list[str] = []
+        image_tag_by_asset_id: dict[str, str] = {}
         for i, (aid, _uri) in enumerate(asset_data_uris, start=1):
             info = asset_info_map.get(aid, {})
             type_cn = TYPE_CN.get(info.get("type", ""), "资产")
             name = info.get("name", aid)
             notes = info.get("notes", "")
             tag_line = f"@image{i}：{type_cn}参考 — {name}"
+            image_tag_by_asset_id[aid] = f"@image{i}"
+            height_m = canonical_height_m(info, asset_info_map)
+            if height_m is not None:
+                tag_line += f"；标准站立高度 {height_m:g}m"
             if notes:
                 tag_line += f"（{notes}）"
             asset_tag_lines.append(tag_line)
+
+        scale_entries = character_scale_entries(
+            [aid for aid, _uri in asset_data_uris], asset_info_map,
+        )
+        scale_block = scale_contract_text(scale_entries, image_tag_by_asset_id)
 
         # ── 3b. 画布连线参考图标签（canvas sources 用 @图N 格式）──
         canvas_tag_lines: list[str] = []
@@ -1751,6 +1797,8 @@ async def _render_image(
         all_tag_lines = asset_tag_lines + canvas_tag_lines + style_tag_lines
         if all_tag_lines:
             asset_block = "当前参考素材\n" + "\n".join(all_tag_lines) + "\n"
+            if scale_block:
+                asset_block += "\n" + scale_block + "\n"
             # 插入到 prompt 开头（在「生成规格」之后，如果有的话）
             if clean_prompt.startswith("生成规格"):
                 # 找到「生成规格」行结束位置

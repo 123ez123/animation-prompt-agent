@@ -35,10 +35,57 @@ from ..services.auth import current_user, can_access_project
 from ..services.project_context import get_project_visual_style
 from ..services.provenance import stable_fingerprint
 from ..services.job_recovery import get_resume_data, set_resume_data
+from ..services.character_scale import canonical_height_m, character_scale_entries, scale_contract_text
 
 logger = logging.getLogger(__name__)
 
 router = APIRouter(prefix="/api", tags=["ai"])
+
+
+def _sync_storyboard_prompt_nodes(
+    storyboard: dict,
+    results: list[dict],
+    previous_prompts: dict[str, str],
+) -> int:
+    """Refresh untouched scripted canvas nodes after AI rewrites prompts.
+
+    The prompt document is authoritative for automatic segment nodes, but a
+    user-edited canvas prompt must survive. A node is refreshed only when its
+    current text is empty or still equals the previous generated text.
+    """
+    latest = {
+        str(item.get("segment_id") or ""): str(item.get("prompt") or "")
+        for item in results
+        if item.get("segment_id") and item.get("prompt")
+    }
+    changed = 0
+    for node in storyboard.get("nodes", []):
+        if not isinstance(node, dict) or node.get("type") != "storyboardNode":
+            continue
+        data = node.get("data") if isinstance(node.get("data"), dict) else {}
+        segment_id = str(data.get("segmentId") or node.get("id") or "")
+        new_text = latest.get(segment_id, "")
+        if not new_text:
+            continue
+        old_text = str(previous_prompts.get(segment_id) or "")
+        current_text = str(data.get("preview") or data.get("prompt") or "")
+        if data.get("promptUserEdited") and current_text and (not old_text or current_text != old_text):
+            continue
+        data["preview"] = new_text
+        data["prompt"] = new_text
+        prompt_document = data.get("promptDocument")
+        if isinstance(prompt_document, dict):
+            references = prompt_document.get("references") if isinstance(prompt_document.get("references"), list) else []
+            data["promptDocument"] = {
+                "text": new_text,
+                "segments": [{"type": "text", "text": new_text}],
+                "references": references,
+            }
+        data["promptSourceHash"] = stable_fingerprint(new_text)
+        data["promptUserEdited"] = False
+        node["data"] = data
+        changed += 1
+    return changed
 
 ANALYSIS_LONG_SCRIPT_THRESHOLD = 3000
 ANALYSIS_BATCH_CHAR_LIMIT = 2000
@@ -84,6 +131,8 @@ DIRECTING_STATEMENT_RULES = """\
 _ART_ANCHOR_INSTRUCTION = """\
 - 若提供了「美术定调文字约束」：把该场景的光照、主色调、对比度、空气/氛围写进对应段提示词；机位与构图仍按导演阐述执行。美术定调图片不属于模型输入，不得写成 @imageN。
 """
+
+
 
 
 def _pid() -> str:
@@ -620,6 +669,8 @@ def _video_prompt_provenance(
             "asset_id": asset_id,
             "path": asset.get("path", ""),
             "status": asset.get("status", ""),
+            "canonical_height_m": canonical_height_m(asset, asset_map),
+            "height_measurement_note": asset.get("height_measurement_note", ""),
         })
     anchor = art_anchors.get(str(segment.get("scene") or ""), {})
     return {
@@ -1070,6 +1121,9 @@ def _build_batch_multimodal_prompt(
             line += f"；角色音色={voice_tag_by_aid[aid]}"
         if a.get("notes"):
             line += f" — {_safe_visual_asset_text(a['notes'])}"
+        height_m = canonical_height_m(a, asset_map)
+        if a.get("type") == "character" and height_m is not None:
+            line += f"；标准站立高度={height_m:g}m"
         if a.get("state_changes"):
             line += f"；状态变化={_safe_visual_asset_text(a.get('state_changes'))}"
         if a.get("type") == "sound" and a.get("voice_profile"):
@@ -1083,6 +1137,8 @@ def _build_batch_multimodal_prompt(
         asset_text_lines.append(line)
 
     asset_text_block = "\n".join(f"- {l}" for l in asset_text_lines) if asset_text_lines else "（无）"
+    scale_entries = character_scale_entries(all_asset_ids, asset_map)
+    scale_text = scale_contract_text(scale_entries, image_tag_by_aid)
 
     # ── 每段上下文 ──
     total = len(segments)
@@ -1137,6 +1193,9 @@ def _build_batch_multimodal_prompt(
 ## 全部资产清单
 {asset_text_block}
 
+## 全局角色体量设定
+{scale_text or '当前关联角色尚未填写标准站立高度；不得自行编造精确身高或比例。'}
+
 ## 所有分段（共 {total} 段）
 {segments_text}
 """
@@ -1150,9 +1209,11 @@ def _build_batch_multimodal_prompt(
     for aid, tag, type_cn, data_uri in image_refs:
         a = asset_map.get(aid) or {}
         name = a.get("name", aid)
+        height_m = canonical_height_m(a, asset_map)
+        height_note = f"；标准站立高度={height_m:g}m" if a.get("type") == "character" and height_m is not None else ""
         user_content.append({
             "type": "text",
-            "text": f"📷 {tag} = @资产「{name}」({type_cn}) 参考图：",
+            "text": f"📷 {tag} = @资产「{name}」({type_cn}) 参考图{height_note}：",
         })
         user_content.append({
             "type": "image_url",
@@ -1202,6 +1263,9 @@ def _build_batch_multimodal_prompt(
 - 只要存在 @AudioN，本段还必须写“对白 / 音色绑定”区块：按实际发生顺序逐轮列出`角色名（@AudioN）：“原文台词”`，每一句原文台词只能绑定一个角色音色；没有对白的角色必须明确“无台词，不发声”。禁止只写“使用对应音色”这类笼统描述。
 - “声音”区块必须重申：对白期间只保留当前说话角色的音色，不得串音、换音、添加旁白或路人台词；环境声和音乐只能做低位衬底，不得覆盖对白。
 - 结合参考图的视觉特征，用 @imageN + @资产名 标注各资产的关键视觉描述；不要把多个角色共用同一个 @imageN
+- 已提供“全局角色体量设定”时，最终提示词必须原样保留每个角色的米制标准高度、身体落点参照和同框比例，并明确景别/透视不得改变真实体量；禁止根据图片画面占比重新猜测身高
+- 每段必须增加“体量参照物”区块：先观察本段真正上传的场景/道具参考图，选择图中确实可见的门框、工作台、车辆、楼层或家具作为第三尺度证据，写成“角色A头顶约到角色B膝盖”“角色C约等于图中两扇门叠高/约5层楼高（15m）”；严禁引用图中不存在的物体
+- 如果真实比例导致原动作够不到工作台、门把手或另一角色，必须保持剧情目的并重新设计合理调度，例如让大角色俯身递到地面附近；禁止发明踏板、梯子或垫脚物，也禁止缩放角色迁就动作
 - 三人以上、多人同房间、正反打、桌边对坐、门窗/桌椅/杯子等位置关系必须包含“GEO 空间图”区块，写清画面左/右、门/窗/桌/椅地标、角色坐站位置、朝向、距离和道具移动路径
 - 同一物理房间的连续分段必须重复或明确更新 GEO 空间图，禁止只写“延续上一段”
 - 输出设置不得臆造界面没有提供的帧率、分辨率或编码参数；未提供时只写“使用平台当前设置/最高可用原生分辨率”，不要写 24fps、25fps、30fps 等具体帧率
@@ -1287,6 +1351,9 @@ def _build_single_multimodal_prompt(
             line += f"；角色音色={voice_tag_by_aid[aid]}"
         if a.get("notes"):
             line += f" — {_safe_visual_asset_text(a['notes'])}"
+        height_m = canonical_height_m(a, asset_map)
+        if a.get("type") == "character" and height_m is not None:
+            line += f"；标准站立高度={height_m:g}m"
         if a.get("state_changes"):
             line += f"；状态变化={_safe_visual_asset_text(a.get('state_changes'))}"
         if a.get("type") == "sound" and a.get("voice_profile"):
@@ -1300,6 +1367,8 @@ def _build_single_multimodal_prompt(
         asset_text_lines.append(line)
 
     asset_text_block = "\n".join(f"- {l}" for l in asset_text_lines) if asset_text_lines else "（无）"
+    scale_entries = character_scale_entries(seg_asset_ids, asset_map)
+    scale_text = scale_contract_text(scale_entries, image_tag_by_aid)
 
     text_context = f"""## 完整剧本（全局上下文）
 {full_script[:8000]}{"…(剧本过长已截断)" if len(full_script) > 8000 else ""}
@@ -1319,6 +1388,9 @@ def _build_single_multimodal_prompt(
 
 ## 关联资产清单
 {asset_text_block}
+
+## 全局角色体量设定
+{scale_text or '当前关联角色尚未填写标准站立高度；不得自行编造精确身高或比例。'}
 """
 
     user_content: list[dict[str, Any]] = [
@@ -1328,9 +1400,11 @@ def _build_single_multimodal_prompt(
     for aid, tag, type_cn, data_uri in image_refs:
         a = asset_map.get(aid) or {}
         name = _safe_visual_asset_text(a.get("name", aid))
+        height_m = canonical_height_m(a, asset_map)
+        height_note = f"；标准站立高度={height_m:g}m" if a.get("type") == "character" and height_m is not None else ""
         user_content.append({
             "type": "text",
-            "text": f"📷 {tag} = @资产「{name}」({type_cn}) 参考图：",
+            "text": f"📷 {tag} = @资产「{name}」({type_cn}) 参考图{height_note}：",
         })
         user_content.append({
             "type": "image_url",
@@ -1362,6 +1436,9 @@ def _build_single_multimodal_prompt(
 - 只要存在 @AudioN，本段还必须写“对白 / 音色绑定”区块：按实际发生顺序逐轮列出`角色名（@AudioN）：“原文台词”`，每一句原文台词只能绑定一个角色音色；没有对白的角色必须明确“无台词，不发声”。禁止只写“使用对应音色”这类笼统描述。
 - “声音”区块必须重申：对白期间只保留当前说话角色的音色，不得串音、换音、添加旁白或路人台词；环境声和音乐只能做低位衬底，不得覆盖对白。
 - 结合参考图的视觉特征，在提示词中用 @imageN + @资产名 标注各资产的关键视觉描述；不要把多个角色共用同一个 @imageN
+- 已提供“全局角色体量设定”时，最终提示词必须原样保留每个角色的米制标准高度、身体落点参照和同框比例，并明确景别/透视不得改变真实体量；禁止根据图片画面占比重新猜测身高
+- 必须增加“体量参照物”区块：先观察真正上传的场景/道具参考图，选择图中确实可见的门框、工作台、车辆、楼层或家具作为第三尺度证据，写清角色与该物体的具体高度关系；严禁引用图中不存在的物体
+- 如果真实比例导致动作够不到工作台、门把手或另一角色，必须保持剧情目的并重新设计合理调度；禁止发明踏板、梯子或垫脚物，也禁止缩放角色迁就动作
 - 三人以上、多人同房间、正反打、桌边对坐、门窗/桌椅/杯子等位置关系必须包含“GEO 空间图”区块，写清画面左/右、门/窗/桌/椅地标、角色坐站位置、朝向、距离和道具移动路径
 - 同一物理房间的连续分段必须重复或明确更新 GEO 空间图，禁止只写“延续上一段”
 - 输出设置不得臆造界面没有提供的帧率、分辨率或编码参数；未提供时只写“使用平台当前设置/最高可用原生分辨率”，不要写 24fps、25fps、30fps 等具体帧率
@@ -2840,12 +2917,32 @@ async def _run_prompt_generation(pid: str, job_id: str, episode_data: dict):
 
         # ── 一次性保存 ──
         doc = db.query(Document).filter_by(project_id=pid, kind="prompts").first()
+        previous_prompts: dict[str, str] = {}
+        if doc:
+            try:
+                previous_prompts = {
+                    str(item.get("segment_id") or ""): str(item.get("prompt") or "")
+                    for item in json.loads(doc.data).get("prompts", [])
+                    if isinstance(item, dict) and item.get("segment_id")
+                }
+            except (TypeError, json.JSONDecodeError):
+                previous_prompts = {}
         if doc:
             doc.data = json.dumps({"prompts": results}, ensure_ascii=False)
             doc.version = doc.version + 1
         else:
             db.add(Document(project_id=pid, kind="prompts",
                            data=json.dumps({"prompts": results}, ensure_ascii=False), version=1))
+
+        storyboard_doc = db.query(Document).filter_by(project_id=pid, kind="storyboard").first()
+        if storyboard_doc:
+            try:
+                storyboard_data = json.loads(storyboard_doc.data)
+            except (TypeError, json.JSONDecodeError):
+                storyboard_data = {}
+            if _sync_storyboard_prompt_nodes(storyboard_data, results, previous_prompts):
+                storyboard_doc.data = json.dumps(storyboard_data, ensure_ascii=False)
+                storyboard_doc.version = storyboard_doc.version + 1
 
         skipped = [p for p in results if p.get("_skipped")]
         ok_count = len(results) - len(skipped)

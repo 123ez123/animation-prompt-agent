@@ -87,6 +87,7 @@ export default function ContinuousStoryboardPage() {
   const activePromptReady = Boolean(
     activeGroup?.image_prompt_versions?.some((item: any) => item?.mode === mode)
   );
+  const activeGroupGenerating = activeGroup?.status === "generating";
 
   useEffect(() => {
     if (!pid || !activeGroup) { setImagePrompt(""); return; }
@@ -192,6 +193,10 @@ export default function ContinuousStoryboardPage() {
     if (!pid) return;
     try {
       const result = await renderContinuousStoryboardGroup(pid, groupId, mode, provider);
+      patchState((draft) => {
+        const target = draft.groups.find((item) => item.group_id === groupId);
+        if (target) target.status = "generating";
+      });
       watchJob(result.job_id, `分镜组 ${groupId} 生成`);
     } catch (error: any) {
       message.error(error?.response?.data?.detail || "提交分镜组生成失败");
@@ -202,6 +207,7 @@ export default function ContinuousStoryboardPage() {
     if (!pid || !state) return;
     try {
       const result = await batchRenderContinuousStoryboard(pid, mode, provider);
+      patchState((draft) => { draft.groups.forEach((item) => { item.status = "generating"; }); });
       watchJob(result.job_id, `本集${mode === "bw" ? "黑白分镜" : "彩色关键帧"}批量生成`, result.total);
     } catch (error: any) {
       message.error(error?.response?.data?.detail || "提交批量生成失败");
@@ -296,7 +302,10 @@ export default function ContinuousStoryboardPage() {
           {activeGroup && <Space direction="vertical" size={16} style={{ width: "100%" }}>
             <Card size="small" title={<Space><Typography.Text strong>{activeGroup.group_id} · {activeGroup.title}</Typography.Text><Tag>{activeGroup.layout}</Tag></Space>} extra={<Space><Segmented size="small" value={mode} onChange={(value) => setMode(value as ContinuousStoryboardMode)} options={[{ label: "黑白", value: "bw" }, { label: "彩色", value: "color" }]} /><Button type="primary" icon={<ReloadOutlined />} disabled={!!job || !activePromptReady} onClick={() => renderGroup(activeGroup.group_id)}>生成此宫格</Button><Tooltip title="下载宫格、视频提示词和镜头 JSON"><Button icon={<DownloadOutlined />} onClick={exportGroup}>导出</Button></Tooltip></Space>}>
               <Alert type="info" showIcon message="一组即一张宫格图" description="模型直接生成一张完整的 4/9/16 格分镜板；每一格均为 16:9。不会先生成散格再作为主要产物拼接。跨场景接续时，下一张板的首格会由上一张板末格强制回填。" style={{ marginBottom: 12 }} />
-              {groupSheet(activeGroup, mode) ? <div><img src={resolveUrl(groupSheet(activeGroup, mode), pid || "")} alt={`${activeGroup.group_id} 连续多宫格分镜板`} style={{ width: "100%", display: "block", borderRadius: 6, background: "#111" }} /></div> : <div style={{ aspectRatio: "16 / 9", display: "grid", placeItems: "center", background: "#202020", color: "#888", borderRadius: 6 }}>待生成一张 {activeGroup.panel_capacity} 格连续分镜板</div>}
+              <div className={`continuous-storyboard-sheet${activeGroupGenerating ? " continuous-storyboard-sheet--generating" : ""}`}>
+                {groupSheet(activeGroup, mode) ? <img src={resolveUrl(groupSheet(activeGroup, mode), pid || "")} alt={`${activeGroup.group_id} 连续多宫格分镜板`} /> : <div className="continuous-storyboard-sheet-placeholder">待生成一张 {activeGroup.panel_capacity} 格连续分镜板</div>}
+                {activeGroupGenerating && <div className="continuous-storyboard-sheet-glass" role="status" aria-live="polite"><div className="continuous-storyboard-sheet-orbit"><PictureOutlined /></div><strong>正在绘制手绘分镜板…</strong><span>任务在后台持续运行，可切换页面</span></div>}
+              </div>
             </Card>
 
             <Card size="small" title="本张宫格的生成提示词">
@@ -313,15 +322,16 @@ export default function ContinuousStoryboardPage() {
 
           <Space direction="vertical" size={16} style={{ width: "100%" }}>
             <Collapse items={[{ key: "advanced", label: "高级设置（身高与模型）", children: <Space direction="vertical" size={16} style={{ width: "100%" }}>
-              <Card size="small" title="角色设定身高" extra={<Tag>{state.character_scale_specs.length}</Tag>}>
-                <Typography.Paragraph type="secondary" style={{ fontSize: 12 }}>填写厘米，系统自动计算角色之间的比例并写入提示词。</Typography.Paragraph>
+              <Card size="small" title="角色体量（来自资产库）" extra={<Tag>{state.character_scale_specs.length}</Tag>}>
+                <Typography.Paragraph type="secondary" style={{ fontSize: 12 }}>连续分镜只读取项目全局资产数据，避免这里再维护另一份身高。</Typography.Paragraph>
                 <Space direction="vertical" style={{ width: "100%" }} size={8}>
-                  {state.character_scale_specs.map((spec, index) => <div key={spec.character_asset_id} style={{ display: "grid", gridTemplateColumns: "1fr 86px", gap: 6, alignItems: "center" }}><Typography.Text ellipsis title={spec.display_name}>{spec.display_name}</Typography.Text><Input value={spec.canonical_height_cm ?? ""} placeholder="身高" onChange={(event) => patchState((draft) => { draft.character_scale_specs[index].canonical_height_cm = event.target.value ? Number(event.target.value) : null; })} suffix="cm" /></div>)}
+                  {state.character_scale_specs.map((spec) => <div key={spec.character_asset_id} style={{ display: "flex", justifyContent: "space-between", gap: 8 }}><Typography.Text ellipsis title={spec.display_name}>{spec.display_name}</Typography.Text><Typography.Text strong>{spec.canonical_height_m != null ? `${Number(spec.canonical_height_m).toFixed(3).replace(/0+$/, "").replace(/\.$/, "")}m` : "未设置"}</Typography.Text></div>)}
                 </Space>
-                <Button icon={<SaveOutlined />} loading={saving} onClick={save} style={{ marginTop: 12 }}>保存身高设置</Button>
+                <Button onClick={() => navigate(`/projects/${pid}/assets`)} style={{ marginTop: 12 }}>前往资产库修改</Button>
               </Card>
               <Card size="small" title="图片模型">
                 <Select value={provider} onChange={setProvider} style={{ width: "100%" }} options={[{ value: "default", label: "跟随图片服务" }, { value: "gpt-image-2", label: "GPT Image 2" }, { value: "nano-banana", label: "Nano Banana" }]} />
+                <Button icon={<SaveOutlined />} loading={saving} onClick={save} style={{ marginTop: 10 }}>保存模型设置</Button>
               </Card>
             </Space> }]} />
             <Card size="small" title="场景光影锚图" extra={<Tag>{state.scene_continuity_specs.length}</Tag>}>

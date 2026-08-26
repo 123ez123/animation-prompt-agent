@@ -448,6 +448,7 @@ function serializeCanvasPayload(nodes: Node[], edges: Edge[], viewport?: CanvasV
           status: n.data?.status, assetChips: n.data?.assetChips,
           renderJobId: n.data?.renderJobId, imagePool: updatedPool,
           generationMode: n.data?.generationMode,
+          promptUserEdited: n.data?.promptUserEdited,
           mediaUsage: n.data?.mediaUsage, name: n.data?.name, model: n.data?.model, ratio: n.data?.ratio,
           generationError: n.data?.generationError,
           versions: n.data?.versions, currentVersionId: n.data?.currentVersionId,
@@ -1527,6 +1528,7 @@ function InnerCanvas({
         updateNodeDataStable(detail.nodeId, {
           preview: detail.prompt,
           prompt: detail.prompt,
+          promptUserEdited: true,
           ...(detail.promptDocument ? { promptDocument: detail.promptDocument } : {}),
           ...(typeof detail.name === "string" && detail.name.trim() ? { name: detail.name.trim() } : {}),
         });
@@ -2385,13 +2387,13 @@ function InnerCanvas({
                     // Debounce sync to node data (avoids per-keystroke full state update)
                     if (inspectorDebounceRef.current) clearTimeout(inspectorDebounceRef.current);
                     inspectorDebounceRef.current = setTimeout(() => {
-                      updateNodeData(selectedNode!.id, { preview: e.target.value, prompt: e.target.value });
+                      updateNodeData(selectedNode!.id, { preview: e.target.value, prompt: e.target.value, promptUserEdited: true });
                     }, 300);
                   }}
                   onCommit={(value) => {
                     if (inspectorDebounceRef.current) clearTimeout(inspectorDebounceRef.current);
                     setInspectorPromptDraft(value);
-                    updateNodeData(selectedNode.id, { preview: value, prompt: value });
+                    updateNodeData(selectedNode.id, { preview: value, prompt: value, promptUserEdited: true });
                   }}
                 />
               </div>
@@ -3613,6 +3615,7 @@ export default function StoryboardCanvasPage() {
               preview: resolvedPreview || pmap[sid] || "",
               prompt: resolvedPreview || pmap[sid] || "",
               promptDocument: automaticPromptDocument(sid, resolvedPreview || pmap[sid] || "", n.data?.promptDocument),
+              promptUserEdited: Boolean(n.data?.promptUserEdited),
               imageUrl: n.data?.imageUrl || "",
               status: n.data?.status || "none",
               renderJobId: n.data?.renderJobId,

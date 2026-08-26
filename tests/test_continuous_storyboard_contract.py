@@ -5,8 +5,8 @@ def _episode() -> dict:
     return {
         "episode": {"director_overview": "整集保持同一场景中的光影、空间和角色比例连续。"},
         "assets": [
-            {"id": "C_AWU", "type": "character", "name": "阿呜", "notes": "少年角色", "path": "/files/p/C_AWU.png"},
-            {"id": "C_MINI", "type": "character", "name": "微缩炎狮", "notes": "掌心迷你机甲", "path": "/files/p/C_MINI.png"},
+            {"id": "C_AWU", "type": "character", "name": "阿呜", "notes": "少年角色", "path": "/files/p/C_AWU.png", "canonical_height_m": 1.6},
+            {"id": "C_MINI", "type": "character", "name": "微缩炎狮", "notes": "掌心迷你机甲", "path": "/files/p/C_MINI.png", "canonical_height_m": 0.32},
         ],
         "segments": [
             {"segment_id": "S01", "scene": "街道", "duration": 8, "asset_ids": ["C_AWU", "C_MINI"], "original_script_text": "阿呜与微缩炎狮在街道对话。", "director_description": "全景建立人物站位，随后中景对话。"},
@@ -18,6 +18,18 @@ def _episode() -> dict:
 def test_density_distinguishes_dialogue_and_action() -> None:
     assert _density("两个人安静对话", "单一连续镜头")[0] == "dialogue"
     assert _density("追逐、冲刺、跳跃、撞击、爆炸、变身", "镜头数：9")[0] == "action"
+
+
+def test_full_scene_dialogue_defaults_to_nine_panels_not_four() -> None:
+    mode, suggested, _score = _density("两个人安静对话，互相看见对方的反应", "镜头数：2", duration_sec=8)
+    assert mode == "normal"
+    assert suggested == 9
+
+
+def test_four_panels_are_reserved_for_a_short_single_beat() -> None:
+    mode, suggested, _score = _density("阿呜沉默看向窗外", "镜头数：1", duration_sec=4)
+    assert mode == "dialogue"
+    assert suggested == 4
 
 
 def test_ai_planning_never_selects_six_panels() -> None:
@@ -74,11 +86,35 @@ def test_sheet_prompt_requests_one_complete_multiframe_board() -> None:
     assert "不得输出单张镜头" in prompt
 
 
-def test_character_height_cm_drives_pairwise_ratio() -> None:
+def test_sheet_and_video_prompt_use_shared_physical_scale_contract() -> None:
     state = build_plan("p", _episode(), {"prompts": []}, {}, {"anchors": {}})
-    state["character_scale_specs"][0]["canonical_height_cm"] = 180
-    state["character_scale_specs"][1]["canonical_height_cm"] = 36
+    group = state["groups"][0]
+    sheet_prompt = _sheet_prompt(state, _episode(), group, "bw", [])
+    video_prompt = _compile_video_prompt(state, _episode(), group, "bw")["prompt"]
+    for text in (sheet_prompt, video_prompt):
+        assert "【全局角色体量设定｜硬约束】" in text
+        assert "身体落点参照" in text
+        assert "场景参照物" in text
+        assert "不得凭空添加参考图里不存在的参照物" in text
+        assert "禁止发明踏板、梯子、垫脚物" in text
+
+
+def test_bw_sheet_prompt_requires_hand_drawn_line_storyboard_and_per_panel_blocking() -> None:
+    state = build_plan("p", _episode(), {"prompts": []}, {}, {"anchors": {}})
+    group = state["groups"][0]
+    prompt = _sheet_prompt(state, _episode(), group, "bw", [])
+    assert "手绘影视分镜线稿" in prompt
+    assert "禁止三维渲染" in prompt
+    assert "逐格构图与站位约束" in prompt
+    assert "格 1：" in prompt
+    assert "格 2：" in prompt
+
+
+def test_character_height_m_drives_pairwise_ratio() -> None:
+    state = build_plan("p", _episode(), {"prompts": []}, {}, {"anchors": {}})
+    state["character_scale_specs"][0]["canonical_height_m"] = 1.8
+    state["character_scale_specs"][1]["canonical_height_m"] = 0.36
     _normalize_scale_relations(state)
     relations = state["character_scale_specs"][0]["scale_relations"]
     assert relations[0]["value"] == 5
-    assert relations[0]["source"] == "height_cm"
+    assert relations[0]["source"] == "height_m"

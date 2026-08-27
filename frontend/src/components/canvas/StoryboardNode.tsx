@@ -502,6 +502,31 @@ function StoryboardNode({ data, selected, id }: NodeProps) {
                 ))}
               </div>
             )}
+            {!mentionMenuOpen && draftPromptDocument.references.length > 0 && (
+              <div className="canvas-reference-chips" style={{ marginTop: 4, display: "flex", flexWrap: "wrap", gap: 3, fontSize: 9 }}>
+                <span style={{ color: "#3a4557", lineHeight: "18px" }}>已引用: </span>
+                {draftPromptDocument.references.map((reference) => {
+                  const image = availableImages.find((candidate) => reference.assetId ? candidate.assetId === reference.assetId : candidate.nodeId === reference.nodeId);
+                  const missing = !image;
+                  return <button
+                    key={reference.assetId || reference.nodeId}
+                    aria-label={`@${image?.name || reference.label}${missing ? " 无效引用" : " 移除引用"}`}
+                    onPointerDown={(event) => {
+                      event.preventDefault();
+                      event.stopPropagation();
+                      setDraftPromptDocument((document) => removePromptReference(document, reference));
+                      setDraftPrompt((text) => text.replace(`@${reference.label}`, "").replace(/ {2,}/g, " "));
+                    }}
+                    title={missing ? "资产不可用，点击移除" : "点击移除引用"}
+                    style={{
+                      background: missing ? "rgba(248,113,113,0.10)" : "rgba(112,167,255,0.08)",
+                      border: missing ? "1px solid rgba(248,113,113,0.45)" : "1px solid rgba(112,167,255,0.2)",
+                      borderRadius: 3, color: missing ? "#fca5a5" : "#70a7ff", cursor: "pointer", padding: "1px 5px", fontSize: 9,
+                    }}
+                  >@{image?.name || reference.label}{missing ? " ⚠" : " ×"}</button>;
+                })}
+              </div>
+            )}
             <div className="canvas-empty-prompt-hint">先写提示词，再选择模型并生成</div>
           </div>
         ) : (

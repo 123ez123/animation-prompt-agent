@@ -29,6 +29,8 @@ from ..services.asset_library import project_series_id, save_assets_to_series_li
 from ..services.operation_logs import add_operation_log
 from ..services.project_context import get_project_visual_style
 from ..services.provenance import stable_fingerprint
+from ..services.storage_backend import get_storage
+from ..services.job_submission import ACTIVE_STATUSES, durable_sync_receipt, find_active_duplicate, find_active_target, request_fingerprint, stamp_submission
 from ..validators import ALLOWED_AUDIO_EXTENSIONS, ALLOWED_IMAGE_EXTENSIONS, safe_name
 
 logger = logging.getLogger(__name__)
@@ -39,6 +41,22 @@ def _error_text(exc: Exception, fallback: str = "未知错误") -> str:
     return detail or f"{type(exc).__name__}: {fallback}"
 
 router = APIRouter(tags=["assets"])
+
+_ASSET_RECOVERY_BLOCKING_STATUSES = {"unknown", "reconciling", "recovering", "cancel_requested"}
+
+
+def _reuse_or_block_asset_submission(existing: Job | None, fingerprint: str, asset_label: str) -> dict | None:
+    """Never replace a receipt whose external provider outcome is unresolved."""
+    if not existing or existing.status not in ACTIVE_STATUSES:
+        return None
+    if existing.status in _ASSET_RECOVERY_BLOCKING_STATUSES:
+        raise HTTPException(
+            409,
+            f"该{asset_label}任务正在对账或状态未知；请先完成对账，确认无法恢复后再明确授权重新提交",
+        )
+    if existing.request_fingerprint == fingerprint:
+        return {"job_id": existing.id, "reused": True}
+    raise HTTPException(409, f"该{asset_label}已有不同参数的生成任务进行中；请等待完成或取消后再明确重新生成")
 
 MAX_UPLOAD = 30 * 1024 * 1024  # 30MB
 _MIME_MAP = {
@@ -628,8 +646,7 @@ async def upload_asset_file(
         manual_version = f"manual-{datetime.now().strftime('%Y%m%d-%H%M%S')}-{secrets.token_hex(3)}"
     target, relative = asset_disk_path(pid, asset, original, version=manual_version)
 
-    # 通过存储后端保存（本地/云）
-    from ..services.storage_backend import get_storage
+# 通过存储后端保存（本地/云）
     storage = get_storage()
     url = await storage.save(pid, relative, content)
 
@@ -907,22 +924,12 @@ async def generate_voice_design_sample(pid: str, aid: str, body: dict = {}, db: 
 @router.post("/api/projects/{pid}/assets/{aid}/voice-design-job")
 async def generate_voice_design_sample_job(pid: str, aid: str, body: dict = {}, db: Session = Depends(get_db)):
     """后台生成声音资产，刷新页面后也能看到生成中状态。"""
-    data, _ = _get_episode_data(pid, db)
-    asset = _find_asset(data, aid)
-    if not asset:
-        raise HTTPException(404, "资产编号不存在")
-    if asset.get("type") != "sound" or asset.get("sound_kind") != "voice":
-        raise HTTPException(400, "只有角色音色声音资产可以调用音色设计")
-
-    job_id = f"job_{secrets.token_hex(6)}"
-    job = Job(id=job_id, project_id=pid, kind="asset_voice_generate", status="running")
-    job.result = json.dumps({
-        "stage": "submitting",
-        "asset_id": aid,
-        "asset_name": asset.get("name", aid),
-    }, ensure_ascii=False)
-    db.add(job)
-
+    # The record in the episode document is the durable idempotency key for a
+    # single asset.  Keep the check and the write under the same project lock:
+    # a double click (or a retry after the HTTP response was lost) must return
+    # the already-submitted job instead of buying another provider request.
+    body = dict(body or {})
+    fingerprint = request_fingerprint({"target": aid, "kind": "asset_voice_generate", "body": body})
     def _mark_running(asset_latest: dict) -> None:
         # 中文说明：声音资产也复用 renderJobId/generation_status，
         # 这样用户离开资产页再回来，前端能继续显示“音色生成中”。
@@ -936,16 +943,42 @@ async def generate_voice_design_sample_job(pid: str, aid: str, body: dict = {}, 
             "sample_text": _normalize_voice_preview_text(str(body.get("preview_text") or asset_latest.get("sample_text") or "")),
         })
 
-    updated_asset, _ = _atomic_asset_update(pid, aid, _mark_running, db)
-    add_operation_log(
-        db,
-        project_id=pid,
-        action="asset.voice.submit",
-        status="running",
-        message=f"提交音色样本生成：{aid}",
-        detail={"asset_id": aid, "job_id": job_id},
-    )
-    db.commit()
+    with _get_project_write_lock(pid):
+        data, _ = _get_episode_data(pid, db)
+        asset = _find_asset(data, aid)
+        if not asset:
+            raise HTTPException(404, "资产编号不存在")
+        if asset.get("type") != "sound" or asset.get("sound_kind") != "voice":
+            raise HTTPException(400, "只有角色音色声音资产可以调用音色设计")
+        existing_id = str(asset.get("renderJobId") or "")
+        existing = db.query(Job).filter_by(id=existing_id).first() if existing_id else None
+        existing = existing if existing and existing.status in ACTIVE_STATUSES else find_active_target(
+            db, pid, "asset_voice_generate", "asset_id", aid
+        )
+        reuse = _reuse_or_block_asset_submission(existing, fingerprint, "音色")
+        if reuse:
+            return {**reuse, "asset": asset}
+
+        job_id = f"job_{secrets.token_hex(6)}"
+        job = Job(id=job_id, project_id=pid, kind="asset_voice_generate", status="running")
+        job.result = json.dumps({
+            "stage": "submitting",
+            "asset_id": aid,
+            "asset_name": asset.get("name", aid),
+        }, ensure_ascii=False)
+        job.resume_data = json.dumps({"asset_id": aid, "body": dict(body or {})}, ensure_ascii=False)
+        stamp_submission(job, fingerprint=fingerprint, client_request_id=str(body.get("client_request_id") or ""), provider="minimax", resume_data={"asset_id": aid, "body": body})
+        db.add(job)
+        updated_asset, _ = _atomic_asset_update(pid, aid, _mark_running, db)
+        add_operation_log(
+            db,
+            project_id=pid,
+            action="asset.voice.submit",
+            status="running",
+            message=f"提交音色样本生成：{aid}",
+            detail={"asset_id": aid, "job_id": job_id},
+        )
+        db.commit()
 
     asyncio.create_task(_run_voice_design_generation_job(pid, aid, dict(body or {}), job_id))
     return {"job_id": job_id, "asset": updated_asset}
@@ -1139,22 +1172,8 @@ async def generate_asset_image_job(pid: str, aid: str, body: dict | None = None,
     中文说明：旧接口是同步等待生图完成，用户切页面时前端反馈容易丢。
     这里先把 renderJobId 写进资产数据，再交给后台继续跑，页面回来也能恢复“生成中”。
     """
-    data, _ = _get_episode_data(pid, db)
-    asset = _find_asset(data, aid)
-    if not asset:
-        raise HTTPException(404, "资产编号不存在")
-    if asset.get("type") == "sound":
-        raise HTTPException(400, "角色音色资产不走图片生成；请使用音色编辑或上传音频样本")
-
-    job_id = f"job_{secrets.token_hex(6)}"
-    job = Job(id=job_id, project_id=pid, kind="asset_image_generate", status="running")
-    job.result = json.dumps({
-        "stage": "submitting",
-        "asset_id": aid,
-        "asset_name": asset.get("name", aid),
-    }, ensure_ascii=False)
-    db.add(job)
-
+    body = dict(body or {})
+    fingerprint = request_fingerprint({"target": aid, "kind": "asset_image_generate", "body": body})
     def _mark_running(asset_latest: dict) -> None:
         asset_latest.update({
             "generation_status": "generating",
@@ -1164,23 +1183,49 @@ async def generate_asset_image_job(pid: str, aid: str, body: dict | None = None,
             "generation_started_at": datetime.now().isoformat(timespec="seconds"),
         })
 
-    updated_asset, _ = _atomic_asset_update(pid, aid, _mark_running, db)
-    add_operation_log(
-        db,
-        project_id=pid,
-        action="asset.image.submit",
-        status="running",
-        message=f"提交资产图片生成：{aid}",
-        detail={"asset_id": aid, "job_id": job_id},
-    )
-    db.commit()
+    with _get_project_write_lock(pid):
+        data, _ = _get_episode_data(pid, db)
+        asset = _find_asset(data, aid)
+        if not asset:
+            raise HTTPException(404, "资产编号不存在")
+        if asset.get("type") == "sound":
+            raise HTTPException(400, "角色音色资产不走图片生成；请使用音色编辑或上传音频样本")
+        existing_id = str(asset.get("renderJobId") or "")
+        existing = db.query(Job).filter_by(id=existing_id).first() if existing_id else None
+        existing = existing if existing and existing.status in ACTIVE_STATUSES else find_active_target(
+            db, pid, "asset_image_generate", "asset_id", aid
+        )
+        reuse = _reuse_or_block_asset_submission(existing, fingerprint, "资产图片")
+        if reuse:
+            return {**reuse, "asset": asset}
+
+        job_id = f"job_{secrets.token_hex(6)}"
+        job = Job(id=job_id, project_id=pid, kind="asset_image_generate", status="running")
+        job.result = json.dumps({
+            "stage": "submitting",
+            "asset_id": aid,
+            "asset_name": asset.get("name", aid),
+        }, ensure_ascii=False)
+        stamp_submission(job, fingerprint=fingerprint, client_request_id=str(body.get("client_request_id") or ""), provider="runninghub", resume_data={"asset_id": aid, "body": body})
+        db.add(job)
+        updated_asset, _ = _atomic_asset_update(pid, aid, _mark_running, db)
+        add_operation_log(
+            db,
+            project_id=pid,
+            action="asset.image.submit",
+            status="running",
+            message=f"提交资产图片生成：{aid}",
+            detail={"asset_id": aid, "job_id": job_id},
+        )
+        db.commit()
 
     asyncio.create_task(_run_asset_image_generation_job(pid, aid, dict(body or {}), job_id))
     return {"job_id": job_id, "asset": updated_asset}
 
 
 @router.post("/api/projects/{pid}/assets/{aid}/rewrite-prompt-by-style")
-async def rewrite_asset_prompt_by_style(pid: str, aid: str, db: Session = Depends(get_db)):
+@durable_sync_receipt("asset_prompt_rewrite_style")
+async def rewrite_asset_prompt_by_style(pid: str, aid: str, body: dict | None = None, db: Session = Depends(get_db)):
     """按项目当前资产风格 Skill 改写单个资产提示词，不生成图片也不重做资产设计。"""
     data, _ = _get_episode_data(pid, db)
     asset = _find_asset(data, aid)
@@ -1256,6 +1301,7 @@ async def rewrite_asset_prompt_by_style(pid: str, aid: str, db: Session = Depend
 
 
 @router.post("/api/projects/{pid}/assets/{aid}/rewrite-prompt-by-feedback")
+@durable_sync_receipt("asset_prompt_rewrite_feedback")
 async def rewrite_asset_prompt_by_feedback(pid: str, aid: str, body: dict, db: Session = Depends(get_db)):
     """按客户意见改写单个图片资产的当前提示词；不生成、不覆盖任何版本。"""
     feedback = str(body.get("feedback") or "").strip()
@@ -1344,6 +1390,7 @@ async def _generate_asset_image_now(pid: str, aid: str, body: dict, db: Session,
 
     可选 body.prompt：用户手动编辑后的提示词，传入后跳过 LLM 直发 Runninghub。
     """
+    existing_task_id = str(body.get("existing_task_id") or "")
     data, doc = _get_episode_data(pid, db)
     asset = _find_asset(data, aid)
     if not asset:
@@ -1765,6 +1812,7 @@ async def _generate_asset_image_now(pid: str, aid: str, body: dict, db: Session,
                 aspect_ratio="16:9",
                 resolution="2k",
                 on_task_submitted=_record_runninghub_task,
+                existing_task_id=existing_task_id,
             )
         else:
             result = await image_gen_client.generate_image(
@@ -1772,6 +1820,7 @@ async def _generate_asset_image_now(pid: str, aid: str, body: dict, db: Session,
                 aspect_ratio="16:9",
                 resolution="2k",
                 on_task_submitted=_record_runninghub_task,
+                existing_task_id=existing_task_id,
             )
     except Exception as e:
         raise HTTPException(500, f"图片生成失败: {e}")
@@ -1827,7 +1876,6 @@ async def _generate_asset_image_now(pid: str, aid: str, body: dict, db: Session,
         try:
             img_bytes = target.read_bytes() if target.is_file() else None
             if img_bytes is None:
-                import httpx
                 async with httpx.AsyncClient(timeout=60) as _c:
                     _r = await _c.get(urls[0])
                     _r.raise_for_status()
@@ -1850,6 +1898,21 @@ async def _generate_asset_image_now(pid: str, aid: str, body: dict, db: Session,
     )
 
     def _apply(asset_latest: dict) -> str:
+        if job_id and asset_latest.get("renderJobId") and asset_latest.get("renderJobId") != job_id:
+            logger.warning("丢弃过期资产任务结果 aid=%s stale_job=%s active_job=%s", aid, job_id, asset_latest.get("renderJobId"))
+            return final_prompt
+        provider_task_id = str(result.get("task_id") or "")
+        # The provider id is persisted immediately after submission while an
+        # older image may still be present. That is not proof that this result
+        # has already been written back.
+        if (
+            provider_task_id
+            and asset_latest.get("path")
+            and str(asset_latest.get("provider_task_id") or "") == provider_task_id
+            and asset_latest.get("generation_status") == "ready"
+            and not asset_latest.get("renderJobId")
+        ):
+            return final_prompt
         # 旧图 + 旧 prompt 推入 gen_history（基于 DB 最新数据）
         _archive_current_asset_version(asset_latest)
 
@@ -1868,6 +1931,7 @@ async def _generate_asset_image_now(pid: str, aid: str, body: dict, db: Session,
             "prompt_provenance": prompt_provenance,
             "generation_status": "ready",
             "generation_error": "",
+            "provider_task_id": provider_task_id,
         })
         if not job_id or asset_latest.get("renderJobId") == job_id:
             asset_latest["renderJobId"] = ""
@@ -1929,6 +1993,15 @@ async def _run_asset_image_generation_job(pid: str, aid: str, body: dict, job_id
         db.commit()
     except Exception as exc:
         detail = getattr(exc, "detail", None) or str(exc) or "资产图片生成失败"
+        if body.get("existing_task_id"):
+            db.rollback()
+            job = db.query(Job).filter_by(id=job_id).first()
+            if job and job.status != "canceled":
+                job.status = "reconciling"
+                job.error = ""
+                job.result = json.dumps({"stage": "reconcile_retry", "asset_id": aid, "message": str(detail)[:500]}, ensure_ascii=False)
+                db.commit()
+            return
 
         def _mark_failed(asset_latest: dict) -> None:
             if asset_latest.get("renderJobId") == job_id:
@@ -2034,7 +2107,7 @@ async def _run_voice_design_generation_job(pid: str, aid: str, body: dict, job_i
 
 
 @router.post("/api/projects/{pid}/assets/batch-generate")
-async def batch_generate_assets(pid: str, db: Session = Depends(get_db)):
+async def batch_generate_assets(pid: str, body: dict | None = None, db: Session = Depends(get_db)):
     """批量生成所有还没有图的资产：主资产先、状态资产后，已有图跳过。"""
     data, _ = _get_episode_data(pid, db)
     assets = data.get("assets", [])
@@ -2050,6 +2123,11 @@ async def batch_generate_assets(pid: str, db: Session = Depends(get_db)):
             if a.get("status") != "ready" or not a.get("path"):
                 todo.append(a.get("id"))
 
+    body = dict(body or {})
+    fingerprint = request_fingerprint({"target": sorted(todo), "kind": "asset_batch_generate"})
+    existing = find_active_duplicate(db, pid, "asset_batch_generate", fingerprint, str(body.get("client_request_id") or ""))
+    if existing:
+        return {"job_id": existing.id, "todo": todo, "total": len(todo), "reused": True}
     job_id = f"job_{secrets.token_hex(6)}"
     job = Job(id=job_id, project_id=pid, kind="asset_batch_generate", status="running")
     job.result = json.dumps({
@@ -2057,6 +2135,7 @@ async def batch_generate_assets(pid: str, db: Session = Depends(get_db)):
         "todo": todo,
         "total": len(todo),
     }, ensure_ascii=False)
+    stamp_submission(job, fingerprint=fingerprint, client_request_id=str(body.get("client_request_id") or ""), provider="mixed", resume_data={"todo": todo})
     db.add(job)
 
     # 标记待生成资产为 generating，前端卡片立即显示毛玻璃动画，切页回来也能恢复轮询
@@ -2118,46 +2197,82 @@ async def _run_batch_generate(pid: str, job_id: str):
     async def gen_one(asset: dict) -> dict:
         aid = str(asset.get("id", ""))
         atype = str(asset.get("type", ""))
+        child = None
         async with sem:
             # 避免连续建连压垮代理/供应商边缘节点；首项不等待。
             if gen_one.started:
                 await asyncio.sleep(2)
             gen_one.started = True
-            for attempt in range(3):
-                s = SessionLocal()
-                try:
-                    batch_job = s.query(Job).filter_by(id=job_id).first()
-                    if batch_job and batch_job.status == "canceled":
-                        return {"asset_id": aid, "status": "canceled", "error": "用户取消任务"}
-                    if atype == "sound":
-                        await generate_voice_design_sample(pid, aid, {}, s)
-                    else:
-                        # 批量生成必须优先使用已保存的编辑/反馈改写提示词；没有提示词时
-                        # 才允许 AI 起草，避免把用户确认过的版本重新覆盖成旧方向。
-                        saved_prompt = str(asset.get("gen_prompt") or "").strip()
-                        await _generate_asset_image_now(pid, aid, {"prompt": saved_prompt} if saved_prompt else {}, s, job_id=job_id)
-                    return {"asset_id": aid, "status": "succeeded", "error": ""}
-                except Exception as exc:
-                    detail = getattr(exc, "detail", None) or str(exc) or "生成失败"
-                    # 只有确认尚未拿到外部 taskId 的连接类错误才可重提；否则供应商
-                    # 可能已接收任务，必须保留给恢复器查询，不能重复扣费。
-                    if attempt < 2 and _is_retryable_network_error(exc) and not _has_provider_task(aid, s):
-                        await asyncio.sleep(5)
-                        continue
-                    def _mark_failed(a: dict) -> None:
-                        if a.get("renderJobId") == job_id:
-                            a.update({
-                                "generation_status": "failed",
-                                "generation_error": str(detail),
-                                "renderJobId": "",
-                            })
+            s = SessionLocal()
+            try:
+                batch_job = s.query(Job).filter_by(id=job_id).first()
+                if batch_job and batch_job.status == "canceled":
+                    return {"asset_id": aid, "status": "canceled", "error": "用户取消任务"}
+                for candidate in s.query(Job).filter(Job.project_id == pid, Job.kind.in_(["asset_image_generate", "asset_voice_generate"])).order_by(Job.created_at.desc()).all():
                     try:
-                        _atomic_asset_update(pid, aid, _mark_failed, s)
-                    except Exception:
-                        s.rollback()
-                    return {"asset_id": aid, "status": "failed", "error": str(detail)[:300]}
-                finally:
-                    s.close()
+                        snapshot = json.loads(candidate.resume_data or "{}")
+                    except (TypeError, json.JSONDecodeError):
+                        snapshot = {}
+                    if snapshot.get("batch_id") == job_id and snapshot.get("asset_id") == aid:
+                        child = candidate
+                        break
+                if child and child.status == "success":
+                    return {"asset_id": aid, "status": "succeeded", "error": ""}
+                saved_prompt = str(asset.get("gen_prompt") or "").strip()
+                child_body = {"prompt": saved_prompt} if saved_prompt else {}
+                if child and child.runninghub_task_id and atype != "sound":
+                    child_body["existing_task_id"] = str(child.runninghub_task_id)
+                elif child:
+                    raise RuntimeError("子任务缺少供应商 taskId，已停止以避免重复提交")
+                else:
+                    child = Job(id=f"job_{secrets.token_hex(6)}", project_id=pid, kind="asset_voice_generate" if atype == "sound" else "asset_image_generate", status="running")
+                    stamp_submission(child, fingerprint=request_fingerprint({"target": aid, "kind": child.kind, "body": child_body}), provider="minimax" if atype == "sound" else "runninghub", resume_data={"asset_id": aid, "body": child_body, "batch_id": job_id})
+                    s.add(child)
+                    s.commit()
+                    def _assign_child(a: dict) -> None:
+                        if a.get("renderJobId") == job_id:
+                            a["renderJobId"] = child.id
+                    _atomic_asset_update(pid, aid, _assign_child, s)
+                    s.commit()
+                if atype == "sound":
+                    result = await generate_voice_design_sample(pid, aid, {}, s)
+                else:
+                    result = await _generate_asset_image_now(pid, aid, child_body, s, job_id=child.id)
+                child = s.query(Job).filter_by(id=child.id).first()
+                if child:
+                    child.status = "success"
+                    child.result = json.dumps({"stage": "done", "asset_id": aid, "asset": result.get("asset")}, ensure_ascii=False)
+                    s.commit()
+                return {"asset_id": aid, "status": "succeeded", "error": "", "child_job_id": child.id if child else ""}
+            except Exception as exc:
+                detail = getattr(exc, "detail", None) or str(exc) or "生成失败"
+                if child:
+                    current_child = s.query(Job).filter_by(id=child.id).first()
+                    if current_child and current_child.status not in {"success", "canceled"}:
+                        if current_child.runninghub_task_id:
+                            current_child.status = "reconciling"
+                            current_child.result = json.dumps({"stage": "reconcile_retry", "asset_id": aid, "message": str(detail)[:500]}, ensure_ascii=False)
+                        else:
+                            # We cannot prove whether a provider accepted the request. Keep this
+                            # non-terminal so duplicate detection blocks an accidental paid retry.
+                            current_child.status = "unknown"
+                            current_child.result = json.dumps({"stage": "unknown", "asset_id": aid, "message": "缺少供应商任务 ID，需人工确认后才能重新提交"}, ensure_ascii=False)
+                        current_child.error = ""
+                        s.commit()
+                def _mark_failed(a: dict) -> None:
+                    if a.get("renderJobId") in {job_id, child.id if child else ""}:
+                        a.update({
+                            "generation_status": "failed",
+                            "generation_error": str(detail),
+                            "renderJobId": child.id if child else "",
+                        })
+                try:
+                    _atomic_asset_update(pid, aid, _mark_failed, s)
+                except Exception:
+                    s.rollback()
+                return {"asset_id": aid, "status": "failed", "error": str(detail)[:300], "child_job_id": child.id if child else ""}
+            finally:
+                s.close()
 
     gen_one.started = False
 
@@ -2331,14 +2446,14 @@ async def upload_canvas_image(
 
 
 # ── 并发安全：每个 project 一把写入锁 ──
-_write_locks: dict[str, threading.Lock] = {}
+_write_locks: dict[str, threading.RLock] = {}
 _write_locks_guard = threading.Lock()
 
 
-def _get_project_write_lock(pid: str) -> threading.Lock:
+def _get_project_write_lock(pid: str) -> threading.RLock:
     with _write_locks_guard:
         if pid not in _write_locks:
-            _write_locks[pid] = threading.Lock()
+            _write_locks[pid] = threading.RLock()
         return _write_locks[pid]
 
 

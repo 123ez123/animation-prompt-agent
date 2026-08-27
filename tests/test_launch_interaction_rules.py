@@ -28,7 +28,8 @@ def test_canvas_video_jobs_resume_after_returning_to_page() -> None:
 
     assert 'kind: "storyboard" | "video"' in source
     assert 'n.type === "videoNode" && (n.data as any)?.renderJobId' in source
-    assert "nodeData.data.videoUrl" in source
+    assert "remoteData.videoUrl" in source
+    assert "startCanvasJobPoll" in source
     assert "saveCanvasNow(pid, updated, currentEdges, saveTimerRef)" in source
 
 

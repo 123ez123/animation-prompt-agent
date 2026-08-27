@@ -1,6 +1,7 @@
 """FastAPI 应用入口，挂载前端并注册所有路由。"""
 from __future__ import annotations
 
+import asyncio
 import json
 from pathlib import Path
 
@@ -68,11 +69,15 @@ async def _cleanup_orphaned_jobs():
         # 永久显示“排队中”。统一标为可见失败，用户可明确重试。
         restart_error = "服务器重启导致任务中断"
         orphaned = db.query(Job).filter(or_(
-            Job.status.in_(["pending", "running"]),
+            # `unknown` is an explicit operator-visible terminal hold.  It is
+            # never retried automatically on each restart because doing so can
+            # conceal an ambiguous paid-provider outcome.
+            Job.status.in_(["pending", "running", "reconciling"]),
             and_(Job.status == "failed", Job.error == restart_error),
         )).all()
         recoverable_ai_kinds = {"analyze", "generate_prompts", "generate_director_statements"}
         ai_jobs_to_resume: list[str] = []
+        media_jobs_to_reconcile: list[str] = []
         for job in orphaned:
             if job.kind in recoverable_ai_kinds and job.status in {"pending", "running"}:
                 try:
@@ -84,6 +89,25 @@ async def _cleanup_orphaned_jobs():
                 job.error = ""
                 job.result = json.dumps(previous, ensure_ascii=False)
                 ai_jobs_to_resume.append(job.id)
+                continue
+            if job.kind in {"render_video", "render_storyboard", "asset_image_generate", "asset_voice_generate", "asset_batch_generate", "art_direction_image", "global_visual_direction_image", "music_generate", "music_generate_all", "continuous_storyboard_render_group", "continuous_storyboard_render_panel", "continuous_storyboard_batch"}:
+                # A process restart cannot prove that a paid provider request
+                # failed.  Reconciliation is deliberately bounded and never
+                # resubmits from this startup path.
+                try:
+                    previous = json.loads(job.result or "{}") if job.result else {}
+                except (TypeError, json.JSONDecodeError):
+                    previous = {}
+                if int(job.reconcile_attempts or 0) >= 3:
+                    previous.update({"stage": "unknown", "message": "已达到自动对账上限；请在供应商后台核对后人工处理，系统未重新提交。"})
+                    job.status = "unknown"
+                    job.result = json.dumps(previous, ensure_ascii=False)
+                    continue
+                previous.update({"stage": "reconciling", "message": "服务重启后正在核对供应商任务…"})
+                job.status = "reconciling"
+                job.error = ""
+                job.result = json.dumps(previous, ensure_ascii=False)
+                media_jobs_to_reconcile.append(job.id)
                 continue
             job.status = "failed"
             job.error = restart_error
@@ -126,8 +150,11 @@ async def _cleanup_orphaned_jobs():
         if ai_jobs_to_resume:
             from .routers.ai import resume_persisted_job
             for job_id in ai_jobs_to_resume:
-                import asyncio
                 asyncio.create_task(resume_persisted_job(job_id))
+        if media_jobs_to_reconcile:
+            from .services.media_recovery import reconcile_media_job
+            for job_id in media_jobs_to_reconcile[:50]:
+                asyncio.create_task(reconcile_media_job(job_id))
         # 外部启动器在旧进程退出后才会完成重启/恢复，因此最终结果由新进程
         # 启动时补写到审计日志，管理员能看到完整的“请求 -> 完成”链路。
         from .services.operation_logs import add_operation_log

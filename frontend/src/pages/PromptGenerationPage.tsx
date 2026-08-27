@@ -610,6 +610,7 @@ export default function PromptGenerationPage() {
                   <ExpandableTextArea
                     value={item.prompt}
                     onChange={(e) => handlePromptChange(item.segment_id, e.target.value)}
+                    onBlur={() => { if (isDirty) void handleSave(true); }}
                     autoSize={{ minRows: 18, maxRows: 30 }}
                     expandTitle={`${item.segment_id} · 放大编辑视频提示词`}
                     style={{ fontFamily: "inherit", fontSize: 13, lineHeight: 1.7, background: "var(--bg-input)" }}

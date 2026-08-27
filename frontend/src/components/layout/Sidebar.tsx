@@ -28,7 +28,7 @@ import {
   LogoutOutlined,
 } from "@ant-design/icons";
 import { useQuery } from "@tanstack/react-query";
-import { listOperationLogs, listProjects, listJobs, cancelJob, getMe, logout, OperationLogItem, JobItem } from "../../api/client";
+import { listOperationLogs, listProjects, listJobs, cancelJob, reconcileJob, allowJobResubmit, getMe, logout, OperationLogItem, JobItem } from "../../api/client";
 import { useProjectStore } from "../../store/projectStore";
 
 const { Sider } = Layout;
@@ -53,9 +53,27 @@ const KIND_LABELS: Record<string, string> = {
   music_compose_all: "全剧音乐提示词",
   music_generate: "音乐生成",
   music_generate_all: "全剧音乐生成",
+  continuous_storyboard_compile_image_prompts: "连续分镜提示词",
+  continuous_storyboard_render_group: "连续分镜组生成",
+  continuous_storyboard_render_panel: "连续分镜单格生成",
+  continuous_storyboard_batch: "连续分镜批量生成",
 };
 
 const kindLabel = (kind: string) => KIND_LABELS[kind] || kind;
+const jobResultPath = (job: JobItem): string | null => {
+  if (!job.project_id) return null;
+  const base = `/projects/${job.project_id}`;
+  if (job.kind === "analyze") return `${base}/analyze`;
+  if (job.kind === "generate_director_statements") return `${base}/director`;
+  if (job.kind.startsWith("global_visual_direction")) return `${base}/global-visual-direction`;
+  if (job.kind.startsWith("art_direction")) return `${base}/art-direction`;
+  if (job.kind.startsWith("asset_")) return `${base}/assets`;
+  if (job.kind === "generate_prompts") return `${base}/prompts`;
+  if (job.kind.startsWith("continuous_storyboard")) return `${base}/continuous-storyboard`;
+  if (job.kind === "render_storyboard" || job.kind === "render_video") return `${base}/storyboard`;
+  if (job.kind.startsWith("music_")) return `${base}/music`;
+  return null;
+};
 const STATUS_LABELS: Record<string, string> = {
   pending: "等待中",
   running: "运行中",
@@ -63,6 +81,10 @@ const STATUS_LABELS: Record<string, string> = {
   failed: "失败",
   canceled: "已取消",
   warning: "警告",
+  unknown: "状态未知",
+  reconciling: "正在对账",
+  recovering: "正在恢复",
+  resubmit_allowed: "已授权重试",
 };
 
 const statusTag = (status: string) => {
@@ -77,6 +99,13 @@ const statusTag = (status: string) => {
       return <Tag icon={<StopOutlined />} color="orange" style={{ margin: 0 }}>已取消</Tag>;
     case "pending":
       return <Tag icon={<ClockCircleOutlined />} color="default" style={{ margin: 0 }}>等待中</Tag>;
+    case "unknown":
+      return <Tag color="gold" style={{ margin: 0 }}>状态未知</Tag>;
+    case "reconciling":
+    case "recovering":
+      return <Tag icon={<LoadingOutlined spin />} color="cyan" style={{ margin: 0 }}>{status === "reconciling" ? "正在对账" : "正在恢复"}</Tag>;
+    case "resubmit_allowed":
+      return <Tag color="orange" style={{ margin: 0 }}>已授权重试</Tag>;
     default:
       return <Tag color="default" style={{ margin: 0 }}>{status}</Tag>;
   }
@@ -160,7 +189,7 @@ export default function Sidebar({ collapsed, setCollapsed }: SidebarProps) {
     enabled: centerOpen,
     refetchInterval: (query) => {
       const list = query.state.data as JobItem[] | undefined;
-      return list?.some((j) => j.status === "pending" || j.status === "running") ? 2000 : false;
+      return list?.some((j) => ["pending", "running", "reconciling", "recovering"].includes(j.status)) ? 2000 : false;
     },
   });
 
@@ -173,7 +202,27 @@ export default function Sidebar({ collapsed, setCollapsed }: SidebarProps) {
     }
   };
 
-  const runningCount = jobs.filter((j) => j.status === "pending" || j.status === "running").length;
+  const handleReconcile = async (jobId: string) => {
+    try {
+      await reconcileJob(jobId);
+      message.success("已使用原供应商任务 ID 发起对账，不会重新提交付费任务");
+      refetchJobs();
+    } catch (err: any) {
+      message.error(err?.response?.data?.detail || "无法安全对账");
+    }
+  };
+
+  const handleAllowResubmit = async (jobId: string) => {
+    try {
+      await allowJobResubmit(jobId);
+      message.warning("已解除重复提交保护；本操作没有调用供应商。请回到原生成入口再次提交");
+      refetchJobs();
+    } catch (err: any) {
+      message.error(err?.response?.data?.detail || "无法授权重新提交");
+    }
+  };
+
+  const runningCount = jobs.filter((j) => ["pending", "running", "reconciling", "recovering"].includes(j.status)).length;
   const successCount = jobs.filter((j) => j.status === "success").length;
   const failedCount = jobs.filter((j) => j.status === "failed").length;
 
@@ -223,15 +272,21 @@ export default function Sidebar({ collapsed, setCollapsed }: SidebarProps) {
         onClick: () => navigate(`/projects/${pid}/prompts`),
       },
       {
+        key: "continuous-storyboard",
+        icon: <NodeIndexOutlined style={{ color: currentPage === "continuous-storyboard" ? undefined : "#38bdf8" }} />,
+        label: <span className="workflow-nav-label"><b>07</b>连续分镜</span>,
+        onClick: () => navigate(`/projects/${pid}/continuous-storyboard`),
+      },
+      {
         key: "storyboard",
         icon: <NodeIndexOutlined style={{ color: currentPage === "storyboard" ? undefined : "var(--color-prop)" }} />,
-        label: <span className="workflow-nav-label"><b>07</b>无限画布</span>,
+        label: <span className="workflow-nav-label"><b>08</b>无限画布</span>,
         onClick: () => navigate(`/projects/${pid}/storyboard`),
       },
       {
         key: "music",
         icon: <CustomerServiceOutlined style={{ color: currentPage === "music" ? undefined : "#c084fc" }} />,
-        label: <span className="workflow-nav-label"><b>08</b>AI 音乐</span>,
+        label: <span className="workflow-nav-label"><b>09</b>AI 音乐</span>,
         onClick: () => navigate(`/projects/${pid}/music`),
       },
     );
@@ -260,12 +315,43 @@ export default function Sidebar({ collapsed, setCollapsed }: SidebarProps) {
       <List
         dataSource={jobs}
         renderItem={(job) => {
-          const active = job.status === "pending" || job.status === "running";
+          const active = ["pending", "running", "reconciling", "recovering"].includes(job.status);
+          const ambiguous = job.status === "unknown";
+          const resultPath = jobResultPath(job);
+          const returnAction = resultPath ? (
+            <Button
+              key="result"
+              size="small"
+              type="link"
+              onClick={() => {
+                setCenterOpen(false);
+                navigate(resultPath);
+              }}
+            >
+              {job.status === "success" ? "查看结果" : "返回入口"}
+            </Button>
+          ) : null;
           return (
             <List.Item
               actions={
-                active
+                ambiguous
                   ? [
+                      ...(returnAction ? [returnAction] : []),
+                      <Button key="reconcile" size="small" type="link" onClick={() => handleReconcile(job.id)}>使用原任务 ID 对账</Button>,
+                      <Popconfirm
+                        key="resubmit"
+                        title="确认允许重新提交？"
+                        description="仅当原任务无法对账时使用；下一次生成可能产生重复费用。本确认本身不会调用供应商。"
+                        onConfirm={() => handleAllowResubmit(job.id)}
+                        okText="确认承担风险"
+                        cancelText="返回"
+                      >
+                        <Button size="small" danger type="link">允许重新提交</Button>
+                      </Popconfirm>,
+                    ]
+                  : active
+                  ? [
+                      ...(returnAction ? [returnAction] : []),
                       <Popconfirm
                         key="cancel"
                         title="取消这个任务？"
@@ -278,7 +364,7 @@ export default function Sidebar({ collapsed, setCollapsed }: SidebarProps) {
                         </Button>
                       </Popconfirm>,
                     ]
-                  : []
+                  : returnAction ? [returnAction] : []
               }
             >
               <div style={{ width: "100%", minWidth: 0 }}>

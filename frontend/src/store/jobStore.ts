@@ -9,7 +9,7 @@ export interface JobState {
   jobId: string;
   projectId: string;
   kind: string;
-  status: "pending" | "running" | "success" | "failed" | "canceled" | null;
+  status: string | null;
   result: any;
   error: string | null;
   trackedAt: number;

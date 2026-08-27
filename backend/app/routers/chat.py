@@ -10,6 +10,7 @@ from ..database import get_db
 from ..models import ChatMessage, Document, Project
 from ..schemas import ChatRequest, ChatResponse, TextReviewRequest, TextReviewResponse
 from ..services.ai_clients import llm_client
+from ..services.job_submission import durable_sync_receipt
 
 router = APIRouter(prefix="/api/projects/{pid}/chat", tags=["chat"])
 
@@ -41,6 +42,7 @@ def build_text_review_system_prompt(text_type: str) -> str:
 
 
 @router.post("/review-text")
+@durable_sync_receipt("chat_review_text")
 async def review_text(pid: str, body: TextReviewRequest, db: Session = Depends(get_db)) -> TextReviewResponse:
     """校对粘贴文本，只返回建议，不写回项目、提示词或聊天记录。"""
     if not db.query(Project).filter_by(id=pid).first():
@@ -59,6 +61,7 @@ async def review_text(pid: str, body: TextReviewRequest, db: Session = Depends(g
 
 
 @router.post("/review-project-text")
+@durable_sync_receipt("chat_review_project_text")
 async def review_project_text(pid: str, body: TextReviewRequest, db: Session = Depends(get_db)) -> TextReviewResponse:
     """直接读取当前项目的导演阐述或视频提示词检查，不要求用户复制粘贴。"""
     if not db.query(Project).filter_by(id=pid).first():
@@ -101,6 +104,7 @@ async def review_project_text(pid: str, body: TextReviewRequest, db: Session = D
 
 
 @router.post("")
+@durable_sync_receipt("agent_chat")
 async def agent_chat(pid: str, body: ChatRequest, db: Session = Depends(get_db)) -> ChatResponse:
     """Agent 对话：自然语言修改项目数据。"""
     if not db.query(Project).filter_by(id=pid).first():

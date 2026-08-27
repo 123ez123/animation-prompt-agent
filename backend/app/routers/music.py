@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+import os
 import re
 import secrets
 import threading
@@ -19,6 +20,8 @@ from ..models import Document, Job, Project
 from ..services.ai_clients import image_gen_client, llm_client
 from ..services.operation_logs import add_operation_log
 from ..services.storage import project_data_dir
+from ..services.job_submission import find_active_duplicate, find_active_target, find_recent_success, request_fingerprint, stamp_submission
+from ..services.storage_backend import validate_downloaded_media
 
 router = APIRouter(prefix="/api/projects/{pid}/music", tags=["music"])
 
@@ -225,7 +228,14 @@ async def _save_audio(pid: str, group_id: str, index: int, url: str) -> str:
     async with httpx.AsyncClient(timeout=httpx.Timeout(20, read=180, write=30, pool=20), follow_redirects=True) as client:
         response = await client.get(url)
         response.raise_for_status()
-        target.write_bytes(response.content)
+        validate_downloaded_media(relative, response.content)
+        temporary = target.with_name(f".{target.name}.{secrets.token_hex(6)}.part")
+        try:
+            temporary.write_bytes(response.content)
+            os.replace(temporary, target)
+        finally:
+            if temporary.exists():
+                temporary.unlink()
     return f"/files/{pid}/{relative}"
 
 
@@ -252,8 +262,9 @@ async def _run_generate(pid: str, job_id: str, body: dict) -> None:
         if mode == "vocal" and not lyrics:
             raise RuntimeError("有人声模式必须填写结构化歌词")
 
-        variants = [{"title": title, "styles": styles, "lyrics": lyrics}]
-        if batch_mode == "explore" and groups_count > 1:
+        resume_variants = body.get("_resume_variants") if isinstance(body.get("_resume_variants"), list) else []
+        variants = resume_variants or [{"title": title, "styles": styles, "lyrics": lyrics}]
+        if not resume_variants and batch_mode == "explore" and groups_count > 1:
             raw = await llm_client.chat([
                 {"role": "system", "content": "你是Suno音乐方案策划。只输出JSON：{\"variants\":[{\"title\":\"\",\"styles\":\"\",\"lyrics\":\"\"}]}。基于同一剧情主题，给出指定数量差异明显但都适用的音乐方案；styles遵循Suno Style of Music字段规则。纯音乐时lyrics为空；不得使用艺术家姓名。"},
                 {"role": "user", "content": json.dumps({"count": groups_count, "vocal_mode": mode, "title": title, "styles": styles, "lyrics": lyrics}, ensure_ascii=False)},
@@ -266,12 +277,14 @@ async def _run_generate(pid: str, job_id: str, body: dict) -> None:
                 ] or variants
 
         generated: list[dict] = []
-        for group_index in range(groups_count):
+        resume_index = max(0, int(body.get("_resume_group_index") or 0))
+        for group_index in range(resume_index, groups_count):
             variant = variants[group_index % len(variants)]
             group_title = variant["title"]
             group_styles = variant["styles"]
             group_lyrics = variant["lyrics"]
-            group_id = f"music_{datetime.now().strftime('%Y%m%d_%H%M%S')}_{secrets.token_hex(3)}"
+            group_id = str(body.get("_resume_group_id") or "") if group_index == resume_index else ""
+            group_id = group_id or f"music_{datetime.now().strftime('%Y%m%d_%H%M%S')}_{secrets.token_hex(3)}"
             if mode == "instrumental":
                 submit_prompt = "[Instrumental]"
                 submit_tags = f"instrumental, background score, no vocals, no singing, no lyrics, {group_styles}"
@@ -281,15 +294,23 @@ async def _run_generate(pid: str, job_id: str, body: dict) -> None:
             else:
                 submit_prompt = group_lyrics
                 submit_tags = group_styles
-            task_id = await image_gen_client.submit_task(SUNO_CUSTOM_ENDPOINT, {
-                "title": group_title,
-                "prompt": submit_prompt,
-                "tags": submit_tags,
-            })
+            existing_task_id = str(body.get("existing_task_id") or "") if group_index == resume_index else ""
+            if existing_task_id:
+                # Restart reconciliation is query-only.  The immutable group
+                # snapshot below is the authority; never buy a replacement.
+                task_id = existing_task_id
+            else:
+                task_id = await image_gen_client.submit_task(SUNO_CUSTOM_ENDPOINT, {
+                    "title": group_title,
+                    "prompt": submit_prompt,
+                    "tags": submit_tags,
+                })
             job = db.query(Job).filter_by(id=job_id).first()
             if job:
                 job.runninghub_task_id = task_id
                 job.result = json.dumps({"stage": "generating", "group": group_index + 1, "groups": groups_count, "task_id": task_id}, ensure_ascii=False)
+                clean_body = {key: value for key, value in body.items() if not str(key).startswith("_resume") and key != "existing_task_id"}
+                job.resume_data = json.dumps({"body": clean_body, "cue_target": str(clean_body.get("cue_id") or "project"), "variants": variants, "inflight": {"task_id": task_id, "group_id": group_id, "group_index": group_index, "title": group_title, "styles": group_styles, "lyrics": group_lyrics, "vocal_mode": mode, "submitted_prompt": submit_prompt, "submitted_tags": submit_tags}}, ensure_ascii=False)
                 db.commit()
             raw = await image_gen_client.poll_task(task_id, max_wait=900, interval=5)
             if str(raw.get("status", "")).upper() != "SUCCESS":
@@ -304,19 +325,25 @@ async def _run_generate(pid: str, job_id: str, body: dict) -> None:
                     "id": f"track_{secrets.token_hex(5)}", "path": local_path, "source_url": remote_url,
                     "status": "candidate", "created_at": datetime.now().isoformat(timespec="seconds"),
                 })
-            generated.append({
+            completed_group = {
                 "id": group_id, "task_id": task_id, "prompt_version_id": version_id,
                 "cue_id": str(body.get("cue_id") or ""),
                 "title": group_title, "styles": group_styles, "lyrics": group_lyrics, "vocal_mode": mode,
                 "submitted_prompt": submit_prompt, "submitted_tags": submit_tags,
                 "tracks": tracks, "status": "ready", "price_cny": SUNO_PRICE_PER_GROUP_CNY,
                 "created_at": datetime.now().isoformat(timespec="seconds"),
-            })
+            }
+            generated.append(completed_group)
+            # Persist every provider task independently. A later variant may
+            # fail or the service may restart without discarding earlier audio.
+            with _lock(pid):
+                doc, data = _music_doc(db, pid, create=True)
+                current_groups = list(data.get("groups") or [])
+                if not any(str(item.get("task_id") or "") == task_id for item in current_groups if isinstance(item, dict)):
+                    data["groups"] = [completed_group] + current_groups
+                    _write_music(db, doc, data)
+                    db.commit()
 
-        with _lock(pid):
-            doc, data = _music_doc(db, pid, create=True)
-            data["groups"] = generated + list(data.get("groups") or [])
-            _write_music(db, doc, data)
         job = db.query(Job).filter_by(id=job_id).first()
         if job:
             job.status = "success"
@@ -327,9 +354,10 @@ async def _run_generate(pid: str, job_id: str, body: dict) -> None:
         db.rollback()
         job = db.query(Job).filter_by(id=job_id).first()
         if job:
-            job.status = "failed"
-            job.error = str(exc)
-            job.result = json.dumps({"stage": "error", "error": str(exc)}, ensure_ascii=False)
+            reconciling = bool(body.get("existing_task_id"))
+            job.status = "reconciling" if reconciling else "failed"
+            job.error = "" if reconciling else str(exc)
+            job.result = json.dumps({"stage": "reconcile_retry" if reconciling else "error", "error": str(exc)}, ensure_ascii=False)
             db.commit()
     finally:
         db.close()
@@ -363,9 +391,15 @@ def save_music(pid: str, body: dict, db: Session = Depends(get_db)):
 async def analyze_music(pid: str, db: Session = Depends(get_db)):
     if not db.query(Project).filter_by(id=pid).first():
         raise HTTPException(404, "项目不存在")
-    if not db.query(Document).filter_by(project_id=pid, kind="episode").first():
+    episode = db.query(Document).filter_by(project_id=pid, kind="episode").first()
+    if not episode:
         raise HTTPException(400, "请先完成剧本分析")
+    fingerprint = request_fingerprint({"kind": "music_analyze", "episode_version": episode.version})
+    existing = find_active_duplicate(db, pid, "music_analyze", fingerprint)
+    if existing:
+        return {"job_id": existing.id, "reused": True}
     job = Job(id=f"job_{secrets.token_hex(6)}", project_id=pid, kind="music_analyze", status="running")
+    stamp_submission(job, fingerprint=fingerprint, provider="llm", resume_data={"episode_version": episode.version})
     db.add(job)
     db.commit()
     asyncio.create_task(_run_analysis(pid, job.id))
@@ -380,22 +414,51 @@ async def compose_music_prompt(pid: str, body: dict, db: Session = Depends(get_d
     analysis = body.get("analysis") if isinstance(body.get("analysis"), dict) else {}
     requirements = body.get("user_requirements") if isinstance(body.get("user_requirements"), dict) else {}
     current = body.get("draft") if isinstance(body.get("draft"), dict) else {}
+    fingerprint = request_fingerprint({"kind": "music_compose", "analysis": analysis, "requirements": requirements, "draft": current})
+    recent = find_recent_success(db, pid, "music_compose", fingerprint)
+    if recent:
+        try:
+            cached = json.loads(recent.result or "{}").get("response")
+            if isinstance(cached, dict):
+                return cached
+        except (TypeError, json.JSONDecodeError):
+            pass
+    existing = find_active_duplicate(db, pid, "music_compose", fingerprint, str(body.get("client_request_id") or ""))
+    if existing:
+        raise HTTPException(409, "相同音乐提示词请求正在处理中，请勿重复提交")
+    receipt = Job(id=f"job_{secrets.token_hex(6)}", project_id=pid, kind="music_compose", status="running")
+    stamp_submission(receipt, fingerprint=fingerprint, client_request_id=str(body.get("client_request_id") or ""), provider="llm", resume_data={"body": body})
+    db.add(receipt); db.commit()
     mode = str(current.get("vocal_mode") or "instrumental")
     system = """你是Suno音乐提示词编辑。只输出JSON，不要代码块。严格使用Suno Custom Mode字段：title、styles、lyrics。
 用户要求优先级最高，必须融入最终字段。styles 必须是最多500字符的短标签串，优先英文音乐关键词、逗号分隔，顺序：Genre, Mood, Tempo, Instruments, Arrangement, Production；不写剧情复述、完整句子或艺术家姓名，也不混入歌词。
 lyrics只写带[Intro][Verse 1][Pre-Chorus][Chorus][Instrumental Break][Bridge][Final Chorus][Outro]等合理段落标签的原创中文歌词。
 vocal_mode=instrumental时lyrics必须为空，styles明确instrumental、无人声、无歌词；vocal_mode=vocalise时lyrics只允许无语义哼唱和段落标签。"""
-    raw = await llm_client.chat([
-        {"role": "system", "content": system},
-        {"role": "user", "content": json.dumps({"analysis": analysis, "user_requirements": requirements, "current": current}, ensure_ascii=False)},
-    ], max_tokens=4000, reasoning_effort="low")
-    result = _parse_json_reply(raw)
-    return {"draft": {
+    try:
+        raw = await llm_client.chat([
+            {"role": "system", "content": system},
+            {"role": "user", "content": json.dumps({"analysis": analysis, "user_requirements": requirements, "current": current}, ensure_ascii=False)},
+        ], max_tokens=4000, reasoning_effort="low")
+        result = _parse_json_reply(raw)
+    except Exception as exc:
+        receipt = db.query(Job).filter_by(id=receipt.id).first()
+        if receipt:
+            receipt.status = "failed"
+            receipt.error = str(exc)[:500]
+            db.commit()
+        raise
+    response = {"draft": {
         "title": str(result.get("title") or current.get("title") or "剧集主题音乐")[:100],
         "styles": str(result.get("styles") or current.get("styles") or ""),
         "lyrics": "" if mode == "instrumental" else str(result.get("lyrics") or current.get("lyrics") or ""),
         "vocal_mode": mode,
     }}
+    receipt = db.query(Job).filter_by(id=receipt.id).first()
+    if receipt:
+        receipt.status = "success"
+        receipt.result = json.dumps({"response": response}, ensure_ascii=False)
+        db.commit()
+    return response
 
 
 async def _run_compose_all(pid: str, job_id: str) -> None:
@@ -455,7 +518,13 @@ JSON：{"cues":[{"id":"","title":"","styles":"","lyrics":"","vocal_mode":"instru
 async def compose_all_music_prompts(pid: str, db: Session = Depends(get_db)):
     if not db.query(Project).filter_by(id=pid).first():
         raise HTTPException(404, "项目不存在")
+    doc, data = _music_doc(db, pid)
+    fingerprint = request_fingerprint({"kind": "music_compose_all", "version": doc.version if doc else 0, "cues": data.get("cues") or []})
+    existing = find_active_duplicate(db, pid, "music_compose_all", fingerprint)
+    if existing:
+        return {"job_id": existing.id, "reused": True}
     job = Job(id=f"job_{secrets.token_hex(6)}", project_id=pid, kind="music_compose_all", status="running")
+    stamp_submission(job, fingerprint=fingerprint, provider="llm", resume_data={"music_version": doc.version if doc else 0})
     db.add(job)
     db.commit()
     asyncio.create_task(_run_compose_all(pid, job.id))
@@ -467,7 +536,15 @@ async def generate_music(pid: str, body: dict, db: Session = Depends(get_db)):
     if not image_gen_client.is_configured:
         raise HTTPException(400, "请先配置 RunningHub 企业级 API Key")
     groups = max(1, min(5, int(body.get("groups") or 1)))
+    fingerprint = request_fingerprint({"target": str(body.get("cue_id") or "project"), "kind": "music_generate", "body": body})
+    existing = find_active_duplicate(db, pid, "music_generate", fingerprint, str(body.get("client_request_id") or ""))
+    if existing:
+        return {"job_id": existing.id, "groups": groups, "reused": True}
+    cue_target = str(body.get("cue_id") or "project")
+    if find_active_target(db, pid, "music_generate", "cue_target", cue_target):
+        raise HTTPException(409, "该音乐段已有不同参数任务进行中")
     job = Job(id=f"job_{secrets.token_hex(6)}", project_id=pid, kind="music_generate", status="running")
+    stamp_submission(job, fingerprint=fingerprint, client_request_id=str(body.get("client_request_id") or ""), provider="runninghub_suno", resume_data={"body": dict(body), "cue_target": cue_target})
     db.add(job)
     add_operation_log(db, project_id=pid, action="music.submit", status="running", message=f"提交音乐生成 {groups} 组", detail={"job_id": job.id, "groups": groups})
     db.commit()
@@ -484,13 +561,39 @@ async def _run_generate_all(pid: str, job_id: str, body: dict) -> None:
         for index, cue in enumerate(cues):
             if not isinstance(cue, dict) or not str(cue.get("styles") or "").strip():
                 continue
+            child = None
+            for candidate in db.query(Job).filter_by(project_id=pid, kind="music_generate").order_by(Job.created_at.desc()).all():
+                try:
+                    snapshot = json.loads(candidate.resume_data or "{}")
+                except (TypeError, json.JSONDecodeError):
+                    snapshot = {}
+                candidate_body = snapshot.get("body") if isinstance(snapshot.get("body"), dict) else {}
+                if candidate_body.get("_parent_job_id") == job_id and int(candidate_body.get("_cue_index", -1)) == index:
+                    child = candidate
+                    break
+            if child and child.status == "success":
+                completed += 1
+                continue
+            if child and child.runninghub_task_id:
+                from ..services.media_recovery import reconcile_media_job
+                await reconcile_media_job(child.id)
+                db.expire_all()
+                child = db.query(Job).filter_by(id=child.id).first()
+                if not child or child.status != "success":
+                    raise RuntimeError((child.error if child else "") or f"第 {index + 1} 段恢复失败")
+                completed += 1
+                continue
+            if child:
+                raise RuntimeError(f"第 {index + 1} 段缺少供应商 taskId，已停止以避免重复提交")
+            child_body = {**cue, "groups": body.get("groups") or 1, "user_requirements": {}, "_parent_job_id": job_id, "_cue_index": index}
             child = Job(id=f"job_{secrets.token_hex(6)}", project_id=pid, kind="music_generate", status="running")
+            stamp_submission(child, fingerprint=request_fingerprint({"target": str(cue.get("cue_id") or index), "kind": "music_generate", "body": child_body}), provider="runninghub_suno", resume_data={"body": child_body, "cue_target": str(cue.get("cue_id") or index)})
             db.add(child)
             parent = db.query(Job).filter_by(id=job_id).first()
             if parent:
                 parent.result = json.dumps({"stage": "generating", "current": index + 1, "total": len(cues), "title": cue.get("title", "")}, ensure_ascii=False)
             db.commit()
-            await _run_generate(pid, child.id, {**cue, "groups": body.get("groups") or 1, "user_requirements": {}})
+            await _run_generate(pid, child.id, child_body)
             db.expire_all()
             child_done = db.query(Job).filter_by(id=child.id).first()
             if not child_done or child_done.status != "success":
@@ -520,7 +623,12 @@ async def generate_all_music(pid: str, body: dict, db: Session = Depends(get_db)
     if not cues:
         raise HTTPException(400, "没有可生成的分段提示词")
     groups = max(1, min(5, int(body.get("groups") or 1)))
+    fingerprint = request_fingerprint({"target": "all-cues", "kind": "music_generate_all", "body": body})
+    existing = find_active_duplicate(db, pid, "music_generate_all", fingerprint, str(body.get("client_request_id") or ""))
+    if existing:
+        return {"job_id": existing.id, "segments": len(cues), "reused": True}
     job = Job(id=f"job_{secrets.token_hex(6)}", project_id=pid, kind="music_generate_all", status="running")
+    stamp_submission(job, fingerprint=fingerprint, client_request_id=str(body.get("client_request_id") or ""), provider="runninghub_suno", resume_data={"body": {"cues": cues, "groups": groups}})
     db.add(job)
     db.commit()
     asyncio.create_task(_run_generate_all(pid, job.id, {"cues": cues, "groups": groups}))

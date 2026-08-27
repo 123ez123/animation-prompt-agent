@@ -48,8 +48,10 @@ def _env(key: str, default: str = "") -> str:
 
 
 class Settings:
-    # 本地调试期间可跳过登录。正式部署必须设置 AUTH_DEV_BYPASS=false。
-    auth_dev_bypass: bool = _env("AUTH_DEV_BYPASS", "true").strip().lower() in {"1", "true", "yes", "on"}
+    # Authentication must fail closed.  Local development can opt in explicitly
+    # with AUTH_DEV_BYPASS=true, but a missing environment variable must never
+    # turn a production deployment into an anonymous write-enabled service.
+    auth_dev_bypass: bool = _env("AUTH_DEV_BYPASS", "false").strip().lower() in {"1", "true", "yes", "on"}
     # ── Kimi LLM (primary) ──
     llm_api_key: str = _env("LLM_API_KEY", "")
     llm_api_base: str = _env("LLM_API_BASE", "https://api.kimi.com/coding/v1")

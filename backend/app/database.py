@@ -47,6 +47,16 @@ def ensure_schema_migrations() -> None:
         job_columns = {row[1] for row in conn.exec_driver_sql("PRAGMA table_info(jobs)").fetchall()}
         if "resume_data" not in job_columns:
             conn.exec_driver_sql("ALTER TABLE jobs ADD COLUMN resume_data TEXT DEFAULT ''")
+        for name, definition in {
+            "client_request_id": "VARCHAR DEFAULT ''",
+            "request_fingerprint": "VARCHAR DEFAULT ''",
+            "provider": "VARCHAR DEFAULT ''",
+            "reconcile_attempts": "INTEGER DEFAULT 0",
+            "reconciled_at": "VARCHAR DEFAULT ''",
+        }.items():
+            if name not in job_columns:
+                conn.exec_driver_sql(f"ALTER TABLE jobs ADD COLUMN {name} {definition}")
+        conn.exec_driver_sql("CREATE INDEX IF NOT EXISTS ix_jobs_submission_identity ON jobs(project_id, kind, request_fingerprint)")
 
         # 文件夹是首页项目管理用的轻量结构；独立成表，才能保留空文件夹。
         conn.exec_driver_sql(

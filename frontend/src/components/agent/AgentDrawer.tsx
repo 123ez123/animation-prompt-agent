@@ -285,6 +285,7 @@ export default function AgentDrawer({ pid }: { pid: string }) {
                   style={{ marginBottom: 10 }}
                 />
                 <Select
+                  aria-label="导演 Skill"
                   value={directingSkillId || undefined}
                   onChange={setDirectingSkillId}
                   placeholder="请选择导演 Skill"

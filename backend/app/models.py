@@ -78,6 +78,14 @@ class Job(Base):
     project_id = Column(String, ForeignKey("projects.id", ondelete="CASCADE"), nullable=False, index=True)
     kind = Column(String, nullable=False)  # 'analyze' | 'generate_prompts' | 'render_storyboard'
     runninghub_task_id = Column(String, default="")
+    # Stable submission identity.  These nullable-compatible fields let old
+    # SQLite databases start unchanged while new requests can be deduplicated
+    # across page reloads and lost HTTP responses.
+    client_request_id = Column(String, default="", index=True)
+    request_fingerprint = Column(String, default="", index=True)
+    provider = Column(String, default="")
+    reconcile_attempts = Column(Integer, default=0)
+    reconciled_at = Column(String, default="")
     # 可恢复任务的不可变输入快照。进程重启后不能依赖 asyncio 内存参数，
     # 必须由此字段重新调度，且不得覆盖 result 中的实时进度。
     resume_data = Column(Text, default="")

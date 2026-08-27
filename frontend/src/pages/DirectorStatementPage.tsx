@@ -131,7 +131,7 @@ export default function DirectorStatementPage() {
         if (!saved) return;
       }
       await confirmDirectorOverview(pid);
-      message.success("总导演阐述已确认，正在进入分段阐述");
+      message.success("总导演阐述已确认，请在导演助手中选择 Skill 并开始讨论");
       await load();
       openDirectingAssistant();
     } catch (error: any) {
@@ -209,7 +209,7 @@ export default function DirectorStatementPage() {
                 ? (directorTaskStatus.runningJob?.progress || "AI 正在写分段阐述…")
                 : overviewConfirmed && !isDirty
                   ? "AI 帮我写分段阐述"
-                  : "确认并开始写分段阐述"}
+                  : "确认总阐述并打开导演助手"}
             </Button>
           </Space>
         }
@@ -224,13 +224,14 @@ export default function DirectorStatementPage() {
             setOverviewText(value);
             setIsDirty(true);
           }}
+          onBlur={() => { if (isDirty) void handleSave(true); }}
           rows={6}
           expandTitle="放大编辑导演总阐述"
           placeholder="整集导演总阐述（可编辑，保存后 AI 会按最新执行）..."
           style={{ fontSize: 14, lineHeight: 1.8 }}
         />
         <Typography.Text type="secondary" style={{ display: "block", marginTop: 8, fontSize: 12 }}>
-          剧本分析会生成电影级总阐述初稿；确认当前版本后将直接进入 AI 分段阐述流程。
+          剧本分析会生成电影级总阐述初稿；确认当前版本后会打开导演助手，由你选择 Skill、讨论并确认生成。
         </Typography.Text>
         {episodeData?.episode?.director_overview_confirmed_at && overviewConfirmed && (
           <Typography.Text type="secondary" style={{ display: "block", marginTop: 4, fontSize: 12 }}>
@@ -293,6 +294,7 @@ export default function DirectorStatementPage() {
                     setSegDirectorMap(next);
                     setIsDirty(true);
                   }}
+                  onBlur={() => { if (isDirty) void handleSave(true); }}
                   rows={5}
                   expandTitle="放大编辑导演阐述"
                   placeholder="本段导演阐述（可编辑，保存后 AI 会按最新执行）..."

@@ -27,6 +27,7 @@ from ..routers.settings import DEFAULT_ART_DIRECTION_SKILL_ID, load_art_directio
 from ..services.ai_clients import image_gen_client, llm_client
 from ..services.operation_logs import add_operation_log
 from ..services.project_context import get_project_visual_style
+from ..services.job_submission import find_active_duplicate, find_active_target, request_fingerprint, stamp_submission
 
 logger = logging.getLogger(__name__)
 
@@ -350,7 +351,15 @@ async def generate_anchor(pid: str, body: dict, db: Session = Depends(get_db)):
 
     prompt = str(body.get("prompt") or "").strip() or None
 
+    fingerprint = request_fingerprint({"target": scene, "kind": "art_direction_image", "prompt": prompt or ""})
+    existing = find_active_duplicate(db, pid, "art_direction_image", fingerprint, str(body.get("client_request_id") or ""))
+    if existing:
+        return {"job_id": existing.id, "reused": True}
+    if find_active_target(db, pid, "art_direction_image", "scene", scene):
+        raise HTTPException(409, "该场景已有不同参数的美术定调任务进行中")
+
     job = Job(id=f"job_{secrets.token_hex(6)}", project_id=pid, kind="art_direction_image", status="running")
+    stamp_submission(job, fingerprint=fingerprint, client_request_id=str(body.get("client_request_id") or ""), provider="runninghub", resume_data={"scene": scene, "prompt": prompt or ""})
     db.add(job)
     add_operation_log(
         db,
@@ -390,7 +399,7 @@ async def generate_anchor(pid: str, body: dict, db: Session = Depends(get_db)):
     return {"job_id": job.id}
 
 
-async def _run_art_direction_generate(pid: str, job_id: str, scene: str, prompt: str | None):
+async def _run_art_direction_generate(pid: str, job_id: str, scene: str, prompt: str | None, existing_task_id: str = ""):
     """后台生成定调图：读剧本资产 → (可选)LLM 起草定调提示词 → 图生图 → 落盘 → 写回文档。"""
     db = SessionLocal()
     try:
@@ -428,7 +437,23 @@ async def _run_art_direction_generate(pid: str, job_id: str, scene: str, prompt:
                 "mode": "image-to-image" if ref_uris else "text-to-image",
                 "ref_count": len(ref_uris), "prompt_len": len(image_prompt),
             }, ensure_ascii=False)
+            # The final prompt is immutable for this provider submission and
+            # is required to reconcile without creating a second image task.
+            job.resume_data = json.dumps({"scene": scene, "prompt": draft.strip(), "image_prompt": image_prompt, "mode": "image-to-image" if ref_uris else "text-to-image"}, ensure_ascii=False)
         db.commit()
+
+        def _record_runninghub_task(task_id: str) -> None:
+            current = db.query(Job).filter_by(id=job_id).first()
+            if not current or not task_id:
+                return
+            current.runninghub_task_id = task_id
+            try:
+                state = json.loads(current.result or "{}")
+            except (TypeError, json.JSONDecodeError):
+                state = {}
+            state.update({"stage": "polling", "provider_task_id": task_id, "scene": scene})
+            current.result = json.dumps(state, ensure_ascii=False)
+            db.commit()
 
         if ref_uris:
             result = await image_gen_client.generate_image_to_image(
@@ -436,12 +461,16 @@ async def _run_art_direction_generate(pid: str, job_id: str, scene: str, prompt:
                 image_urls=ref_uris,
                 aspect_ratio="16:9",
                 resolution="2k",
+                on_task_submitted=_record_runninghub_task,
+                existing_task_id=existing_task_id,
             )
         else:
             result = await image_gen_client.generate_image(
                 prompt=image_prompt,
                 aspect_ratio="16:9",
                 resolution="2k",
+                on_task_submitted=_record_runninghub_task,
+                existing_task_id=existing_task_id,
             )
 
         status = result.get("status", "")
@@ -468,6 +497,7 @@ async def _run_art_direction_generate(pid: str, job_id: str, scene: str, prompt:
                 "id": f"ai-{job_id}",
                 "image_path": image_path,
                 "source": "ai",
+                "provider_task_id": str(result.get("task_id") or existing_task_id or ""),
                 "created_at": datetime.now().isoformat(timespec="seconds"),
                 "prompt": draft.strip(),
             }
@@ -502,6 +532,15 @@ async def _run_art_direction_generate(pid: str, job_id: str, scene: str, prompt:
         )
         db.commit()
     except Exception as e:
+        if existing_task_id:
+            db.rollback()
+            job = db.query(Job).filter_by(id=job_id).first()
+            if job:
+                job.status = "reconciling"
+                job.error = ""
+                job.result = json.dumps({"stage": "reconcile_retry", "scene": scene, "message": str(e)[:300]}, ensure_ascii=False)
+                db.commit()
+            return
         try:
             # 把失败状态写回 anchor，便于前端展示原因
             lock = _get_art_direction_lock(pid)

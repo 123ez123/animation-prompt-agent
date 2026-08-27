@@ -36,6 +36,7 @@ from ..services.project_context import get_project_visual_style
 from ..services.provenance import stable_fingerprint
 from ..services.job_recovery import get_resume_data, set_resume_data
 from ..services.character_scale import canonical_height_m, character_scale_entries, normalize_height_m, scale_contract_text
+from ..services.job_submission import durable_sync_receipt, find_active_duplicate, request_fingerprint, stamp_submission
 
 logger = logging.getLogger(__name__)
 
@@ -296,6 +297,41 @@ def _repair_analysis_asset_schema(result: dict) -> None:
             asset["sound_kind"] = "voice"
         asset.setdefault("status", "")
         asset.setdefault("path", "")
+
+
+_GLOBAL_VOICE_NAME_RE = re.compile(
+    r"赛事解说|现场解说|解说|旁白|画外音|系统倒计时|系统提示|系统播报|广播|报幕|导航语音",
+    re.I,
+)
+
+
+def _repair_analysis_voice_scopes(assets: list[dict]) -> None:
+    """Normalize entity-bound and global voices without guessing unknown owners."""
+    by_id = {
+        str(asset.get("id") or "").strip(): asset
+        for asset in assets
+        if str(asset.get("id") or "").strip()
+    }
+    entity_types = {"character", "vehicle", "prop"}
+    for asset in assets:
+        if asset.get("type") != "sound":
+            continue
+        asset["sound_kind"] = "voice"
+        owner_id = str(asset.get("character_asset_id") or "").strip()
+        owner = by_id.get(owner_id)
+        if owner and owner.get("type") in entity_types:
+            asset["voice_scope"] = "entity"
+            continue
+
+        scope = str(asset.get("voice_scope") or "").strip().lower()
+        name = str(asset.get("name") or "")
+        if scope == "global" or _GLOBAL_VOICE_NAME_RE.search(name):
+            asset["voice_scope"] = "global"
+            asset["character_asset_id"] = ""
+            asset["schema_repair"] = "global_voice_scope_normalized"
+        elif not scope:
+            # Keep invalid/missing non-global owners blocking in validation.
+            asset["voice_scope"] = "entity"
 
 
 _TRANSFORMATION_STATE_RE = re.compile(
@@ -2012,6 +2048,7 @@ def get_directing_session(pid: str, db: Session = Depends(get_db)):
 
 
 @router.post("/projects/{pid}/ai/directing-session/start")
+@durable_sync_receipt("directing_session_start")
 async def start_directing_session(pid: str, body: dict, db: Session = Depends(get_db)):
     """导演先看剧本与资产，提出创作想法和必须确认的问题，不写入分段阐述。"""
     project = db.query(Project).filter_by(id=pid).first()
@@ -2061,6 +2098,7 @@ async def start_directing_session(pid: str, body: dict, db: Session = Depends(ge
 
 
 @router.post("/projects/{pid}/ai/directing-session/message")
+@durable_sync_receipt("directing_session_message")
 async def continue_directing_session(pid: str, body: dict, db: Session = Depends(get_db)):
     """在同一个导演讨论内回应用户，继续收敛创作方向。"""
     project = db.query(Project).filter_by(id=pid).first()
@@ -2106,8 +2144,12 @@ async def generate_director_statements(pid: str, db: Session = Depends(get_db)):
         raise HTTPException(400, {"message": "资产尚未齐备，不能生成导演阐述", "missing_assets": errors})
     if not session.get("messages"):
         raise HTTPException(400, "请先完成导演讨论并确认方向")
+    fingerprint = request_fingerprint({"kind": "generate_director_statements", "episode_version": episode_doc.version, "session_version": session_doc.version})
+    existing = find_active_duplicate(db, pid, "generate_director_statements", fingerprint)
+    if existing:
+        return {"job_id": existing.id, "reused": True}
     job = Job(id=_pid(), project_id=pid, kind="generate_director_statements", status="running")
-    set_resume_data(job, {"workflow": "generate_director_statements"})
+    stamp_submission(job, fingerprint=fingerprint, provider="llm", resume_data={"workflow": "generate_director_statements"})
     db.add(job)
     session["status"] = "generating"
     _save_directing_session(db, pid, session)
@@ -2215,8 +2257,12 @@ async def analyze_script(pid: str, db: Session = Depends(get_db)):
     if not project.script_text.strip():
         raise HTTPException(400, "剧本内容为空，请先输入剧本")
 
+    fingerprint = request_fingerprint({"kind": "analyze", "script_text": project.script_text})
+    existing = find_active_duplicate(db, pid, "analyze", fingerprint)
+    if existing:
+        return {"job_id": existing.id, "reused": True}
     job = Job(id=_pid(), project_id=pid, kind="analyze", status="running")
-    set_resume_data(job, {"workflow": "analyze", "script_text": project.script_text})
+    stamp_submission(job, fingerprint=fingerprint, provider="llm", resume_data={"workflow": "analyze", "script_text": project.script_text})
     db.add(job)
     doc = db.query(Document).filter_by(project_id=pid, kind="episode").first()
     if doc:
@@ -2245,8 +2291,12 @@ async def generate_prompts(pid: str, db: Session = Depends(get_db)):
 
     selected_skill_id, _ = _require_video_prompt_skill(db, pid)
     project_visual_style = get_project_visual_style(db, pid)
+    fingerprint = request_fingerprint({"kind": "generate_prompts", "episode_version": doc.version, "skill": selected_skill_id, "style": project_visual_style})
+    existing = find_active_duplicate(db, pid, "generate_prompts", fingerprint)
+    if existing:
+        return {"job_id": existing.id, "reused": True}
     job = Job(id=_pid(), project_id=pid, kind="generate_prompts", status="running")
-    set_resume_data(job, {"workflow": "generate_prompts"})
+    stamp_submission(job, fingerprint=fingerprint, provider="llm", resume_data={"workflow": "generate_prompts"})
     db.add(job)
     add_operation_log(
         db,
@@ -2268,6 +2318,7 @@ async def generate_prompts(pid: str, db: Session = Depends(get_db)):
 
 
 @router.post("/projects/{pid}/ai/regenerate-prompt")
+@durable_sync_receipt("regenerate_prompt")
 async def regenerate_single_prompt(pid: str, body: dict, db: Session = Depends(get_db)):
     """重新生成单条视频提示词。"""
     segment_id = (body.get("segment_id") or "").strip()
@@ -2455,6 +2506,7 @@ async def regenerate_single_prompt(pid: str, body: dict, db: Session = Depends(g
 
 
 @router.post("/projects/{pid}/ai/rewrite-prompt-by-feedback")
+@durable_sync_receipt("rewrite_prompt_by_feedback")
 async def rewrite_single_prompt_by_feedback(pid: str, body: dict, db: Session = Depends(get_db)):
     """按客户意见最小化修改一条视频提示词，并保护该段的事实与资产绑定。"""
     segment_id = str(body.get("segment_id") or "").strip()
@@ -2745,6 +2797,69 @@ def cancel_job(job_id: str, db: Session = Depends(get_db), user: User = Depends(
     return {"ok": True, "job_id": job.id, "status": job.status}
 
 
+@router.post("/jobs/{job_id}/reconcile")
+async def reconcile_job(job_id: str, db: Session = Depends(get_db), user: User = Depends(current_user)):
+    """Manually query an ambiguous paid task without submitting a new one."""
+    job = db.query(Job).filter_by(id=job_id).first()
+    if not job or not can_access_project(db, job.project_id, user):
+        raise HTTPException(404, "任务不存在")
+    if job.status in {"success", "canceled"}:
+        return {"ok": True, "job_id": job.id, "status": job.status, "reused": True}
+    provider_id = str(job.runninghub_task_id or "")
+    if job.kind == "render_video":
+        try:
+            provider_id = str((json.loads(job.result or "{}") or {}).get("ark_task_id") or "")
+        except (TypeError, json.JSONDecodeError):
+            provider_id = ""
+    if job.status == "failed" and not provider_id:
+        return {"ok": True, "job_id": job.id, "status": job.status, "reused": True}
+    if not provider_id and job.kind not in {"continuous_storyboard_batch", "music_generate_all"}:
+        raise HTTPException(409, "缺少供应商任务 ID，无法安全自动对账；重新提交可能产生费用")
+    job.status = "reconciling"
+    job.error = ""
+    db.commit()
+    from ..services.media_recovery import reconcile_media_job
+    asyncio.create_task(reconcile_media_job(job.id))
+    return {"ok": True, "job_id": job.id, "status": "reconciling", "submitted_provider_task": False}
+
+
+@router.post("/jobs/{job_id}/allow-resubmit")
+def allow_job_resubmit(job_id: str, db: Session = Depends(get_db), user: User = Depends(current_user)):
+    """Record explicit user authorization to stop blocking a new paid submission.
+
+    This endpoint never contacts a provider. It only closes an unresolvable
+    ``unknown`` receipt after the UI has shown a fee warning and the user has
+    confirmed it; the user must then submit the generation action again.
+    """
+    job = db.query(Job).filter_by(id=job_id).first()
+    if not job or not can_access_project(db, job.project_id, user):
+        raise HTTPException(404, "任务不存在")
+    if job.status != "unknown":
+        raise HTTPException(409, "只有状态未知且无法对账的任务可以授权重新提交")
+    try:
+        result = json.loads(job.result or "{}")
+    except (TypeError, json.JSONDecodeError):
+        result = {}
+    result.update({
+        "stage": "resubmit_allowed",
+        "message": "用户已确认潜在重复计费风险；本操作未向供应商提交新任务",
+        "submitted_provider_task": False,
+    })
+    job.status = "resubmit_allowed"
+    job.result = json.dumps(result, ensure_ascii=False)
+    job.error = ""
+    add_operation_log(
+        db,
+        project_id=job.project_id,
+        action="job.resubmit.authorized",
+        status="warning",
+        message=f"已授权重新提交：{job.kind}",
+        detail={"job_id": job.id, "kind": job.kind, "submitted_provider_task": False},
+    )
+    db.commit()
+    return {"ok": True, "job_id": job.id, "status": job.status, "submitted_provider_task": False}
+
+
 def _is_job_canceled(db: Session, job_id: str) -> bool:
     job = db.query(Job).filter_by(id=job_id).first()
     return bool(job and job.status == "canceled")
@@ -2843,7 +2958,8 @@ async def _run_analysis(pid: str, job_id: str, script_text: str):
 - 资产类型仅限 character/location/prop/vehicle/sound；基础视觉资产先列普通/干净/默认状态
 - 角色资产的 notes 必须从剧本提炼「身份 / 职业 / 性格 / 爱好 / 习惯」，并给出 1 个故事驱动的可见记忆点锚点（如房东→腰间一串钥匙、游戏宅→随身耳机/掌机、急性子粗心→两只袜子颜色不一样）；禁止写「默认状态描述」式的大众脸概括
 - 场景资产的 notes 必须写明「谁住在这里 / 谁在这里活动」，并给出至少 1 处符合其身份与爱好的生活痕迹（如游戏宅房间→主机手柄/手办/游戏海报、房东→玄关挂满钥匙）；禁止通用漂亮场景
-- 人物、会说话的载具或具备角色性的道具，只要有对白、旁白、哭笑、喊叫、呼吸声或其他可听表演，就必须新增音色资产：type=sound、sound_kind=voice、character_asset_id=对应发声主体ID（允许 character、vehicle、prop）、voice_profile=年龄感/音色质地/语速/情绪尺度/口音或语言特征、sample_text=可用于试音的一句短对白；同一主体的所有形态共用同一个音色资产；id 建议 V01、V02
+- 人物、会说话的载具或具备角色性的道具，只要有对白、哭笑、喊叫、呼吸声或其他可听表演，就必须新增实体音色资产：type=sound、sound_kind=voice、voice_scope=entity、character_asset_id=对应发声主体ID（允许 character、vehicle、prop）、voice_profile=年龄感/音色质地/语速/情绪尺度/口音或语言特征、sample_text=可用于试音的一句短对白；同一主体的所有形态共用同一个音色资产；id 建议 V01、V02
+- 赛事解说、旁白、画外音、系统倒计时、系统提示、广播等不对应画面实体的声音，新增全局音色资产：type=sound、sound_kind=voice、voice_scope=global、character_asset_id=""；禁止把它绑定到 location、sound 或其他非发声主体资产
 - 含对白的分段 asset_ids 必须同时引用可见角色资产和对应角色音色资产，例如 C01 与 V01；没有对白但有明显呼吸/哭笑/喊叫时也引用音色资产
 - 同一角色、地点、道具或载具出现任何会影响画面的可见状态变化时，必须新增状态资产，而不是把多个状态混在同一个资产 notes 里；角色状态包括湿身、服装破损、轻微擦痕、换装、病号服、泳衣、校服、睡衣、制服、战斗服、礼服、防护服、职业装、囚服、妆容/发型变化、年龄阶段变化、表面磨损；场景/道具状态包括修复、破损、发光、雨夜场景、火灾场景、被破坏道具。涉及受伤/划伤时，资产 notes 和 state_changes 必须写成“服装破损、轻微擦痕、疲惫姿态”，禁止写血迹、伤口、流血或暴力过程细节
 - 状态识别必须根据剧本文字里的可见结果推导：如果剧本写住院/手术/病房且角色会入镜，需拆“病号服/住院状态”；写游泳/泳池/泳馆/海边下水/潜水，需拆“泳衣/湿身状态”；“地下水、积水、水位、水雾、雨水、洪水”只能作为环境状态，不得误判为角色游泳/下水状态；写上学/训练/比赛/婚礼/执行任务等，需判断校服、训练服、比赛服、礼服、制服或防护服是否成为当前可见状态
@@ -2907,6 +3023,7 @@ async def _run_analysis(pid: str, job_id: str, script_text: str):
                     result_text = await llm_client.chat(messages, max_tokens=16384, reasoning_effort="low")
                     batch_parsed = _clean_analysis_json(result_text)
                     _repair_analysis_asset_schema(batch_parsed)
+                    _repair_analysis_voice_scopes(batch_parsed.get("assets", []))
                     _repair_analysis_timing_methods(batch_parsed)
                     # 无论模型是否使用新协议，完整原文都由本地输入回填，永不信任
                     # 模型“转抄”的长文本。这既避免 JSON 转义失败，也确保原文零丢失。
@@ -2953,6 +3070,7 @@ async def _run_analysis(pid: str, job_id: str, script_text: str):
             reusable_assets,
             series_id,
         )
+        _repair_analysis_voice_scopes(merged_assets)
         _repair_analysis_variant_lineage(merged_assets)
         _classify_analysis_state_scales({"assets": merged_assets, "segments": parsed.get("segments", [])})
         _repair_segment_character_and_voice_refs(merged_assets, parsed.get("segments", []))

@@ -15,11 +15,36 @@ from __future__ import annotations
 
 from abc import ABC, abstractmethod
 from io import BytesIO
+import os
 from pathlib import Path
+import secrets
 
 import httpx
+from PIL import Image, UnidentifiedImageError
 
 from ..config import settings
+
+
+IMAGE_SUFFIXES = {".png", ".jpg", ".jpeg", ".webp", ".gif"}
+AUDIO_SUFFIXES = {".mp3", ".wav", ".m4a", ".aac", ".ogg", ".flac"}
+
+
+def validate_downloaded_media(relative_path: str, content: bytes) -> None:
+    """Reject empty/corrupt provider results before they become business versions."""
+    if not content:
+        raise RuntimeError("供应商返回空媒体文件")
+    suffix = Path(relative_path).suffix.lower()
+    if suffix in IMAGE_SUFFIXES:
+        try:
+            with Image.open(BytesIO(content)) as image:
+                image.verify()
+        except (UnidentifiedImageError, OSError, ValueError) as exc:
+            raise RuntimeError("供应商返回损坏或不可解码的图片") from exc
+    if suffix in AUDIO_SUFFIXES:
+        header = content[:16]
+        recognized = header.startswith((b"ID3", b"RIFF", b"OggS", b"fLaC", b"\xff\xfb", b"\xff\xf3", b"\xff\xf2")) or b"ftyp" in header
+        if len(content) < 16 or not recognized:
+            raise RuntimeError("供应商返回损坏或不可识别的音频")
 
 
 class StorageBackend(ABC):
@@ -58,7 +83,15 @@ class LocalStorageBackend(StorageBackend):
         async with httpx.AsyncClient(timeout=60) as client:
             resp = await client.get(source_url)
             resp.raise_for_status()
-            target.write_bytes(resp.content)
+            content = resp.content
+        validate_downloaded_media(relative_path, content)
+        temporary = target.with_name(f".{target.name}.{secrets.token_hex(6)}.part")
+        try:
+            temporary.write_bytes(content)
+            os.replace(temporary, target)
+        finally:
+            if temporary.exists():
+                temporary.unlink()
         return f"/files/{project_id}/{relative_path}"
 
 
@@ -125,6 +158,7 @@ class COSStorageBackend(StorageBackend):
             resp = await client.get(source_url)
             resp.raise_for_status()
             content = resp.content
+        validate_downloaded_media(relative_path, content)
         return await self.save(project_id, relative_path, content)
 
 

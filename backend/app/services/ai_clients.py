@@ -535,6 +535,7 @@ class ImageGenClient:
         resolution: str = "2k",
         extra_params: dict[str, Any] | None = None,
         on_task_submitted: Callable[[str], None] | None = None,
+        existing_task_id: str = "",
     ) -> dict[str, Any]:
         """提交文生图任务并等待完成。默认 16:9, 2K。
         参数遵循 Runninghub 标准模型 API：prompt, resolution, aspectRatio。"""
@@ -548,8 +549,8 @@ class ImageGenClient:
         }
         if extra_params:
             params.update(extra_params)
-        task_id = await self.submit_task(ep, params)
-        if on_task_submitted:
+        task_id = existing_task_id or await self.submit_task(ep, params)
+        if on_task_submitted and not existing_task_id:
             on_task_submitted(task_id)
         result = await self.poll_task(task_id)
         return {"task_id": task_id, **result}
@@ -563,6 +564,7 @@ class ImageGenClient:
         resolution: str = "2k",
         extra_params: dict[str, Any] | None = None,
         on_task_submitted: Callable[[str], None] | None = None,
+        existing_task_id: str = "",
     ) -> dict[str, Any]:
         """提交图生图任务并等待完成。默认 16:9, 2K。
         参数遵循 Runninghub 标准模型 API：imageUrls (公网 URL 数组, ≤10), prompt, resolution, aspectRatio。
@@ -571,7 +573,7 @@ class ImageGenClient:
         if not ep:
             raise ValueError("未配置图生图端点")
         # 本地 base64 参考图先上传换 download_url（imageUrls 只接受公网 URL，不接受 data URI）
-        remote_urls = await self._to_remote_urls(image_urls)
+        remote_urls = [] if existing_task_id else await self._to_remote_urls(image_urls)
         params: dict[str, Any] = {
             "imageUrls": remote_urls[:10],  # API 限制最多 10 张
             "prompt": prompt,
@@ -580,8 +582,8 @@ class ImageGenClient:
         }
         if extra_params:
             params.update(extra_params)
-        task_id = await self.submit_task(ep, params)
-        if on_task_submitted:
+        task_id = existing_task_id or await self.submit_task(ep, params)
+        if on_task_submitted and not existing_task_id:
             on_task_submitted(task_id)
         result = await self.poll_task(task_id)
         return {"task_id": task_id, **result}

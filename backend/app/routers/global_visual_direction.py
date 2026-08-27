@@ -18,6 +18,7 @@ from ..database import SessionLocal, get_db
 from ..models import Document, Job, Project
 from ..services.ai_clients import image_gen_client, llm_client
 from ..services.operation_logs import add_operation_log
+from ..services.job_submission import find_active_duplicate, find_active_target, request_fingerprint, stamp_submission
 from ..services.project_context import get_project_visual_style
 from ..services.provenance import stable_fingerprint
 from ..routers.settings import load_asset_style_skill
@@ -385,11 +386,9 @@ async def _draft_prompts_now(pid: str, db: Session):
 async def draft_prompts(pid: str, db: Session = Depends(get_db)):
     if not db.query(Project).filter_by(id=pid).first():
         raise HTTPException(404, "项目不存在")
-    active = db.query(Job).filter(
-        Job.project_id == pid,
-        Job.kind == "global_visual_direction_draft",
-        Job.status.in_(["pending", "running"]),
-    ).order_by(Job.created_at.desc(), Job.id.desc()).first()
+    doc, data = _read(db, pid)
+    fingerprint = request_fingerprint({"kind": "global_visual_direction_draft", "version": int(doc.version or 0) if doc else 0, "source_provenance": data.get("source_provenance")})
+    active = find_active_duplicate(db, pid, "global_visual_direction_draft", fingerprint)
     if active:
         return {"job_id": active.id, "resumed": True}
     job = Job(
@@ -399,6 +398,7 @@ async def draft_prompts(pid: str, db: Session = Depends(get_db)):
         status="running",
         result=json.dumps({"stage": "analyzing", "message": "正在整理全剧视觉开发上下文…"}, ensure_ascii=False),
     )
+    stamp_submission(job, fingerprint=fingerprint, provider="llm", resume_data={"document_version": int(doc.version or 0) if doc else 0})
     db.add(job)
     add_operation_log(db, project_id=pid, action="global_visual_direction.draft.submit", status="running", message="提交全局视觉圣经起草", detail={"job_id": job.id})
     db.commit()
@@ -457,9 +457,14 @@ async def rewrite_prompt(pid: str, body: dict, db: Session = Depends(get_db)):
     with _lock(pid):
         doc, data = _read(db, pid)
         item = _card(data, card_id)
-        active = _active_card_job(db, pid, "global_visual_direction_prompt_rewrite", card_id)
+        fingerprint = request_fingerprint({"kind": "global_visual_direction_prompt_rewrite", "card_id": card_id, "current": current, "feedback": feedback})
+        active = find_active_duplicate(db, pid, "global_visual_direction_prompt_rewrite", fingerprint, str(body.get("client_request_id") or ""))
         if active:
             return {"job_id": active.id, "resumed": True}
+        if _active_card_job(db, pid, "global_visual_direction_prompt_rewrite", card_id):
+            raise HTTPException(409, "该视觉提示词已有不同意见任务进行中")
+        if find_active_target(db, pid, "global_visual_direction_image", "card_id", card_id):
+            raise HTTPException(409, "该视觉定调卡已有不同参数任务进行中")
         job = Job(
             id=f"job_{secrets.token_hex(6)}",
             project_id=pid,
@@ -467,6 +472,7 @@ async def rewrite_prompt(pid: str, body: dict, db: Session = Depends(get_db)):
             status="running",
             result=json.dumps({"stage": "rewriting", "card_id": card_id}, ensure_ascii=False),
         )
+        stamp_submission(job, fingerprint=fingerprint, client_request_id=str(body.get("client_request_id") or ""), provider="llm", resume_data={"card_id": card_id, "current": current, "feedback": feedback})
         db.add(job)
         item["feedback"] = feedback
         item["rewrite_job_id"] = job.id
@@ -548,10 +554,12 @@ async def generate(pid: str, body: dict, db: Session = Depends(get_db)):
     with _lock(pid):
         doc, data = _read(db, pid)
         item = _card(data, card_id)
-        active = _active_card_job(db, pid, "global_visual_direction_image", card_id)
+        fingerprint = request_fingerprint({"target": card_id, "prompt": prompt, "kind": "global_visual_direction_image"})
+        active = find_active_duplicate(db, pid, "global_visual_direction_image", fingerprint, str(body.get("client_request_id") or ""))
         if active:
             return {"job_id": active.id, "resumed": True}
         job = Job(id=f"job_{secrets.token_hex(6)}", project_id=pid, kind="global_visual_direction_image", status="running", result=json.dumps({"stage": "generating", "card_id": card_id}, ensure_ascii=False))
+        stamp_submission(job, fingerprint=fingerprint, client_request_id=str(body.get("client_request_id") or ""), provider="runninghub", resume_data={"card_id": card_id, "prompt": prompt})
         db.add(job)
         item["image_job_id"] = job.id
         item["image_status"] = "running"
@@ -563,7 +571,7 @@ async def generate(pid: str, body: dict, db: Session = Depends(get_db)):
     return {"job_id": job.id}
 
 
-async def _run_generate(pid: str, job_id: str, card_id: str, prompt: str):
+async def _run_generate(pid: str, job_id: str, card_id: str, prompt: str, existing_task_id: str = ""):
     db = SessionLocal()
     provider_task_id = ""
     try:
@@ -581,6 +589,7 @@ async def _run_generate(pid: str, job_id: str, card_id: str, prompt: str):
             aspect_ratio="16:9",
             resolution="2k",
             on_task_submitted=_record_runninghub_task,
+            existing_task_id=existing_task_id,
         )
         provider_task_id = str(result.get("task_id") or provider_task_id)
         urls = [r.get("url") for r in result.get("results", []) if r.get("url")]
@@ -608,9 +617,11 @@ async def _run_generate(pid: str, job_id: str, card_id: str, prompt: str):
                 item.setdefault("prompt_versions", []).append({"id": prompt_version_id, "prompt": prompt, "feedback": "手动编辑", "source": "manual", "created_at": _now()})
             else:
                 prompt_version_id = item["prompt_versions"][-1]["id"]
-            version = {"id": f"iv_{secrets.token_hex(6)}", "image_path": image_path, "prompt": prompt, "prompt_version_id": prompt_version_id, "source": "ai", "created_at": _now()}
+            existing_version = next((version for version in item.get("versions", []) if provider_task_id and str(version.get("provider_task_id") or "") == provider_task_id), None)
+            version = existing_version or {"id": f"iv_{secrets.token_hex(6)}", "image_path": image_path, "prompt": prompt, "prompt_version_id": prompt_version_id, "provider_task_id": provider_task_id, "source": "ai", "created_at": _now()}
             item["prompt"] = prompt
-            item.setdefault("versions", []).append(version)
+            if not existing_version:
+                item.setdefault("versions", []).append(version)
             item["status"] = "ready"
             item["image_status"] = "success"
             data["status"] = "draft"
@@ -622,6 +633,15 @@ async def _run_generate(pid: str, job_id: str, card_id: str, prompt: str):
         add_operation_log(db, project_id=pid, action="global_visual_direction.complete", message="全局视觉定调图生成完成", detail={"card_id": card_id, "job_id": job_id})
         db.commit()
     except Exception as exc:
+        if existing_task_id:
+            db.rollback()
+            job = db.query(Job).filter_by(id=job_id).first()
+            if job:
+                job.status = "reconciling"
+                job.error = ""
+                job.result = json.dumps({"stage": "reconcile_retry", "card_id": card_id, "message": str(exc)[:300]}, ensure_ascii=False)
+                db.commit()
+            return
         error = _error_text(exc, "全局视觉定调图生成失败")
         if provider_task_id:
             error = f"{error}（RunningHub taskId: {provider_task_id}，图片可能已生成，请到 RunningHub 后台核对）"

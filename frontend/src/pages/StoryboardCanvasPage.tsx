@@ -2332,6 +2332,7 @@ function InnerCanvas({
               </div>
             </div>
             <Button
+              aria-label="定位到选中节点"
               size="small"
               type="text"
               icon={<AimOutlined />}
@@ -2586,6 +2587,7 @@ function InnerCanvas({
         {/* ── Storyboard / AI Image ── */}
         <Tooltip title="AI 生成构图 (分镜节点)" placement="right">
           <button
+            aria-label="新建分镜构图节点"
             onClick={() => addNodeAtViewportCenter("storyboard")}
             style={{
               width: 36, height: 36, borderRadius: 8, border: "none",
@@ -2603,6 +2605,7 @@ function InnerCanvas({
         {/* ── Reference Image ── */}
         <Tooltip title="添加参考图片" placement="right">
           <button
+            aria-label="添加参考图片节点"
             onClick={() => addNodeAtViewportCenter("asset")}
             style={{
               width: 36, height: 36, borderRadius: 8, border: "none",
@@ -2620,6 +2623,7 @@ function InnerCanvas({
         {/* ── Video ── */}
         <Tooltip title="添加视频节点" placement="right">
           <button
+            aria-label="添加视频节点"
             onClick={() => addNodeAtViewportCenter("video")}
             style={{
               width: 36, height: 36, borderRadius: 8, border: "none",
@@ -2637,6 +2641,7 @@ function InnerCanvas({
         {/* ── Text Annotation ── */}
         <Tooltip title="添加文字批注" placement="right">
           <button
+            aria-label="添加文字批注节点"
             onClick={() => addNodeAtViewportCenter("text")}
             style={{
               width: 36, height: 36, borderRadius: 8, border: "none",
@@ -2703,6 +2708,7 @@ function InnerCanvas({
         {/* Undo */}
         <Tooltip title="撤销 Ctrl+Z">
           <button
+            aria-label="撤销"
             onClick={onUndo}
             disabled={!canUndo}
             style={{
@@ -2727,6 +2733,7 @@ function InnerCanvas({
         {/* Redo */}
         <Tooltip title="重做 Ctrl+Y / Ctrl+Shift+Z">
           <button
+            aria-label="重做"
             onClick={onRedo}
             disabled={!canRedo}
             style={{
@@ -2754,6 +2761,7 @@ function InnerCanvas({
         {/* Zoom out */}
         <Tooltip title="缩小">
           <button
+            aria-label="缩小画布"
             onClick={() => zoomOut({ duration: 150 })}
             style={{
               width: 30,
@@ -2798,6 +2806,7 @@ function InnerCanvas({
         {/* Zoom in */}
         <Tooltip title="放大">
           <button
+            aria-label="放大画布"
             onClick={() => zoomIn({ duration: 150 })}
             style={{
               width: 30,
@@ -2824,6 +2833,7 @@ function InnerCanvas({
         {/* Fit view */}
         <Tooltip title="适应画布 Ctrl+0">
           <button
+            aria-label="适应全部画布"
             onClick={() => fitView({ padding: 0.15, duration: 400 })}
             style={{
               width: 30,
@@ -2847,6 +2857,7 @@ function InnerCanvas({
         {/* Fit selected */}
         <Tooltip title="适应选中 2">
           <button
+            aria-label="适应选中节点"
             onClick={() => {
               const selected = nodes.filter((n) => n.selected);
               if (selected.length > 0) fitView({ padding: 0.25, duration: 400, nodes: selected });
@@ -2899,6 +2910,7 @@ function InnerCanvas({
         {/* Auto arrange */}
         <Tooltip title="按生产列整理节点">
           <button
+            aria-label="按生产列整理节点"
             onClick={handleAutoArrange}
             style={{
               width: 30, height: 30, borderRadius: 6, border: "none",
@@ -2917,6 +2929,7 @@ function InnerCanvas({
         {/* Copy */}
         <Tooltip title="复制选中 Ctrl+C">
           <button
+            aria-label="复制选中节点"
             onClick={handleCopy}
             style={{
               width: 30, height: 30, borderRadius: 6, border: "none",
@@ -2932,6 +2945,7 @@ function InnerCanvas({
         {/* Paste */}
         <Tooltip title={`粘贴 (${clipboardCount || 0}) Ctrl+V`}>
           <button
+            aria-label="粘贴节点"
             onClick={handlePaste}
             disabled={clipboardCount === 0}
             style={{
@@ -2950,6 +2964,7 @@ function InnerCanvas({
         {/* Delete selected */}
         <Tooltip title="删除选中 Del">
           <button
+            aria-label="删除选中节点"
             onClick={deleteSelectedElements}
             style={{
               width: 30, height: 30, borderRadius: 6, border: "none",
@@ -2968,6 +2983,7 @@ function InnerCanvas({
         {/* Pan / Select mode */}
         <Tooltip title={panMode ? "切回选择编辑 H" : "手形平移 H"}>
           <button
+            aria-label={panMode ? "切回选择编辑" : "切换手形平移"}
             onClick={() => setPanMode((v) => !v)}
             style={{
               width: 30, height: 30, borderRadius: 6, border: "none",
@@ -2984,6 +3000,7 @@ function InnerCanvas({
         {/* Lock / Unlock */}
         <Tooltip title={isLocked ? "解锁画布" : "锁定画布"}>
           <button
+            aria-label={isLocked ? "解锁画布" : "锁定画布"}
             onClick={() => {
               setIsLocked(!isLocked);
               message.info(isLocked ? "画布已解锁" : "画布已锁定");
@@ -3328,6 +3345,52 @@ export default function StoryboardCanvasPage() {
   const [renderingJobs, setRenderingJobs] = useState<Set<string>>(new Set());
   const [saving, setSaving] = useState(false);
   const [nodesVersion, setNodesVersion] = useState(0);
+  const canvasJobPollersRef = useRef(new Map<string, { timer: ReturnType<typeof setTimeout> | null; waiters: Array<() => void>; running: boolean; pollOnce: () => Promise<boolean>; wake: () => void }>());
+
+  const startCanvasJobPoll = useCallback((jobId: string, pollOnce: () => Promise<boolean>) => {
+    const existing = canvasJobPollersRef.current.get(jobId);
+    if (existing) return new Promise<void>((resolve) => existing.waiters.push(resolve));
+    return new Promise<void>((resolve) => {
+      const entry = { timer: null as ReturnType<typeof setTimeout> | null, waiters: [resolve], running: false, pollOnce, wake: () => {} };
+      const run = async () => {
+        if (entry.running) return;
+        entry.running = true;
+        let done = false;
+        try { done = await entry.pollOnce(); } catch { done = false; }
+        finally { entry.running = false; }
+        if (done) {
+          if (entry.timer) window.clearTimeout(entry.timer);
+          canvasJobPollersRef.current.delete(jobId);
+          entry.waiters.splice(0).forEach((waiter) => waiter());
+          return;
+        }
+        entry.timer = window.setTimeout(run, document.hidden ? 12000 : 3000);
+      };
+      entry.wake = () => {
+        if (entry.timer) window.clearTimeout(entry.timer);
+        entry.timer = null;
+        void run();
+      };
+      canvasJobPollersRef.current.set(jobId, entry);
+      void run();
+    });
+  }, []);
+
+  useEffect(() => {
+    const onVisibility = () => {
+      if (!document.hidden) canvasJobPollersRef.current.forEach((entry) => entry.wake());
+    };
+    document.addEventListener("visibilitychange", onVisibility);
+    return () => document.removeEventListener("visibilitychange", onVisibility);
+  }, []);
+
+  useEffect(() => () => {
+    canvasJobPollersRef.current.forEach((entry) => {
+      if (entry.timer) window.clearTimeout(entry.timer);
+      entry.waiters.splice(0).forEach((waiter) => waiter());
+    });
+    canvasJobPollersRef.current.clear();
+  }, []);
 
   // Batch render state
   const [batchRendering, setBatchRendering] = useState(false);
@@ -3861,78 +3924,6 @@ export default function StoryboardCanvasPage() {
       }
       if (activeJobs.length > 0) {
         setRenderingJobs(new Set(activeJobs.map((j) => j.nodeId)));
-        for (const { nodeId, jobId, kind } of activeJobs) {
-          const pollTimer = setInterval(async () => {
-            try {
-              const job = await getJob(jobId);
-              if (job.status === "success" || job.status === "failed") {
-                clearInterval(pollTimer);
-                setRenderingJobs((prev) => {
-                  const next = new Set(prev);
-                  next.delete(nodeId);
-                  return next;
-                });
-                if (job.status === "success") {
-                  const sbData = await getStoryboard(pid);
-                  const nodeData = sbData.nodes?.find((n: any) => n.id === nodeId);
-                  if (kind === "storyboard" && nodeData?.data?.imageUrl) {
-                    setCanvasNodes((nds) =>
-                      nds.map((n: any) =>
-                        n.id === nodeId
-                          ? { ...n, data: { ...n.data, imageUrl: nodeData.data.imageUrl, status: "ready", isRendering: false, renderJobId: null } }
-                              : n,
-                          ),
-                        );
-                    setNodesVersion((v) => v + 1);
-                  } else if (kind === "video" && nodeData?.data?.videoUrl) {
-                    setCanvasNodes((nds) =>
-                      nds.map((n: any) =>
-                        n.id === nodeId
-                          ? {
-                              ...n,
-                              data: {
-                                ...n.data,
-                                videoUrl: nodeData.data.videoUrl,
-                                videoPosterUrl: nodeData.data.videoPosterUrl || "",
-                                status: "ready",
-                                isGenerating: false,
-                                renderJobId: null,
-                                arkTaskId: nodeData.data.arkTaskId || n.data?.arkTaskId,
-                              },
-                            }
-                          : n,
-                      ),
-                    );
-                    setNodesVersion((v) => v + 1);
-                  }
-                } else {
-                  setCanvasNodes((nds) => {
-                    const updated = nds.map((n: any) =>
-                      n.id === nodeId
-                        ? {
-                            ...n,
-                            data: {
-                              ...n.data,
-                              status: kind === "video" ? "failed" : n.data?.status,
-                              isRendering: false,
-                              isGenerating: false,
-                              renderJobId: null,
-                            },
-                        }
-                        : n,
-                    );
-                    // 页面恢复轮询到失败时也要落库，否则再刷新会丢掉失败反馈。
-                    void saveStoryboard(pid, { nodes: updated, edges: edgesToSet }, { silent: true });
-                    return updated;
-                  });
-                }
-              }
-            } catch {
-              // 连接短暂失败时不能丢掉恢复中的任务；保留 renderJobId，后续轮询或
-              // 画布的 4 秒服务端同步都会把后台已完成的媒体补回来。
-            }
-          }, 3000);
-        }
       }
       // Seed initial state as the first history entry so the first undo works
       const initialEntry: HistoryEntry = {
@@ -3974,6 +3965,11 @@ export default function StoryboardCanvasPage() {
           const remoteNode = remoteById.get(node.id);
           if (!remoteNode?.data) return node;
           const remoteData = remoteNode.data;
+          const activeJobId = String(node.data?.renderJobId || "");
+          const remoteVersions = Array.isArray(remoteData.versions) ? remoteData.versions : [];
+          const selectedRemoteVersion = remoteVersions.find((version: any) => version?.id === remoteData.currentVersionId) || remoteVersions[remoteVersions.length - 1];
+          const remoteResultJobId = String(selectedRemoteVersion?.jobId || remoteData.renderJobId || "");
+          const mediaMayApply = !activeJobId || remoteResultJobId === activeJobId;
           let patch: Record<string, unknown> | null = null;
 
           // 只接受后端明确标记为“提示词页刚重生成”的新版本；这样不会覆盖画布
@@ -3993,7 +3989,7 @@ export default function StoryboardCanvasPage() {
 
           if (node.type === "assetNode" && remoteData.imageUrl && remoteData.imageUrl !== node.data?.imageUrl) {
             patch = { ...(patch || {}), imageUrl: remoteData.imageUrl };
-          } else if (node.type === "storyboardNode" && remoteData.imageUrl && remoteData.imageUrl !== node.data?.imageUrl) {
+          } else if (node.type === "storyboardNode" && mediaMayApply && remoteData.imageUrl && remoteData.imageUrl !== node.data?.imageUrl) {
             patch = {
               ...(patch || {}),
               imageUrl: remoteData.imageUrl,
@@ -4003,7 +3999,7 @@ export default function StoryboardCanvasPage() {
               currentVersionId: remoteData.currentVersionId,
               approvedVersionId: remoteData.approvedVersionId,
             };
-          } else if (node.type === "videoNode" && remoteData.videoUrl && remoteData.videoUrl !== node.data?.videoUrl) {
+          } else if (node.type === "videoNode" && mediaMayApply && remoteData.videoUrl && remoteData.videoUrl !== node.data?.videoUrl) {
             patch = {
               ...(patch || {}),
               videoUrl: remoteData.videoUrl,
@@ -4171,6 +4167,7 @@ export default function StoryboardCanvasPage() {
                   setCanvasNodes((nds) =>
                     nds.map((n: any) =>
                       n.id === segmentId
+                        && (!n.data?.renderJobId || n.data.renderJobId === jobId)
                         ? {
                             ...n,
                             data: {
@@ -4196,6 +4193,7 @@ export default function StoryboardCanvasPage() {
                 setCanvasNodes((nds) =>
                   nds.map((n: any) =>
                     n.id === segmentId
+                      && (!n.data?.renderJobId || n.data.renderJobId === jobId)
                       ? { ...n, data: { ...n.data, isRendering: false, renderJobId: null } }
                               : n,
                           ),
@@ -4205,26 +4203,11 @@ export default function StoryboardCanvasPage() {
             }
             return false; // still running
           } catch {
-            setRenderingJobs((prev) => {
-              const next = new Set(prev);
-              next.delete(segmentId);
-              return next;
-            });
-            setCanvasNodes((nds) =>
-              nds.map((n: any) =>
-                n.id === segmentId
-                  ? { ...n, data: { ...n.data, isRendering: false, renderJobId: null } }
-                  : n,
-              ),
-            );
-            return true;
+            return false;
           }
         };
 
-        const pollTimer = setInterval(async () => {
-          const done = await poll();
-          if (done) clearInterval(pollTimer);
-        }, 3000);
+        void startCanvasJobPoll(jobId, poll);
       } catch (e: any) {
         if (!showApiErrorModal(e, "image", "提交生成任务失败")) {
           message.error(getApiErrorMessage(e) || "提交生成任务失败");
@@ -4236,7 +4219,7 @@ export default function StoryboardCanvasPage() {
         });
       }
     },
-    [pid, saveTimerRef],
+    [pid, saveTimerRef, startCanvasJobPoll],
   );
 
   const handleGenerateVideo = useCallback(
@@ -4378,11 +4361,10 @@ export default function StoryboardCanvasPage() {
           return updated;
         });
 
-        const pollTimer = setInterval(async () => {
+        void startCanvasJobPoll(jobId, async () => {
           try {
             const job = await getJob(jobId);
-            if (job.status !== "success" && job.status !== "failed") return;
-            clearInterval(pollTimer);
+            if (job.status !== "success" && job.status !== "failed") return false;
             setRenderingJobs((prev) => {
               const next = new Set(prev);
               next.delete(nodeId);
@@ -4397,7 +4379,7 @@ export default function StoryboardCanvasPage() {
               const cost = result.estimated_cost || null;
               setCanvasNodes((nds) => {
                 const updated = nds.map((n: any) =>
-                  n.id === nodeId
+                  n.id === nodeId && (!n.data?.renderJobId || n.data.renderJobId === jobId)
                     ? {
                         ...n,
                         data: {
@@ -4438,7 +4420,7 @@ export default function StoryboardCanvasPage() {
             } else {
               setCanvasNodes((nds) => {
                 const updated = nds.map((n: any) =>
-                  n.id === nodeId ? { ...n, data: { ...n.data, status: "failed", renderJobId: null } } : n,
+                  n.id === nodeId && (!n.data?.renderJobId || n.data.renderJobId === jobId) ? { ...n, data: { ...n.data, status: "failed", renderJobId: null } } : n,
                 );
                 debouncedSave(pid, updated, currentEdges, saveTimerRef);
                 return updated;
@@ -4447,16 +4429,11 @@ export default function StoryboardCanvasPage() {
                 message.error(job.error || "视频生成失败");
               }
             }
-          } catch (e: any) {
-            clearInterval(pollTimer);
-            setRenderingJobs((prev) => {
-              const next = new Set(prev);
-              next.delete(nodeId);
-              return next;
-            });
-            message.error(e?.message || "查询视频任务失败");
+            return true;
+          } catch {
+            return false;
           }
-        }, 6000);
+        });
       } catch (e: any) {
         setRenderingJobs((prev) => {
           const next = new Set(prev);
@@ -4473,7 +4450,7 @@ export default function StoryboardCanvasPage() {
         }
       }
     },
-    [pid, saveTimerRef],
+    [pid, saveTimerRef, startCanvasJobPoll],
   );
 
   // ── Batch render handler ──────────────────────────
@@ -4556,11 +4533,10 @@ export default function StoryboardCanvasPage() {
         jobList.map(
           (j) =>
             new Promise<void>((resolve) => {
-              const pollTimer = setInterval(async () => {
+              void startCanvasJobPoll(j.jobId, async () => {
                 try {
                   const job = await getJob(j.jobId);
                   if (job.status === "success" || job.status === "failed") {
-                    clearInterval(pollTimer);
                     completed++;
                     setBatchDone(completed);
                     setRenderingJobs((prev) => {
@@ -4575,7 +4551,8 @@ export default function StoryboardCanvasPage() {
                       if (imageUrl) {
                         setCanvasNodes((nds) =>
                           nds.map((n: any) =>
-                            n.id === j.segmentId || String((n.data as any)?.segmentId || "") === j.segmentId
+                            (n.id === j.segmentId || String((n.data as any)?.segmentId || "") === j.segmentId)
+                              && (!n.data?.renderJobId || n.data.renderJobId === j.jobId)
                               ? {
                                   ...n,
                                   data: {
@@ -4594,14 +4571,16 @@ export default function StoryboardCanvasPage() {
                     } else {
                       failedItems.push({ segmentId: j.segmentId, error: job.error || "图片生成失败" });
                     }
-                    resolve();
+                    return true;
                   }
+                  return false;
                 } catch {
                   // 网络短断不能把后台任务误判为失败。保留 jobId 与轮询，下一轮会
                   // 自动补到后端已经完成的图片；用户不需要刷新页面。
                   // 真正的失败只以服务端 job.status === failed 为准。
+                  return false;
                 }
-              }, 3000);
+              }).then(resolve);
             }),
         ),
       );
@@ -4658,7 +4637,7 @@ export default function StoryboardCanvasPage() {
       }
     }
     setBatchRendering(false);
-  }, [pid, frames, batchRendering]);
+  }, [pid, frames, batchRendering, startCanvasJobPoll]);
 
   const runBatchVideoRender = useCallback(async () => {
     if (!pid || batchVideoRendering) return;
@@ -4755,11 +4734,10 @@ export default function StoryboardCanvasPage() {
         submitted.map(
           (item) =>
             new Promise<void>((resolve) => {
-              const pollTimer = setInterval(async () => {
+              void startCanvasJobPoll(item.jobId, async () => {
                 try {
                   const job = await getJob(item.jobId);
-                  if (job.status !== "success" && job.status !== "failed") return;
-                  clearInterval(pollTimer);
+                  if (job.status !== "success" && job.status !== "failed") return false;
                   completed++;
                   setBatchVideoDone(completed);
                   setRenderingJobs((prev) => {
@@ -4774,7 +4752,7 @@ export default function StoryboardCanvasPage() {
                     const thumbnailUrl = result.thumbnail_url || "";
                     setCanvasNodes((nds) => {
                       const updated = nds.map((n: any) =>
-                        n.id === item.nodeId
+                        n.id === item.nodeId && (!n.data?.renderJobId || n.data.renderJobId === item.jobId)
                           ? {
                               ...n,
                               data: {
@@ -4808,26 +4786,18 @@ export default function StoryboardCanvasPage() {
                   } else {
                     setCanvasNodes((nds) => {
                       const updated = nds.map((n: any) =>
-                        n.id === item.nodeId ? { ...n, data: { ...n.data, status: "failed", renderJobId: null } } : n,
+                        n.id === item.nodeId && (!n.data?.renderJobId || n.data.renderJobId === item.jobId) ? { ...n, data: { ...n.data, status: "failed", renderJobId: null } } : n,
                       );
                       debouncedSave(pid, updated, currentEdges, saveTimerRef);
                       return updated;
                     });
                     showApiErrorModal(job.error || "视频生成失败", "video", "视频生成失败");
                   }
-                  resolve();
+                  return true;
                 } catch {
-                  clearInterval(pollTimer);
-                  completed++;
-                  setBatchVideoDone(completed);
-                  setRenderingJobs((prev) => {
-                    const next = new Set(prev);
-                    next.delete(item.nodeId);
-                    return next;
-                  });
-                  resolve();
+                  return false;
                 }
-              }, 6000);
+              }).then(resolve);
             }),
         ),
       );
@@ -4845,7 +4815,7 @@ export default function StoryboardCanvasPage() {
     } finally {
       setBatchVideoRendering(false);
     }
-  }, [pid, batchVideoRendering, frames, saveTimerRef]);
+  }, [pid, batchVideoRendering, frames, saveTimerRef, startCanvasJobPoll]);
 
   const handleBatchVideoRender = useCallback(() => {
     if (!pid || batchVideoRendering) return;

@@ -19,4 +19,6 @@ frontend/dist/
 frontend/node_modules/
 *.upload
 *.db
+.tmp_pytest_*/
+frontend/test-results/
 开发者API对接文件库/00_API_KEYS.private.md

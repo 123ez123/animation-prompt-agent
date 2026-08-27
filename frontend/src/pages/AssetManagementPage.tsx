@@ -86,6 +86,7 @@ interface AssetItem {
   source_episode_id?: string;
   storage?: "local" | "cloud" | string;
   sound_kind?: string;
+  voice_scope?: "entity" | "global" | string;
   character_asset_id?: string;
   voice_profile?: string;
   sample_text?: string;
@@ -300,6 +301,7 @@ export default function AssetManagementPage() {
   const [genLoading, setGenLoading] = useState<Record<string, boolean>>({});
   const [voiceLoading, setVoiceLoading] = useState<Record<string, boolean>>({});
   const assetJobTimers = useRef<Record<string, ReturnType<typeof setInterval>>>({});
+  const completedAssetJobs = useRef<Set<string>>(new Set());
   // 当前批量生成的聚合 job id：逐资产轮询应跳过它（由 pollBatch 的 listAssets 增量刷新）
   const batchJobIdRef = useRef<string>("");
   const [viewAsset, setViewAsset] = useState<AssetItem | null>(null);
@@ -504,16 +506,22 @@ export default function AssetManagementPage() {
   }, []);
 
   const pollAssetJob = useCallback((aid: string, jobId: string, notifyOnFailure = false) => {
-    if (!pid || !jobId || assetJobTimers.current[aid]) return;
+    if (!pid || !jobId || assetJobTimers.current[aid] || completedAssetJobs.current.has(jobId)) return;
 
     const pollOnce = async () => {
       try {
         const job = await getJob(jobId);
         if (job.status === "success") {
+          completedAssetJobs.current.add(jobId);
           stopAssetJobPoll(aid);
           const nextAsset = job.result?.asset;
           if (nextAsset) {
-            mergeAssetState(aid, nextAsset);
+            mergeAssetState(aid, {
+              ...nextAsset,
+              generation_status: nextAsset.path ? "ready" : "failed",
+              generation_error: nextAsset.path ? "" : "任务已完成但没有返回资产文件",
+              renderJobId: "",
+            });
             if (nextAsset.gen_prompt) setEditPrompt(nextAsset.gen_prompt);
           } else {
             mergeAssetState(aid, { generation_status: "ready", generation_error: "", renderJobId: "" });
@@ -524,6 +532,7 @@ export default function AssetManagementPage() {
           const assetType = nextAsset?.type || assets.find((a) => a.id === aid)?.type;
           message.success(`${aid} ${assetType === "sound" ? "音色样本" : "AI 概念图"}已生成`);
         } else if (job.status === "failed") {
+          completedAssetJobs.current.add(jobId);
           stopAssetJobPoll(aid);
           const errorText = job.error || "生成失败，请检查 API 配置或余额";
           mergeAssetState(aid, { generation_status: "failed", generation_error: errorText, renderJobId: "" });
@@ -547,6 +556,7 @@ export default function AssetManagementPage() {
     assets.forEach((asset) => {
       if (isAssetGenerating(asset)) {
         const jobId = (asset.renderJobId || "").replace(/^batch:/, "");
+        if (completedAssetJobs.current.has(jobId)) return;
         // 批量生成中的资产：后端 renderJobId 是聚合 job，逐资产轮询会重复查同一个聚合 job，
         // 全部完成时触发 N 次 load 整页刷新。这里跳过，交给 pollBatch 的 listAssets 增量刷新。
         if (batchJobIdRef.current && jobId === batchJobIdRef.current) return;
@@ -570,7 +580,18 @@ export default function AssetManagementPage() {
       syncing = true;
       try {
         const latestAssets = await listAssets(pid);
-        if (!disposed) setAssets(latestAssets);
+        if (!disposed) {
+          setAssets(latestAssets.map((asset: AssetItem) => {
+            const jobId = String(asset.renderJobId || "").replace(/^batch:/, "");
+            if (!jobId || !completedAssetJobs.current.has(jobId)) return asset;
+            return {
+              ...asset,
+              generation_status: asset.path ? "ready" : "failed",
+              generation_error: asset.path ? "" : "任务已完成但没有返回资产文件",
+              renderJobId: "",
+            };
+          }));
+        }
       } catch {
         // 短暂网络失败留给下一轮同步，不打断正在进行的生成任务。
       } finally {
@@ -827,6 +848,7 @@ export default function AssetManagementPage() {
       source_episode_id: a.source_episode_id || "",
       storage: a.storage || "local",
       sound_kind: a.sound_kind || "",
+      voice_scope: a.voice_scope || "",
       character_asset_id: a.character_asset_id || "",
       voice_profile: a.voice_profile || "",
       sample_text: a.sample_text || "",
@@ -914,6 +936,9 @@ export default function AssetManagementPage() {
 	        const isSoundAsset = asset.type === "sound";
 	        const isGenerating = isAssetGenerating(asset) || !!genLoading[asset.id] || !!voiceLoading[asset.id];
 	        const linkedVoiceSubject = assets.find((a) => a.id === asset.character_asset_id);
+	        const voiceBindingLabel = asset.voice_scope === "global"
+	          ? "全局画外音 / 系统音色"
+	          : `绑定发声主体 ${asset.character_asset_id || "未绑定"}${linkedVoiceSubject?.name ? ` · ${linkedVoiceSubject.name}` : ""}`;
         const moreItems: MenuProps["items"] = [
           ...(isSoundAsset ? [{
             key: "minimax",
@@ -1014,7 +1039,7 @@ export default function AssetManagementPage() {
                 </>
               ) : isSoundAsset ? (
                 <>
-                  <span>绑定发声主体 {asset.character_asset_id || "未绑定"}{linkedVoiceSubject?.name ? ` · ${linkedVoiceSubject.name}` : ""}</span>
+                  <span>{voiceBindingLabel}</span>
                   <br />
                   <span>{asset.voice_profile || asset.notes || "暂无音色描述"}</span>
                   {asset.sample_text && <><br /><span>试音句：{asset.sample_text}</span></>}
@@ -1033,11 +1058,11 @@ export default function AssetManagementPage() {
               className="asset-card-essential"
               ellipsis={{ tooltip: isStateAsset
                 ? `状态资产 · 基于 ${asset.base_asset_id || "未指定"}${baseAsset?.name ? ` · ${baseAsset.name}` : ""}`
-                : `绑定发声主体 ${asset.character_asset_id || "未绑定"}${linkedVoiceSubject?.name ? ` · ${linkedVoiceSubject.name}` : ""}` }}
+                : voiceBindingLabel }}
             >
               {isStateAsset
                 ? `状态资产 · 基于 ${asset.base_asset_id || "未指定"}${baseAsset?.name ? ` · ${baseAsset.name}` : ""}`
-                : `绑定发声主体 ${asset.character_asset_id || "未绑定"}${linkedVoiceSubject?.name ? ` · ${linkedVoiceSubject.name}` : ""}`}
+                : voiceBindingLabel}
             </Typography.Text>
           ) : null}
 
@@ -1441,6 +1466,13 @@ export default function AssetManagementPage() {
             <span> · {batchTaskStatus.runningJob?.progress || "离开此页面后仍会继续，返回时会自动恢复进度"}</span>
             <Progress percent={batchProgressPercent} status="active" strokeColor="var(--color-primary)" style={{ marginTop: 6 }} />
           </div>
+        </div>
+      )}
+
+      {!batchRunning && batchTaskStatus.latestJob?.status === "unknown" && (
+        <div className="status-banner failed" style={{ marginBottom: 16 }}>
+          <CloseCircleOutlined />
+          <span>最近一次资产批量生成已中断；未完成资产没有生成，也没有自动重新提交。</span>
         </div>
       )}
 

@@ -59,6 +59,44 @@ def test_voice_can_bind_to_a_speaking_prop_or_vehicle() -> None:
         assert not any("character_asset_id" in error for error in errors)
 
 
+def test_analysis_repairs_global_announcer_and_system_voice_assets() -> None:
+    assets = [
+        {"id": "L01", "type": "location", "name": "雨林赛道", "status": "none"},
+        {"id": "V05", "type": "sound", "name": "赛事解说 音色", "status": "none", "sound_kind": "voice", "character_asset_id": "L01"},
+        {"id": "V06", "type": "sound", "name": "系统倒计时 音色", "status": "none", "sound_kind": "voice", "character_asset_id": "V05"},
+    ]
+
+    ai._repair_analysis_voice_scopes(assets)
+    errors: list[str] = []
+    validate_assets({"assets": assets, "segments": []}, errors)
+
+    assert assets[1]["voice_scope"] == "global"
+    assert assets[1]["character_asset_id"] == ""
+    assert assets[2]["voice_scope"] == "global"
+    assert assets[2]["character_asset_id"] == ""
+    assert not any("character_asset_id" in error for error in errors)
+
+
+def test_explicit_state_transition_allows_base_and_variant_in_same_segment() -> None:
+    data = {
+        "assets": [
+            {"id": "C01_racer", "type": "character", "name": "泰伦 赛车服", "status": "none"},
+            {
+                "id": "C01_racer_no_helmet", "type": "character", "name": "泰伦 脱头盔状态", "status": "none",
+                "state_variant": True, "base_asset_id": "C01_racer", "state_name": "脱头盔", "state_changes": "摘下头盔",
+            },
+        ],
+        "segments": [{
+            "segment_id": "S11",
+            "asset_ids": ["C01_racer", "C01_racer_no_helmet"],
+            "state_transitions": [{"from_asset_id": "C01_racer", "to_asset_id": "C01_racer_no_helmet", "trigger": "泰伦摘下头盔"}],
+        }],
+    }
+    errors: list[str] = []
+    validate_assets(data, errors)
+    assert not any("状态污染" in error for error in errors)
+
+
 def test_timing_method_is_repaired_from_valid_structured_breakdown() -> None:
     result = {"segments": [{
         "segment_id": "S20",

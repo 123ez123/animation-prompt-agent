@@ -25,6 +25,7 @@ from ..models import Document, Job, Project
 from ..services.ai_clients import ark_video_client, image_gen_client
 from ..services.operation_logs import add_operation_log
 from ..services.provenance import stable_fingerprint
+from ..services.job_submission import find_active_duplicate, find_active_target, request_fingerprint, stamp_submission
 from ..services.character_scale import canonical_height_m, character_scale_entries, scale_contract_text
 from ..services.storage import project_data_dir, storyboard_dir
 
@@ -465,6 +466,7 @@ async def render_storyboard(pid: str, body: dict, db: Session = Depends(get_db))
     # 兼容仍停留在旧前端页面的用户：手动添加的零时长节点本质上是独立生图，
     # 不应因为旧页面误保存的连线而继承剧本镜头或其他节点的参考素材。
     storyboard_doc = db.query(Document).filter_by(project_id=pid, kind="storyboard").first()
+    canvas_node = None
     if storyboard_doc:
         try:
             storyboard_data = json.loads(storyboard_doc.data)
@@ -511,6 +513,17 @@ async def render_storyboard(pid: str, body: dict, db: Session = Depends(get_db))
         if a.get("id") in seg_asset_ids and a.get("path"):
             asset_path_map[a["id"]] = a["path"]
 
+    submission_key = request_fingerprint({
+        "target": segment_id, "prompt": prompt_text, "model": model_name,
+        "mode": mode, "freeform": freeform, "ratio": aspect_ratio,
+        "assets": asset_path_map, "references": reference_images,
+    })
+    existing = find_active_duplicate(db, pid, "render_storyboard", submission_key, str(body.get("client_request_id") or ""))
+    if existing:
+        return {"job_id": existing.id, "reused": True}
+    conflict = find_active_target(db, pid, "render_storyboard", "segment_id", segment_id)
+    if conflict:
+        raise HTTPException(409, "该画布节点已有不同参数的构图任务进行中；请等待完成或取消后再重新生成")
     job_id = f"job_{secrets.token_hex(6)}"
     job = Job(id=job_id, project_id=pid, kind="render_storyboard", status="running")
     ref_count = len(asset_path_map) + len(reference_images)
@@ -521,6 +534,11 @@ async def render_storyboard(pid: str, body: dict, db: Session = Depends(get_db))
         "canvas_sources": len(reference_images),
         "mode": mode,
     }, ensure_ascii=False)
+    stamp_submission(job, fingerprint=submission_key, client_request_id=str(body.get("client_request_id") or ""), provider="runninghub", resume_data={
+        "segment_id": segment_id, "prompt": prompt_text, "asset_path_map": asset_path_map,
+        "model": model_name, "reference_images": reference_images, "mode": mode,
+        "freeform": freeform, "aspect_ratio": aspect_ratio, "target_existed_at_submit": bool(canvas_node),
+    })
     db.add(job)
     if mode != "result":
         _persist_storyboard_node_job(db, pid, segment_id, job_id, "generating")
@@ -996,6 +1014,16 @@ async def render_video_node(pid: str, body: dict, db: Session = Depends(get_db))
             pid, prompt, fallback_media, reference_manifest.get("dialogue_cues"),
         )
 
+    submission_key = request_fingerprint({
+        "node_id": node_id, "prompt": prompt, "model": model, "duration": duration,
+        "resolution": resolution, "ratio": ratio, "manifest": reference_manifest.get("fingerprint"),
+    })
+    existing = find_active_duplicate(db, pid, "render_video", submission_key, str(body.get("client_request_id") or ""))
+    if existing:
+        return {"job_id": existing.id, "reused": True}
+    conflict = find_active_target(db, pid, "render_video", "node_id", node_id)
+    if conflict:
+        raise HTTPException(409, "该视频节点已有不同参数的任务进行中；请等待完成或取消后再重新生成")
     job_id = f"job_{secrets.token_hex(6)}"
     job = Job(id=job_id, project_id=pid, kind="render_video", status="running")
     job.result = json.dumps({
@@ -1009,6 +1037,16 @@ async def render_video_node(pid: str, body: dict, db: Session = Depends(get_db))
         "compiled_prompt": content[0].get("text", ""),
         "request_content": _video_request_audit(content),
     }, ensure_ascii=False)
+    storyboard_doc = db.query(Document).filter_by(project_id=pid, kind="storyboard").first()
+    storyboard_state = json.loads(storyboard_doc.data or "{}") if storyboard_doc else {}
+    target_existed_at_submit = any(str(node.get("id") or "") == node_id for node in storyboard_state.get("nodes", []) if isinstance(node, dict))
+    stamp_submission(job, fingerprint=submission_key, client_request_id=str(body.get("client_request_id") or ""), provider="ark", resume_data={
+        "node_id": node_id, "prompt": prompt, "content": content, "model": model,
+        "duration": duration, "resolution": resolution, "ratio": ratio,
+        "reference_stats": ref_stats, "reference_manifest": reference_manifest,
+        "fallback_content": fallback_content, "fallback_reference_stats": fallback_stats,
+        "target_existed_at_submit": target_existed_at_submit,
+    })
     db.add(job)
     _persist_storyboard_node_job(db, pid, node_id, job_id, "generating")
     add_operation_log(
@@ -1665,6 +1703,7 @@ async def _render_image(
     mode: str = "inline",
     freeform: bool = False,
     aspect_ratio: str = "16:9",
+    existing_task_id: str = "",
 ):
     """后台生成构图图：视频提示词 + 资产参考图 → 16:9 2K 图片。
     有资产图时走图生图（上传参考图并标注 @imageN），无资产时走文生图。
@@ -1911,6 +1950,19 @@ Style: {project_visual_style}; 16:9 cinematic keyframe, coherent lighting and pr
         if model_name:
             extra["model"] = model_name
 
+        def _record_runninghub_task(task_id: str) -> None:
+            job = db.query(Job).filter_by(id=job_id).first()
+            if not job or not task_id:
+                return
+            job.runninghub_task_id = task_id
+            try:
+                state = json.loads(job.result or "{}")
+            except (TypeError, json.JSONDecodeError):
+                state = {}
+            state.update({"stage": "polling", "provider_task_id": task_id, "segment_id": segment_id})
+            job.result = json.dumps(state, ensure_ascii=False)
+            db.commit()
+
         if ref_image_uris:
             result = await image_gen_client.generate_image_to_image(
                 prompt=image_prompt,
@@ -1918,6 +1970,8 @@ Style: {project_visual_style}; 16:9 cinematic keyframe, coherent lighting and pr
                 aspect_ratio=aspect_ratio,
                 resolution="2k",
                 extra_params=extra if extra else None,
+                on_task_submitted=_record_runninghub_task,
+                existing_task_id=existing_task_id,
             )
         else:
             result = await image_gen_client.generate_image(
@@ -1925,6 +1979,8 @@ Style: {project_visual_style}; 16:9 cinematic keyframe, coherent lighting and pr
                 aspect_ratio=aspect_ratio,
                 resolution="2k",
                 extra_params=extra if extra else None,
+                on_task_submitted=_record_runninghub_task,
+                existing_task_id=existing_task_id,
             )
 
         # ── 4. 下载结果 ──
@@ -1957,6 +2013,7 @@ Style: {project_visual_style}; 16:9 cinematic keyframe, coherent lighting and pr
                         for node in storyboard.get("nodes", []):
                             if node.get("id") == segment_id:
                                 data = node.setdefault("data", {})
+                                result_is_current = data.get("renderJobId") in (None, "", job_id)
                                 _append_node_version(data, {
                                     "id": f"{job_id}-image",
                                     "kind": "image",
@@ -1968,14 +2025,19 @@ Style: {project_visual_style}; 16:9 cinematic keyframe, coherent lighting and pr
                                     "status": "ready",
                                     "provenance": storyboard_provenance,
                                 }, "imageUrl", image_url_full)
-                                data["status"] = "ready"
-                                if data.get("renderJobId") == job_id:
+                                if result_is_current:
+                                    data["status"] = "ready"
                                     data["renderJobId"] = None
                                 data["promptUsed"] = image_prompt[:200]
                                 found = True
                                 break
 
-                        if not found:
+                        job_snapshot = db.query(Job).filter_by(id=job_id).first()
+                        try:
+                            submitted_target_existed = bool(json.loads(job_snapshot.resume_data or "{}").get("target_existed_at_submit")) if job_snapshot else False
+                        except (TypeError, json.JSONDecodeError):
+                            submitted_target_existed = False
+                        if not found and not submitted_target_existed:
                             episode_doc = db.query(Document).filter_by(project_id=pid, kind="episode").first()
                             episode_data = json.loads(episode_doc.data) if episode_doc else {}
                             segment = next(
@@ -2061,14 +2123,15 @@ Style: {project_visual_style}; 16:9 cinematic keyframe, coherent lighting and pr
         try:
             job = db.query(Job).filter_by(id=job_id).first()
             if job:
-                job.status = "failed"
-                job.error = err_text
+                job.status = "reconciling" if existing_task_id else "failed"
+                job.error = "" if existing_task_id else err_text
                 job.result = json.dumps({
                     **_batch_tracking_fields(job),
-                    "stage": "error", "segment_id": segment_id,
+                    "stage": "reconcile_retry" if existing_task_id else "error", "segment_id": segment_id,
                     "error": err_text,
                 }, ensure_ascii=False)
-            _persist_storyboard_node_job(db, pid, segment_id, None, "failed", error=err_text, expected_job_id=job_id)
+            if not existing_task_id:
+                _persist_storyboard_node_job(db, pid, segment_id, None, "failed", error=err_text, expected_job_id=job_id)
             add_operation_log(
                 db,
                 project_id=pid,
@@ -2099,22 +2162,25 @@ async def _render_video(
     reference_manifest: dict | None = None,
     fallback_content: list[dict] | None = None,
     fallback_reference_stats: dict | None = None,
+    existing_task_id: str = "",
 ):
     """后台生成视频：提交火山方舟任务 → 轮询 → 下载视频 → 回写 videoNode。"""
     from ..database import SessionLocal
     db = SessionLocal()
     ark_task_id = ""
     try:
+        create_result: dict = {"task_id": existing_task_id, "payload": {"model": model or ark_video_client.default_model}}
         try:
-            create_result = await ark_video_client.create_video_task(
-                content=content,
-                model=model,
-                resolution=resolution,
-                ratio=ratio,
-                duration=duration,
-                watermark=True,
-                generate_audio=True,
-            )
+            if not existing_task_id:
+                create_result = await ark_video_client.create_video_task(
+                    content=content,
+                    model=model,
+                    resolution=resolution,
+                    ratio=ratio,
+                    duration=duration,
+                    watermark=True,
+                    generate_audio=True,
+                )
         except Exception as exc:
             # 部分 AI 角色图会被方舟误判为真人隐私图。移除全部视觉参考、保留音频后仅重试一次。
             if not _should_retry_without_visuals(exc, fallback_content):
@@ -2137,7 +2203,7 @@ async def _render_video(
         job = db.query(Job).filter_by(id=job_id).first()
         if job:
             job.result = json.dumps({
-                "stage": "polling",
+                "stage": "polling" if not existing_task_id else "reconciling",
                 "node_id": node_id,
                 "ark_task_id": ark_task_id,
                 "model": create_result["payload"].get("model"),
@@ -2193,6 +2259,7 @@ async def _render_video(
             for node in storyboard.get("nodes", []):
                 if node.get("id") == node_id:
                     data = node.setdefault("data", {})
+                    result_is_current = data.get("renderJobId") in (None, "", job_id)
                     _append_node_version(data, {
                         "id": f"{job_id}-video",
                         "kind": "video",
@@ -2209,13 +2276,19 @@ async def _render_video(
                         "status": "ready",
                         "provenance": video_provenance,
                     }, "videoUrl", saved_url)
-                    data["videoPosterUrl"] = thumbnail_url
-                    data["status"] = "ready"
-                    data["renderJobId"] = None
-                    data["arkTaskId"] = ark_task_id
+                    if result_is_current:
+                        data["videoPosterUrl"] = thumbnail_url
+                        data["status"] = "ready"
+                        data["renderJobId"] = None
+                        data["arkTaskId"] = ark_task_id
                     found = True
                     break
-            if not found:
+            job_snapshot = db.query(Job).filter_by(id=job_id).first()
+            try:
+                submitted_target_existed = bool(json.loads(job_snapshot.resume_data or "{}").get("target_existed_at_submit")) if job_snapshot else False
+            except (TypeError, json.JSONDecodeError):
+                submitted_target_existed = False
+            if not found and not submitted_target_existed:
                 segment_id = re.sub(r"^(?:video-)+", "", node_id)
                 episode_doc = db.query(Document).filter_by(project_id=pid, kind="episode").first()
                 episode_data = json.loads(episode_doc.data) if episode_doc else {}
@@ -2299,16 +2372,17 @@ async def _render_video(
         try:
             job = db.query(Job).filter_by(id=job_id).first()
             if job:
-                job.status = "failed"
-                job.error = str(e)[:500]
+                job.status = "reconciling" if existing_task_id else "failed"
+                job.error = "" if existing_task_id else str(e)[:500]
                 job.result = json.dumps({
-                    "stage": "error",
+                    "stage": "reconcile_retry" if existing_task_id else "error",
                     "node_id": node_id,
                     "ark_task_id": ark_task_id,
                     "reference_media": reference_stats,
                     "error": str(e)[:500],
                 }, ensure_ascii=False)
-            _persist_storyboard_node_job(db, pid, node_id, None, "failed", error=str(e)[:500], expected_job_id=job_id)
+            if not existing_task_id:
+                _persist_storyboard_node_job(db, pid, node_id, None, "failed", error=str(e)[:500], expected_job_id=job_id)
             add_operation_log(
                 db,
                 project_id=pid,

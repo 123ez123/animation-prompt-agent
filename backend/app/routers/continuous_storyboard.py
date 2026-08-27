@@ -33,6 +33,7 @@ from ..services.operation_logs import add_operation_log
 from ..services.provenance import stable_fingerprint
 from ..services.storage import project_data_dir
 from ..services.storage_backend import get_storage
+from ..services.job_submission import find_active_duplicate, find_active_target, request_fingerprint, stamp_submission
 from ..services.character_scale import canonical_height_m, scale_contract_text
 
 router = APIRouter(prefix="/api/projects/{pid}/continuous-storyboard", tags=["continuous-storyboard"])
@@ -749,7 +750,7 @@ async def _write_job_stage(pid: str, job_id: str, stage: str, message: str, **de
         db.close()
 
 
-async def _render_sheet(pid: str, state: dict, episode: dict, group: dict, mode: str, provider: str, job: Job | None = None) -> dict:
+async def _render_sheet(pid: str, state: dict, episode: dict, group: dict, mode: str, provider: str, job: Job | None = None, existing_task_id: str = "") -> dict:
     refs, tags = _sheet_references(pid, state, episode, group, mode)
     prompt_version = _current_image_prompt(group, mode)
     if not prompt_version:
@@ -763,6 +764,17 @@ async def _render_sheet(pid: str, state: dict, episode: dict, group: dict, mode:
 
     def on_task_submitted(task_id: str) -> None:
         if job:
+            async def record_task() -> None:
+                db = SessionLocal()
+                try:
+                    current = db.query(Job).filter_by(id=job.id, project_id=pid).first()
+                    if current:
+                        current.runninghub_task_id = task_id
+                        current.result = json.dumps({"stage": "model_generating", "group_id": group["group_id"], "mode": mode, "provider_task_id": task_id}, ensure_ascii=False)
+                        db.commit()
+                finally:
+                    db.close()
+            asyncio.create_task(record_task())
             asyncio.create_task(_write_job_stage(
                 pid, job.id, "model_generating", "参考图和分镜提示词已提交给图片模型，正在生成完整宫格图…",
                 group_id=group["group_id"], mode=mode, reference_count=len(refs), provider_task_id=task_id,
@@ -774,18 +786,25 @@ async def _render_sheet(pid: str, state: dict, episode: dict, group: dict, mode:
                 prompt=prompt, image_urls=refs, aspect_ratio="16:9", resolution="2k",
                 extra_params={"model": provider} if provider and provider != "default" else None,
                 on_task_submitted=on_task_submitted,
+                existing_task_id=existing_task_id,
             )
         else:
             result = await image_gen_client.generate_image(
                 prompt=prompt, aspect_ratio="16:9", resolution="2k",
                 extra_params={"model": provider} if provider and provider != "default" else None,
                 on_task_submitted=on_task_submitted,
+                existing_task_id=existing_task_id,
             )
     if result.get("status") != "SUCCESS":
         raise RuntimeError(str(result.get("errorMessage") or result.get("error") or "图片服务未返回成功结果"))
     urls = [item.get("url") for item in result.get("results", []) if isinstance(item, dict) and item.get("url")]
     if not urls:
         raise RuntimeError("图片服务没有返回宫格图片地址")
+    provider_task_id = str(result.get("task_id") or "")
+    existing_version = next((item for item in group.get("sheet_versions", []) if provider_task_id and str(item.get("provider_task_id") or "") == provider_task_id), None)
+    if existing_version:
+        group["current_sheet_version"] = {**(group.get("current_sheet_version") or {}), mode: existing_version.get("id")}
+        return existing_version
     version_id = f"sheet-{secrets.token_hex(6)}"
     original_path = await _save_remote_result(pid, f"continuous_storyboard/groups/{group['group_id']}/sheets/{mode}-{version_id}.png", str(urls[0]))
     clean_path = await _preserve_bridge_on_sheet(pid, state, group, mode, original_path, version_id)
@@ -800,7 +819,20 @@ async def _save_remote_result(pid: str, relative: str, url: str) -> str:
     return await storage.save_from_url(pid, relative, url)
 
 
-async def _render_panel(pid: str, state: dict, episode: dict, group: dict, panel: dict, mode: str, provider: str, job: Job | None = None) -> dict:
+def _actionable_worker_error(exc: Exception) -> str:
+    """Keep provider/network failures visible even when Exception.__str__ is empty."""
+    detail = str(exc).strip()
+    return detail or f"{type(exc).__name__}：供应商任务查询或结果下载中断"
+
+
+def _persisted_provider_task_id(db: Session, job_id: str) -> str:
+    """Read the task id committed by the submission callback in another session."""
+    db.expire_all()
+    current = db.query(Job).filter_by(id=job_id).first()
+    return str(current.runninghub_task_id or "") if current else ""
+
+
+async def _render_panel(pid: str, state: dict, episode: dict, group: dict, panel: dict, mode: str, provider: str, job: Job | None = None, existing_task_id: str = "") -> dict:
     if panel.get("bridge_type") == "in":
         source_id = str(panel.get("bridge_source_panel_id") or panel.get("continuity_from_panel_id") or "")
         if source_id:
@@ -820,22 +852,46 @@ async def _render_panel(pid: str, state: dict, episode: dict, group: dict, panel
     prompt = _panel_prompt(state, episode, group, panel, mode, tags)
     if job:
         job.result = json.dumps({"stage": "rendering_panel", "group_id": group["group_id"], "panel_id": panel["panel_id"], "mode": mode}, ensure_ascii=False)
+    def on_task_submitted(task_id: str) -> None:
+        if not job:
+            return
+        async def record_task() -> None:
+            db = SessionLocal()
+            try:
+                current = db.query(Job).filter_by(id=job.id, project_id=pid).first()
+                if current:
+                    current.runninghub_task_id = task_id
+                    current.result = json.dumps({"stage": "model_generating", "group_id": group["group_id"], "panel_id": panel["panel_id"], "mode": mode, "provider_task_id": task_id}, ensure_ascii=False)
+                    db.commit()
+            finally:
+                db.close()
+        asyncio.create_task(record_task())
     async with _render_semaphore:
         if references:
             result = await image_gen_client.generate_image_to_image(
                 prompt=prompt, image_urls=references, aspect_ratio="16:9", resolution="2k",
                 extra_params={"model": provider} if provider and provider != "default" else None,
+                on_task_submitted=on_task_submitted,
+                existing_task_id=existing_task_id,
             )
         else:
             result = await image_gen_client.generate_image(
                 prompt=prompt, aspect_ratio="16:9", resolution="2k",
                 extra_params={"model": provider} if provider and provider != "default" else None,
+                on_task_submitted=on_task_submitted,
+                existing_task_id=existing_task_id,
             )
     if result.get("status") != "SUCCESS":
         raise RuntimeError(str(result.get("errorMessage") or result.get("error") or "图片服务未返回成功结果"))
     urls = [item.get("url") for item in result.get("results", []) if isinstance(item, dict) and item.get("url")]
     if not urls:
         raise RuntimeError("图片服务没有返回图片地址")
+    provider_task_id = str(result.get("task_id") or "")
+    existing_version = next((item for item in panel.get("render_versions", {}).get(mode, []) if provider_task_id and str(item.get("provider_task_id") or "") == provider_task_id), None)
+    if existing_version:
+        panel.setdefault("approved_version", {})[mode] = existing_version.get("id")
+        panel["status"] = "ready"
+        return existing_version
     version_id = f"v-{secrets.token_hex(6)}"
     relative = f"continuous_storyboard/groups/{group['group_id']}/{mode}/{panel['panel_id']}--{version_id}.png"
     path = await _save_remote_result(pid, relative, str(urls[0]))
@@ -852,7 +908,7 @@ async def _render_panel(pid: str, state: dict, episode: dict, group: dict, panel
     return version
 
 
-async def _render_group_worker(pid: str, job_id: str, group_id: str, mode: str, provider: str) -> None:
+async def _render_group_worker(pid: str, job_id: str, group_id: str, mode: str, provider: str, existing_task_id: str = "") -> None:
     db = SessionLocal()
     try:
         job = db.query(Job).filter_by(id=job_id, project_id=pid).first()
@@ -866,7 +922,7 @@ async def _render_group_worker(pid: str, job_id: str, group_id: str, mode: str, 
         db.commit()
         # The model generates exactly one complete 4/9/16-panel board. We do not
         # generate individual frame images or assemble them as the primary product.
-        await _render_sheet(pid, state, episode, group, mode, provider, job)
+        await _render_sheet(pid, state, episode, group, mode, provider, job, existing_task_id=existing_task_id)
         _compile_video_prompt(state, episode, group, mode)
         group["status"] = "review"
         group["updated_at"] = _now()
@@ -877,18 +933,21 @@ async def _render_group_worker(pid: str, job_id: str, group_id: str, mode: str, 
         add_operation_log(db, project_id=pid, action="continuous_storyboard.group.complete", message=f"连续分镜组已完成：{group_id}", detail={"group_id": group_id, "mode": mode, "job_id": job_id})
         db.commit()
     except Exception as exc:
+        error_text = _actionable_worker_error(exc)
+        persisted_task_id = existing_task_id or _persisted_provider_task_id(db, job_id)
         if 'job' in locals() and job:
-            job.status = "failed"
-            job.error = str(exc)[:1000]
-            job.result = json.dumps({"stage": "error", "group_id": group_id, "mode": mode, "error": str(exc)[:1000]}, ensure_ascii=False)
+            job = db.query(Job).filter_by(id=job_id, project_id=pid).first()
+            job.status = "unknown" if persisted_task_id else "failed"
+            job.error = (f"供应商已受理（taskId 已保存），本次查询中断：{error_text}" if persisted_task_id else error_text)[:1000]
+            job.result = json.dumps({"stage": "unknown" if persisted_task_id else "error", "group_id": group_id, "mode": mode, "error": job.error, "provider_task_id": persisted_task_id}, ensure_ascii=False)
         try:
             doc, state = _read_doc(db, pid, KIND)
             if doc:
                 group = _find_group(state, group_id)
-                group["status"] = "failed"
-                group["error"] = str(exc)[:1000]
+                group["status"] = "unknown" if persisted_task_id else "failed"
+                group["error"] = job.error if job else error_text[:1000]
                 _write_doc(db, pid, state, doc)
-            add_operation_log(db, project_id=pid, action="continuous_storyboard.group.failed", status="failed", message=f"连续分镜组生成失败：{group_id}", detail={"group_id": group_id, "mode": mode, "error": str(exc)[:500]})
+            add_operation_log(db, project_id=pid, action="continuous_storyboard.group.failed", status="warning" if persisted_task_id else "failed", message=f"连续分镜组待对账：{group_id}" if persisted_task_id else f"连续分镜组生成失败：{group_id}", detail={"group_id": group_id, "mode": mode, "error": error_text[:500], "provider_task_id": persisted_task_id})
             db.commit()
         except Exception:
             db.rollback()
@@ -1189,8 +1248,13 @@ async def compile_image_prompts(pid: str, db: Session = Depends(get_db)):
     doc, state = _read_doc(db, pid, KIND)
     if not doc or not state.get("groups"):
         raise HTTPException(400, "请先生成连续分镜规划")
+    fingerprint = request_fingerprint({"kind": "continuous_storyboard_compile_image_prompts", "document_version": int(doc.version or 0), "source_fingerprint": state.get("episode_source_fingerprint")})
+    existing = find_active_duplicate(db, pid, "continuous_storyboard_compile_image_prompts", fingerprint)
+    if existing:
+        return {"job_id": existing.id, "total": len(state.get("groups", [])), "reused": True}
     job_id = f"csp_{secrets.token_hex(7)}"
     job = Job(id=job_id, project_id=pid, kind="continuous_storyboard_compile_image_prompts", status="running", result=json.dumps({"stage": "queued", "message": "等待开始读取本集剧本…", "total": len(state.get("groups", [])), "progress": 0}, ensure_ascii=False))
+    stamp_submission(job, fingerprint=fingerprint, provider="llm", resume_data={"document_version": int(doc.version or 0), "source_fingerprint": state.get("episode_source_fingerprint")})
     db.add(job)
     add_operation_log(db, project_id=pid, action="continuous_storyboard.image_prompts.submit", status="running", message="提交本集宫格提示词生成", detail={"job_id": job_id, "group_count": len(state.get("groups", []))})
     db.commit()
@@ -1256,8 +1320,15 @@ async def render_group(pid: str, group_id: str, body: dict, db: Session = Depend
     group = _find_group(state, group_id)
     if not _current_image_prompt(group, mode):
         raise HTTPException(400, "请先点击“生成本集宫格提示词”，查看提示词后再出图")
+    fingerprint = request_fingerprint({"target": group_id, "kind": "continuous_storyboard_render_group", "mode": mode, "provider": provider, "prompt": _current_image_prompt(group, mode)})
+    existing = find_active_duplicate(db, pid, "continuous_storyboard_render_group", fingerprint, str(body.get("client_request_id") or ""))
+    if existing:
+        return {"job_id": existing.id, "reused": True}
+    if find_active_target(db, pid, "continuous_storyboard_render_group", "group_id", group_id):
+        raise HTTPException(409, "该连续分镜组已有不同参数任务进行中")
     job_id = f"csg_{secrets.token_hex(7)}"
     job = Job(id=job_id, project_id=pid, kind="continuous_storyboard_render_group", status="running", result=json.dumps({"stage": "queued", "group_id": group_id, "mode": mode}, ensure_ascii=False))
+    stamp_submission(job, fingerprint=fingerprint, provider=provider, client_request_id=str(body.get("client_request_id") or ""), resume_data={"group_id": group_id, "mode": mode, "provider": provider})
     db.add(job)
     add_operation_log(db, project_id=pid, action="continuous_storyboard.group.submit", status="running", message=f"提交连续分镜组：{group_id}", detail={"group_id": group_id, "mode": mode, "provider": provider, "job_id": job_id})
     db.commit()
@@ -1284,7 +1355,7 @@ def preview_image_prompt(pid: str, group_id: str, mode: str = "bw", db: Session 
     return {"group_id": group_id, "mode": mode, "layout": group.get("layout"), "panel_capacity": group.get("panel_capacity"), "prompt": version.get("prompt") or "", "reference_tags": version.get("planned_reference_tags") or [], "reference_policy": version.get("reference_policy") or "", "ready": True, "system_prompt": state.get("image_prompt_system") or CONTINUOUS_STORYBOARD_PROMPT_SYSTEM}
 
 
-async def _render_panel_worker(pid: str, job_id: str, panel_id: str, mode: str, provider: str) -> None:
+async def _render_panel_worker(pid: str, job_id: str, panel_id: str, mode: str, provider: str, existing_task_id: str = "") -> None:
     """Regenerate exactly one panel; dependent panels are deliberately marked stale, not overwritten."""
     db = SessionLocal()
     try:
@@ -1296,7 +1367,7 @@ async def _render_panel_worker(pid: str, job_id: str, panel_id: str, mode: str, 
         group, panel = _find_panel(state, panel_id)
         job.result = json.dumps({"stage": "rendering_panel", "group_id": group["group_id"], "panel_id": panel_id, "mode": mode}, ensure_ascii=False)
         db.commit()
-        await _render_panel(pid, state, episode, group, panel, mode, provider, job)
+        await _render_panel(pid, state, episode, group, panel, mode, provider, job, existing_task_id=existing_task_id)
         # Anything after this panel depends on its spatial/lighting state. Preserve their
         # prior art but make the dependency visible to the director.
         after = False
@@ -1322,11 +1393,13 @@ async def _render_panel_worker(pid: str, job_id: str, panel_id: str, mode: str, 
         job.result = json.dumps({"stage": "done", "group_id": group["group_id"], "panel_id": panel_id, "mode": mode, "sheet_composed": complete}, ensure_ascii=False)
         db.commit()
     except Exception as exc:
+        error_text = _actionable_worker_error(exc)
+        persisted_task_id = existing_task_id or _persisted_provider_task_id(db, job_id)
         job = db.query(Job).filter_by(id=job_id, project_id=pid).first()
         if job:
-            job.status = "failed"
-            job.error = str(exc)[:1000]
-            job.result = json.dumps({"stage": "error", "panel_id": panel_id, "mode": mode, "error": str(exc)[:1000]}, ensure_ascii=False)
+            job.status = "unknown" if persisted_task_id else "failed"
+            job.error = (f"供应商已受理（taskId 已保存），本次查询中断：{error_text}" if persisted_task_id else error_text)[:1000]
+            job.result = json.dumps({"stage": "unknown" if persisted_task_id else "error", "panel_id": panel_id, "mode": mode, "error": job.error, "provider_task_id": persisted_task_id}, ensure_ascii=False)
             db.commit()
     finally:
         db.close()
@@ -1341,8 +1414,15 @@ async def render_panel(pid: str, panel_id: str, body: dict, db: Session = Depend
         raise HTTPException(400, "mode 只能是 bw 或 color")
     _doc, state = _read_doc(db, pid, KIND)
     group, _panel = _find_panel(state, panel_id)
+    fingerprint = request_fingerprint({"target": panel_id, "kind": "continuous_storyboard_render_panel", "mode": mode, "provider": provider})
+    existing = find_active_duplicate(db, pid, "continuous_storyboard_render_panel", fingerprint, str(body.get("client_request_id") or ""))
+    if existing:
+        return {"job_id": existing.id, "reused": True}
+    if find_active_target(db, pid, "continuous_storyboard_render_panel", "panel_id", panel_id):
+        raise HTTPException(409, "该 Panel 已有不同参数任务进行中")
     job_id = f"csg_{secrets.token_hex(7)}"
     job = Job(id=job_id, project_id=pid, kind="continuous_storyboard_render_panel", status="running", result=json.dumps({"stage": "queued", "group_id": group["group_id"], "panel_id": panel_id, "mode": mode}, ensure_ascii=False))
+    stamp_submission(job, fingerprint=fingerprint, provider=provider, client_request_id=str(body.get("client_request_id") or ""), resume_data={"panel_id": panel_id, "mode": mode, "provider": provider})
     db.add(job)
     add_operation_log(db, project_id=pid, action="continuous_storyboard.panel.submit", status="running", message=f"提交连续分镜格：{panel_id}", detail={"group_id": group["group_id"], "panel_id": panel_id, "mode": mode, "provider": provider, "job_id": job_id})
     db.commit()
@@ -1412,12 +1492,36 @@ async def _batch_worker(pid: str, job_id: str, group_ids: list[str], mode: str, 
         if not job:
             return
         for index, group_id in enumerate(group_ids, start=1):
-            child_id = f"csg_{secrets.token_hex(7)}"
-            child = Job(id=child_id, project_id=pid, kind="continuous_storyboard_render_group", status="running", result=json.dumps({"stage": "queued", "group_id": group_id, "mode": mode, "batch_id": job_id}, ensure_ascii=False))
-            db.add(child)
+            # A resumed parent must reuse its durable child record.  Creating a
+            # new child for an existing group could submit a second paid image.
+            child = None
+            for candidate in db.query(Job).filter_by(project_id=pid, kind="continuous_storyboard_render_group").order_by(Job.created_at.desc()).all():
+                try:
+                    result = json.loads(candidate.result or "{}")
+                except (TypeError, json.JSONDecodeError):
+                    result = {}
+                if result.get("batch_id") == job_id and result.get("group_id") == group_id:
+                    child = candidate
+                    break
+            if child and child.status == "success":
+                continue
+            if child and child.runninghub_task_id:
+                child_id = child.id
+                existing_task_id = str(child.runninghub_task_id)
+            elif child:
+                # The child may have crossed the provider-submit boundary but
+                # crashed before its task ID was committed.  Hold for operator
+                # reconciliation instead of guessing and buying another task.
+                raise RuntimeError(f"批量子任务 {group_id} 缺少供应商 taskId，已停止以避免重复提交")
+            else:
+                child_id = f"csg_{secrets.token_hex(7)}"
+                child = Job(id=child_id, project_id=pid, kind="continuous_storyboard_render_group", status="running", result=json.dumps({"stage": "queued", "group_id": group_id, "mode": mode, "batch_id": job_id}, ensure_ascii=False))
+                stamp_submission(child, fingerprint=request_fingerprint({"target": group_id, "kind": "continuous_storyboard_render_group", "mode": mode, "provider": provider}), provider=provider, resume_data={"group_id": group_id, "mode": mode, "provider": provider, "batch_id": job_id})
+                db.add(child)
+                existing_task_id = ""
             job.result = json.dumps({"stage": "rendering_group", "batch_id": job_id, "group_id": group_id, "progress": index - 1, "total": len(group_ids), "mode": mode}, ensure_ascii=False)
             db.commit()
-            await _render_group_worker(pid, child_id, group_id, mode, provider)
+            await _render_group_worker(pid, child_id, group_id, mode, provider, existing_task_id=existing_task_id)
             db.expire_all()
             child = db.query(Job).filter_by(id=child_id).first()
             if not child or child.status != "success":
@@ -1455,8 +1559,13 @@ async def batch_render(pid: str, body: dict, db: Session = Depends(get_db)):
     missing_prompts = [group_id for group_id in group_ids if not _current_image_prompt(_find_group(state, group_id), mode)]
     if missing_prompts:
         raise HTTPException(400, f"请先生成本集宫格提示词；缺少：{', '.join(missing_prompts[:8])}")
+    fingerprint = request_fingerprint({"target": group_ids, "kind": "continuous_storyboard_batch", "mode": mode, "provider": provider})
+    existing = find_active_duplicate(db, pid, "continuous_storyboard_batch", fingerprint, str(body.get("client_request_id") or ""))
+    if existing:
+        return {"job_id": existing.id, "total": len(group_ids), "reused": True}
     job_id = f"csg_batch_{secrets.token_hex(7)}"
     job = Job(id=job_id, project_id=pid, kind="continuous_storyboard_batch", status="running", result=json.dumps({"stage": "queued", "batch_id": job_id, "total": len(group_ids), "mode": mode}, ensure_ascii=False))
+    stamp_submission(job, fingerprint=fingerprint, provider=provider, client_request_id=str(body.get("client_request_id") or ""), resume_data={"group_ids": group_ids, "mode": mode, "provider": provider})
     db.add(job)
     add_operation_log(db, project_id=pid, action="continuous_storyboard.batch.submit", status="running", message="提交单集连续分镜批量生成", detail={"batch_id": job_id, "group_ids": group_ids, "mode": mode, "provider": provider})
     db.commit()

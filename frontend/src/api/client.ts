@@ -1,6 +1,7 @@
 import axios from "axios";
 
 const api = axios.create({ baseURL: "/api" });
+const clientRequestId = () => globalThis.crypto?.randomUUID?.() || `req_${Date.now()}_${Math.random().toString(36).slice(2)}`;
 
 api.interceptors.response.use(
   (response) => response,
@@ -147,11 +148,11 @@ export const deleteAssetCard = (pid: string, aid: string) =>
 export const generateAssetImage = (pid: string, aid: string, prompt?: string) =>
   api.post(`/projects/${pid}/assets/${aid}/generate`, prompt ? { prompt } : {}).then((r) => r.data);
 export const generateAssetImageJob = (pid: string, aid: string, prompt?: string) =>
-  api.post(`/projects/${pid}/assets/${aid}/generate-job`, prompt ? { prompt } : {}).then((r) => r.data);
+  api.post(`/projects/${pid}/assets/${aid}/generate-job`, { ...(prompt ? { prompt } : {}), client_request_id: clientRequestId() }).then((r) => r.data);
 export const rewriteAssetPromptByStyle = (pid: string, aid: string) =>
-  api.post(`/projects/${pid}/assets/${aid}/rewrite-prompt-by-style`).then((r) => r.data as Promise<{ prompt: string; asset_id: string; style_skill_id: string }>);
+  api.post(`/projects/${pid}/assets/${aid}/rewrite-prompt-by-style`, { client_request_id: clientRequestId() }).then((r) => r.data as Promise<{ prompt: string; asset_id: string; style_skill_id: string }>);
 export const rewriteAssetPromptByFeedback = (pid: string, aid: string, prompt: string, feedback: string) =>
-  api.post(`/projects/${pid}/assets/${aid}/rewrite-prompt-by-feedback`, { prompt, feedback })
+  api.post(`/projects/${pid}/assets/${aid}/rewrite-prompt-by-feedback`, { prompt, feedback, client_request_id: clientRequestId() })
     .then((r) => r.data as Promise<{ prompt: string; asset_id: string; feedback: string; asset?: Record<string, unknown> }>);
 export const createStateAsset = (
   pid: string,
@@ -167,7 +168,7 @@ export const generateAssetVoiceDesignJob = (
   pid: string,
   aid: string,
   body?: { prompt?: string; preview_text?: string }
-) => api.post(`/projects/${pid}/assets/${aid}/voice-design-job`, body || {}).then((r) => r.data);
+) => api.post(`/projects/${pid}/assets/${aid}/voice-design-job`, { ...(body || {}), client_request_id: clientRequestId() }).then((r) => r.data);
 
 // ── AI 音乐 ──
 export const getMusicProject = (pid: string) =>
@@ -176,16 +177,16 @@ export const saveMusicProject = (pid: string, data: unknown) =>
   api.put(`/projects/${pid}/music`, { data }).then((r) => r.data);
 export const analyzeMusicProject = (pid: string) =>
   api.post(`/projects/${pid}/music/analyze`).then((r) => r.data);
-export const composeMusicPrompt = (pid: string, body: unknown) =>
-  api.post(`/projects/${pid}/music/compose`, body).then((r) => r.data);
+export const composeMusicPrompt = (pid: string, body: Record<string, unknown>) =>
+  api.post(`/projects/${pid}/music/compose`, { ...body, client_request_id: clientRequestId() }).then((r) => r.data);
 export const composeAllMusicPrompts = (pid: string) =>
   api.post(`/projects/${pid}/music/compose-all`).then((r) => r.data);
 export const generateMusicProject = (pid: string, body: {
   title: string; styles: string; lyrics: string; vocal_mode: string;
   groups: number; batch_mode?: "same" | "explore"; prompt_version_id?: string; cue_id?: string; user_requirements?: Record<string, string>;
-}) => api.post(`/projects/${pid}/music/generate`, body).then((r) => r.data);
+}) => api.post(`/projects/${pid}/music/generate`, { ...body, client_request_id: clientRequestId() }).then((r) => r.data);
 export const generateAllMusicProject = (pid: string, body: { cues: Array<Record<string, unknown>>; groups: number }) =>
-  api.post(`/projects/${pid}/music/generate-all`, body).then((r) => r.data);
+  api.post(`/projects/${pid}/music/generate-all`, { ...body, client_request_id: clientRequestId() }).then((r) => r.data);
 export const createAsset = (
   pid: string,
   body: {
@@ -195,11 +196,12 @@ export const createAsset = (
     segment_ids?: string[];
     voice_profile?: string;
     sample_text?: string;
+    voice_scope?: "entity" | "global" | string;
     character_asset_id?: string;
   }
 ) => api.post(`/projects/${pid}/assets`, body).then((r) => r.data);
 export const batchGenerateAssets = (pid: string) =>
-  api.post(`/projects/${pid}/assets/batch-generate`).then((r) => r.data);
+  api.post(`/projects/${pid}/assets/batch-generate`, { client_request_id: clientRequestId() }).then((r) => r.data);
 
 // ── AI ──
 export const analyzeScript = (pid: string) =>
@@ -207,12 +209,13 @@ export const analyzeScript = (pid: string) =>
 export const generatePrompts = (pid: string) =>
   api.post(`/projects/${pid}/ai/generate-prompts`).then((r) => r.data);
 export const regeneratePrompt = (pid: string, segmentId: string) =>
-  api.post(`/projects/${pid}/ai/regenerate-prompt`, { segment_id: segmentId }).then((r) => r.data);
+  api.post(`/projects/${pid}/ai/regenerate-prompt`, { segment_id: segmentId, client_request_id: clientRequestId() }).then((r) => r.data);
 export const rewriteVideoPromptByFeedback = (pid: string, segmentId: string, prompt: string, feedback: string) =>
   api.post(`/projects/${pid}/ai/rewrite-prompt-by-feedback`, {
     segment_id: segmentId,
     prompt,
     feedback,
+    client_request_id: clientRequestId(),
   }).then((r) => r.data as Promise<{
     ok: boolean;
     segment_id: string;
@@ -242,9 +245,10 @@ export const startDirectingSession = (pid: string, styleSkillId: string, message
     style_skill_id: styleSkillId,
     message: message || "",
     allow_missing_assets: allowMissingAssets,
+    client_request_id: clientRequestId(),
   }).then((r) => r.data as { session: DirectingSession });
 export const continueDirectingSession = (pid: string, message: string) =>
-  api.post(`/projects/${pid}/ai/directing-session/message`, { message }).then((r) => r.data as { session: DirectingSession });
+  api.post(`/projects/${pid}/ai/directing-session/message`, { message, client_request_id: clientRequestId() }).then((r) => r.data as { session: DirectingSession });
 export const generateDirectorStatements = (pid: string) =>
   api.post(`/projects/${pid}/ai/generate-director-statements`).then((r) => r.data as { job_id: string });
 export const confirmDirectorOverview = (pid: string) =>
@@ -259,7 +263,7 @@ export const confirmDirectorOverview = (pid: string) =>
 
 // ── 美术定调 ──
 export const generateArtDirectionAnchor = (pid: string, scene: string, prompt?: string) =>
-  api.post(`/projects/${pid}/art-direction/generate`, { scene, prompt: prompt || undefined }).then((r) => r.data as { job_id: string });
+  api.post(`/projects/${pid}/art-direction/generate`, { scene, prompt: prompt || undefined, client_request_id: clientRequestId() }).then((r) => r.data as { job_id: string });
 export const uploadArtDirectionAnchor = (pid: string, scene: string, file: File) => {
   const fd = new FormData();
   fd.append("scene", scene);
@@ -284,9 +288,9 @@ export const draftGlobalVisualPrompts = (pid: string) =>
 export const selectGlobalVisualSkill = (pid: string, skillId: string) =>
   api.post(`/projects/${pid}/global-visual-direction/select-skill`, { skill_id: skillId }).then((r) => r.data);
 export const rewriteGlobalVisualPrompt = (pid: string, cardId: string, prompt: string, feedback: string) =>
-  api.post(`/projects/${pid}/global-visual-direction/rewrite`, { card_id: cardId, prompt, feedback }).then((r) => r.data as { job_id: string; resumed?: boolean });
+  api.post(`/projects/${pid}/global-visual-direction/rewrite`, { card_id: cardId, prompt, feedback, client_request_id: clientRequestId() }).then((r) => r.data as { job_id: string; resumed?: boolean });
 export const generateGlobalVisualImage = (pid: string, cardId: string, prompt: string) =>
-  api.post(`/projects/${pid}/global-visual-direction/generate`, { card_id: cardId, prompt }).then((r) => r.data as { job_id: string });
+  api.post(`/projects/${pid}/global-visual-direction/generate`, { card_id: cardId, prompt, client_request_id: clientRequestId() }).then((r) => r.data as { job_id: string });
 export const uploadGlobalVisualImage = (pid: string, cardId: string, prompt: string, file: File) => {
   const fd = new FormData();
   fd.append("card_id", cardId);
@@ -316,6 +320,10 @@ export const getJob = (jobId: string) =>
   api.get(`/jobs/${jobId}`).then((r) => r.data);
 export const cancelJob = (jobId: string) =>
   api.post(`/jobs/${jobId}/cancel`).then((r) => r.data);
+export const reconcileJob = (jobId: string) =>
+  api.post(`/jobs/${jobId}/reconcile`).then((r) => r.data as Promise<{ ok: boolean; job_id: string; status: string; submitted_provider_task?: boolean }>);
+export const allowJobResubmit = (jobId: string) =>
+  api.post(`/jobs/${jobId}/allow-resubmit`).then((r) => r.data as Promise<{ ok: boolean; job_id: string; status: string; submitted_provider_task: false }>);
 
 // ── 画布 ──
 export const getStoryboard = (pid: string) =>
@@ -351,6 +359,7 @@ export const renderStoryboard = (
     mode,
     freeform,
     ratio,
+    client_request_id: clientRequestId(),
   }).then((r) => r.data);
 
 export const batchRenderStoryboard = (
@@ -377,6 +386,7 @@ export const renderVideo = (
     prompt,
     reference_media: referenceMedia || [],
     ...options,
+    client_request_id: clientRequestId(),
   }).then((r) => r.data);
 
 // ── 连续多宫格分镜 ──
@@ -435,13 +445,13 @@ export const saveContinuousStoryboardPlan = (pid: string, data: ContinuousStoryb
 export const confirmContinuousStoryboardPlan = (pid: string) =>
   api.post(`/projects/${pid}/continuous-storyboard/plan/confirm`).then((r) => r.data as Promise<{ ok: boolean; version: number }>);
 export const renderContinuousStoryboardGroup = (pid: string, groupId: string, mode: ContinuousStoryboardMode, provider = "default") =>
-  api.post(`/projects/${pid}/continuous-storyboard/groups/${encodeURIComponent(groupId)}/render`, { mode, provider }).then((r) => r.data as Promise<{ job_id: string }>);
+  api.post(`/projects/${pid}/continuous-storyboard/groups/${encodeURIComponent(groupId)}/render`, { mode, provider, client_request_id: clientRequestId() }).then((r) => r.data as Promise<{ job_id: string }>);
 export const previewContinuousStoryboardImagePrompt = (pid: string, groupId: string, mode: ContinuousStoryboardMode) =>
   api.get(`/projects/${pid}/continuous-storyboard/groups/${encodeURIComponent(groupId)}/image-prompt`, { params: { mode } }).then((r) => r.data as Promise<{ prompt: string; reference_tags: string[]; layout: string; panel_capacity: number }>);
 export const renderContinuousStoryboardPanel = (pid: string, panelId: string, mode: ContinuousStoryboardMode, provider = "default") =>
-  api.post(`/projects/${pid}/continuous-storyboard/panels/${encodeURIComponent(panelId)}/render`, { mode, provider }).then((r) => r.data as Promise<{ job_id: string }>);
+  api.post(`/projects/${pid}/continuous-storyboard/panels/${encodeURIComponent(panelId)}/render`, { mode, provider, client_request_id: clientRequestId() }).then((r) => r.data as Promise<{ job_id: string }>);
 export const batchRenderContinuousStoryboard = (pid: string, mode: ContinuousStoryboardMode, provider = "default", groupIds?: string[]) =>
-  api.post(`/projects/${pid}/continuous-storyboard/batch-render`, { mode, provider, group_ids: groupIds }).then((r) => r.data as Promise<{ job_id: string; total: number }>);
+  api.post(`/projects/${pid}/continuous-storyboard/batch-render`, { mode, provider, group_ids: groupIds, client_request_id: clientRequestId() }).then((r) => r.data as Promise<{ job_id: string; total: number }>);
 export const approveContinuousStoryboardPanel = (pid: string, panelId: string, mode: ContinuousStoryboardMode, versionId?: string) =>
   api.post(`/projects/${pid}/continuous-storyboard/panels/${encodeURIComponent(panelId)}/approve`, { mode, version_id: versionId }).then((r) => r.data);
 export const composeContinuousStoryboardSheet = (pid: string, groupId: string, mode: ContinuousStoryboardMode) =>

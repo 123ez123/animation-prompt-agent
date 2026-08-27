@@ -140,7 +140,10 @@ def validate_assets(data: dict, errors: list[str], script_text: str = "") -> Non
         if asset.get("type") == "sound":
             if asset.get("sound_kind") != "voice":
                 errors.append(f"{aid} 声音资产当前仅支持角色音色 sound_kind=voice")
-            if not str(asset.get("character_asset_id", "")).strip():
+            voice_scope = str(asset.get("voice_scope", "") or "").strip().lower()
+            if voice_scope and voice_scope not in {"entity", "global"}:
+                errors.append(f"{aid} 音色资产 voice_scope 必须为 entity 或 global")
+            if voice_scope != "global" and not str(asset.get("character_asset_id", "")).strip():
                 errors.append(f"{aid} 角色音色资产缺少 character_asset_id")
         status = asset.get("status")
         if status not in {"ready", "none"}:
@@ -157,8 +160,11 @@ def validate_assets(data: dict, errors: list[str], script_text: str = "") -> Non
                 errors.append(f"{aid} 状态资产缺少 state_changes")
     for aid, asset in known.items():
         if asset.get("type") == "sound":
+            voice_scope = str(asset.get("voice_scope", "") or "").strip().lower()
             character_id = str(asset.get("character_asset_id", "")).strip()
-            if character_id and character_id not in known:
+            if voice_scope == "global" and character_id:
+                errors.append(f"{aid} 全局音色资产不得设置 character_asset_id")
+            elif character_id and character_id not in known:
                 errors.append(f"{aid} 角色音色绑定了不存在的角色资产：{character_id}")
             elif character_id and known.get(character_id, {}).get("type") not in {"character", "vehicle", "prop"}:
                 errors.append(
@@ -197,6 +203,14 @@ def validate_assets(data: dict, errors: list[str], script_text: str = "") -> Non
     for segment in data.get("segments", []):
         sid = str(segment.get("segment_id", ""))
         ids = set(map(str, segment.get("asset_ids", [])))
+        transition_pairs = {
+            (
+                str(item.get("from_asset_id", "")).strip(),
+                str(item.get("to_asset_id", "")).strip(),
+            )
+            for item in segment.get("state_transitions", [])
+            if isinstance(item, dict)
+        }
         used.update(ids)
         unknown = sorted(ids - set(known))
         if unknown:
@@ -206,7 +220,7 @@ def validate_assets(data: dict, errors: list[str], script_text: str = "") -> Non
             if not asset or not asset.get("base_asset_id"):
                 continue
             base_id = str(asset.get("base_asset_id"))
-            if base_id in ids:
+            if base_id in ids and (base_id, aid) not in transition_pairs:
                 errors.append(f"{sid} 同时引用主资产 {base_id} 和状态资产 {aid}，容易状态污染；只保留当前画面状态资产")
     unused = sorted(set(known) - used)
     for aid in unused:

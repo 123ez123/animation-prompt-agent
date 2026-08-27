@@ -4,6 +4,7 @@ from __future__ import annotations
 import asyncio
 import base64
 import json
+import math
 import re
 import secrets
 import shutil
@@ -16,7 +17,7 @@ from io import BytesIO
 from pathlib import Path
 
 from fastapi import APIRouter, Depends, HTTPException, Query
-from PIL import Image, ImageOps
+from PIL import Image, ImageDraw, ImageOps
 from sqlalchemy.orm import Session
 
 from ..config import settings
@@ -130,21 +131,54 @@ def _extract_shot_count(visual_prompt: str) -> int:
     ):
         match = re.search(pattern, text)
         if match:
-            return max(1, min(int(match.group(1)), 6))
+            return max(1, min(int(match.group(1)), 16))
 
     if re.search(r"单一无内部剪辑|单一连续镜头|单镜头|只有\s*1\s*个镜头", text):
         return 1
 
     numbered = {int(value) for value in re.findall(r"(?:^|\n)\s*镜头\s*(\d+)\s*[：:]", text)}
     if len(numbered) > 1:
-        return min(len(numbered), 6)
+        return min(len(numbered), 16)
 
     # 旧提示词常把镜头切换写成“全景→中景”而没有镜头数。这里仅作为兼容，
     # 不把“可含内部切换”等模糊描述计入，避免误拆真正的一镜到底。
     transitions = re.findall(r"(?:硬切|切至|切换至|转至|→)", text)
     if transitions:
-        return min(len(transitions) + 1, 6)
+        return min(len(transitions) + 1, 16)
     return 1
+
+
+def _storyboard_grid_size(shot_count: int) -> int:
+    """Use a square grid so both each cell and the whole board remain 16:9."""
+    return 1 if shot_count <= 1 else math.ceil(math.sqrt(shot_count))
+
+
+def _extract_shot_descriptions(visual_prompt: str, shot_count: int) -> list[str]:
+    matches = re.finditer(
+        r"(?ms)^\s*镜头\s*(\d+)\s*[：:]\s*(.*?)(?=^\s*镜头\s*\d+\s*[：:]|\Z)",
+        visual_prompt or "",
+    )
+    found = {int(match.group(1)): match.group(2).strip() for match in matches}
+    return [found.get(index, f"按完整片段提示词执行第 {index} 个镜头。") for index in range(1, shot_count + 1)]
+
+
+def _storyboard_layout_template_data_uri(shot_count: int) -> str:
+    """A visual layout reference for one single generated storyboard board."""
+    grid = _storyboard_grid_size(shot_count)
+    width, height, gap = 2048, 1152, 12
+    cell_h = (height - (grid + 1) * gap) // grid
+    cell_w = cell_h * 16 // 9
+    origin_x = (width - (grid * cell_w + (grid - 1) * gap)) // 2
+    image = Image.new("RGB", (width, height), "#f8f8f8")
+    draw = ImageDraw.Draw(image)
+    for index in range(grid * grid):
+        row, col = divmod(index, grid)
+        x = origin_x + col * (cell_w + gap)
+        y = gap + row * (cell_h + gap)
+        draw.rectangle((x, y, x + cell_w, y + cell_h), outline="#111111", width=5)
+    output = BytesIO()
+    image.save(output, format="PNG")
+    return "data:image/png;base64," + base64.b64encode(output.getvalue()).decode("ascii")
 
 
 async def _run_queued_storyboard_render(
@@ -1867,6 +1901,7 @@ async def _render_image(
         visual_prompt = clean_prompt.strip()[:4000]
 
         # 自由生图不套分镜宫格模板；它应该忠实执行用户的一句画面要求。
+        shot_count = 1
         if freeform:
             image_prompt = f"""根据用户的独立画面要求生成一张单独的 16:9 图片。
 不要继承任何其他镜头、角色、场景或参考图；不要生成分镜宫格、拼贴、文字、标签、水印或 UI。
@@ -1887,14 +1922,20 @@ async def _render_image(
                     "禁止九宫格、禁止多格漫画、禁止把同一个动作过程拆成多个小画面。"
                 )
             else:
+                grid = _storyboard_grid_size(shot_count)
+                blank_count = grid * grid - shot_count
                 layout_rule = (
-                    f"本片段明确有 {shot_count} 个镜头：必须只生成 {shot_count} 个关键帧格子，"
-                    "一个镜头一个 16:9 格子，不要额外增加动作过程格。"
+                    f"本片段明确有 {shot_count} 个镜头：整张图必须固定为 {grid}×{grid} 宫格，"
+                    f"按从左到右、从上到下依次填入前 {shot_count} 格。每一格内部必须是完整横向 16:9 画幅。"
+                    + (f"其余 {blank_count} 格必须保留纯白空白，只保留细黑边框，绝对不得填入画面、人物或装饰。" if blank_count else "所有格均填满对应镜头。")
                 )
             storyboard_grid_instruction = f"""请根据下面的视频提示词，生成该片段的镜头关键帧构图检查图。
 核心要求：一个镜头对应一个关键帧；每个关键帧内部都必须是完整 16:9 电影画幅，不要裁切主体。{layout_rule}
 每个关键帧必须锁定对应镜头的景别、机位、人物站位/坐位、道具位置、动作起止状态、灯光方向和空间连续性。
 构图检查图只用于视觉检查，画面中绝对不要出现文字、编号、字幕、标签、分隔说明、箭头、水印或 UI；多镜头时可以用干净细黑边或留白区分格子，但不要写任何字。"""
+
+            if shot_count > 1:
+                storyboard_grid_instruction += "\n最后一张参考图是强制版式模板：必须严格保留其格线、格数、横向 16:9 单格比例和纯白空白格；只在非空白格内绘制对应镜头。"
 
             image_prompt = f"""{storyboard_grid_instruction}
 
@@ -1906,7 +1947,11 @@ Style: {project_visual_style}; 16:9 cinematic keyframe, coherent lighting and pr
         # ── 5. 选择模式：有资产图 → 图生图，无资产 → 文生图 ──
         episode_image_uris = [uri for _, uri in asset_data_uris]
         canvas_image_uris = [uri for _, uri in canvas_data_uris]
-        ref_image_uris = episode_image_uris + canvas_image_uris + ([style_anchor_uri] if style_anchor_uri else [])
+        layout_template_uri = _storyboard_layout_template_data_uri(shot_count) if not freeform and shot_count > 1 else ""
+        base_reference_uris = episode_image_uris + canvas_image_uris + ([style_anchor_uri] if style_anchor_uri else [])
+        # RunningHub accepts at most ten images. Reserve one slot for the
+        # template whenever a multi-shot board is requested.
+        ref_image_uris = (base_reference_uris[:9] + [layout_template_uri]) if layout_template_uri else base_reference_uris
         gen_mode = "image-to-image" if ref_image_uris else "text-to-image"
         storyboard_provenance = {
             "prompt_hash": stable_fingerprint(image_prompt),
@@ -1965,28 +2010,21 @@ Style: {project_visual_style}; 16:9 cinematic keyframe, coherent lighting and pr
 
         if ref_image_uris:
             result = await image_gen_client.generate_image_to_image(
-                prompt=image_prompt,
-                image_urls=ref_image_uris,
-                aspect_ratio=aspect_ratio,
-                resolution="2k",
-                extra_params=extra if extra else None,
-                on_task_submitted=_record_runninghub_task,
-                existing_task_id=existing_task_id,
+                prompt=image_prompt, image_urls=ref_image_uris, aspect_ratio=aspect_ratio,
+                resolution="2k", extra_params=extra if extra else None,
+                on_task_submitted=_record_runninghub_task, existing_task_id=existing_task_id,
             )
         else:
             result = await image_gen_client.generate_image(
-                prompt=image_prompt,
-                aspect_ratio=aspect_ratio,
-                resolution="2k",
+                prompt=image_prompt, aspect_ratio=aspect_ratio, resolution="2k",
                 extra_params=extra if extra else None,
-                on_task_submitted=_record_runninghub_task,
-                existing_task_id=existing_task_id,
+                on_task_submitted=_record_runninghub_task, existing_task_id=existing_task_id,
             )
 
         # ── 4. 下载结果 ──
         status = result.get("status", "")
         if status == "SUCCESS":
-            urls = [r.get("url") for r in result.get("results", []) if r.get("url")]
+            urls = [item.get("url") for item in result.get("results", []) if item.get("url")]
             if urls:
                 relative_url = f"storyboard/{segment_id}-{job_id}.jpg"
 

@@ -44,6 +44,15 @@ const preparedImage = preparePromptForRender(`${formatStableMention("asset", "as
 expect(preparedImage.referenceImages.length === 1 && preparedImage.referenceImages[0].assetId === "asset-b", "图片生成应只发送显式 Mention 素材");
 expect(preparedImage.prompt.includes("@图1") && !preparedImage.prompt.includes("@[asset:"), "图片请求不得泄漏内部稳定 token");
 
+const imageDocumentWithVoice = createPromptDocument("@角色参考 @下胖 音色，角色转身", [
+  { assetId: "asset-a", nodeId: "node-a", label: "角色参考", mediaType: "image" },
+  { assetId: "voice-asset", nodeId: "voice-a", label: "下胖 音色", mediaType: "audio" },
+]);
+const preparedImageWithVoice = preparePromptForRender(imageDocumentWithVoice.text, images, undefined, imageDocumentWithVoice);
+expect(preparedImageWithVoice.missingStableMentions.length === 0, "构图图不应因音色引用而被拦截");
+expect(preparedImageWithVoice.referenceImages.map((item) => item.assetId).join(",") === "asset-a", "构图图只能发送图片资产");
+expect(!preparedImageWithVoice.prompt.includes("下胖 音色"), "构图图提示词不应包含音色引用");
+
 const media: InputMedia[] = [
   { ...images[0], mediaType: "image" },
   { nodeId: "voice-a", assetId: "voice-asset", url: "/voice.mp3", name: "Voice", mediaType: "audio" },

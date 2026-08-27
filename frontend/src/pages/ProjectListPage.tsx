@@ -257,14 +257,6 @@ export default function ProjectListPage() {
               <span>全部项目</span>
               <em>{projectCountByFolder.all || 0}</em>
             </button>
-            <button
-              className={`project-folder-item ${selectedFolderId === "unfiled" ? "active" : ""}`}
-              onClick={() => setSelectedFolderId("unfiled")}
-            >
-              <FolderOutlined />
-              <span>未分类</span>
-              <em>{projectCountByFolder.unfiled || 0}</em>
-            </button>
             {inlineFolders.map((folder) => (
               <button
                 key={folder.id}
@@ -284,6 +276,14 @@ export default function ProjectListPage() {
                 </Button>
               </Dropdown>
             )}
+            <button
+              className={`project-folder-item ${selectedFolderId === "unfiled" ? "active" : ""}`}
+              onClick={() => setSelectedFolderId("unfiled")}
+            >
+              <FolderOutlined />
+              <span>未分类</span>
+              <em>{projectCountByFolder.unfiled || 0}</em>
+            </button>
           </div>
           <Space size={6}>
             <Tooltip title="管理已有文件夹">

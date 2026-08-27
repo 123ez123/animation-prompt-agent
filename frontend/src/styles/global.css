@@ -981,6 +981,10 @@ html, body, #root {
   color: var(--text-primary);
 }
 
+.project-folder-item.active .anticon {
+  color: var(--color-primary);
+}
+
 .project-folder-item span {
   overflow: hidden;
   text-overflow: ellipsis;

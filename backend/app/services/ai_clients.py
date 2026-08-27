@@ -411,18 +411,26 @@ class ImageGenClient:
         }
         url = f"{self.base_url}/openapi/v2/{endpoint}"
         # write 超时放大：图生图会传 base64 参考图，body 大，默认 5s 写超时会 WriteTimeout
-        async with self._submit_semaphore:
-            async with httpx.AsyncClient(timeout=httpx.Timeout(connect=15, read=120, write=120, pool=15)) as client:
-                resp = await _guard_network("提交任务到 RunningHub", client.post(url, headers=headers, json=payload))
-                print(f"[submit_task] {endpoint} status={resp.status_code} body={resp.text[:200]}", flush=True)
-                if resp.status_code >= 400:
-                    detail = resp.text[:500]
-                    raise RuntimeError(f"Runninghub API 返回 {resp.status_code}: {detail}")
-                data = resp.json()
-                task_id = data.get("taskId") or data.get("data", {}).get("taskId", "")
-                if not task_id:
-                    raise RuntimeError(f"Runninghub 返回中未找到 taskId: {json.dumps(data, ensure_ascii=False)[:500]}")
-                return task_id
+        # A gateway timeout happens before the provider accepts a task and has
+        # no taskId to reconcile. Retry only transient gateway failures; other
+        # 4xx responses remain immediate, actionable configuration errors.
+        for attempt in range(3):
+            async with self._submit_semaphore:
+                async with httpx.AsyncClient(timeout=httpx.Timeout(connect=15, read=120, write=120, pool=15)) as client:
+                    resp = await _guard_network("提交任务到 RunningHub", client.post(url, headers=headers, json=payload))
+            print(f"[submit_task] {endpoint} status={resp.status_code} body={resp.text[:200]}", flush=True)
+            if resp.status_code in {502, 503, 504} and attempt < 2:
+                await asyncio.sleep(2 * (attempt + 1))
+                continue
+            if resp.status_code >= 400:
+                detail = resp.text[:500]
+                raise RuntimeError(f"Runninghub API 返回 {resp.status_code}: {detail}")
+            data = resp.json()
+            task_id = data.get("taskId") or data.get("data", {}).get("taskId", "")
+            if not task_id:
+                raise RuntimeError(f"Runninghub 返回中未找到 taskId: {json.dumps(data, ensure_ascii=False)[:500]}")
+            return task_id
+        raise RuntimeError("RunningHub 提交任务重试耗尽")
 
     async def poll_task(
         self,

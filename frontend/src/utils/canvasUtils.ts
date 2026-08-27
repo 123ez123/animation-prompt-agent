@@ -661,9 +661,23 @@ export function preparePromptForRender(
   imagePool?: string[],
   document?: PromptDocument,
 ): PreparedRender {
-  const base = resolveRefs(prompt, imagePool);
-  const selection = document
-    ? selectInputsByPromptDocument(document, inputImages)
+  // A storyboard image uses visual assets only. A shared prompt document can
+  // also contain voice references for the downstream video node; those must
+  // neither block image rendering nor leak into the image-model prompt.
+  const isAvailableImage = (reference: AssetReference) => inputImages.some((image) =>
+    reference.assetId ? image.assetId === reference.assetId : image.nodeId === reference.nodeId,
+  );
+  const ignoredReferences = document?.references.filter((reference) => !isAvailableImage(reference)) || [];
+  const imageDocument = document
+    ? { ...document, references: document.references.filter(isAvailableImage) }
+    : undefined;
+  let base = resolveRefs(prompt, imagePool);
+  for (const reference of ignoredReferences) {
+    const mention = `@${reference.label}`;
+    base = base.split(mention).join("");
+  }
+  const selection = imageDocument
+    ? selectInputsByPromptDocument(imageDocument, inputImages)
     : selectImagesByStableMentions(base, inputImages);
   const imgs = selection.items.slice(0, 14); // Runninghub API 最多 14 张参考图
   const compiled = compileStableMentionText(base, imgs, (_image, index) => `@图${index + 1}`);

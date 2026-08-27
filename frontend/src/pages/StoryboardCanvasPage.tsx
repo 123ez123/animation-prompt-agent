@@ -4066,8 +4066,6 @@ export default function StoryboardCanvasPage() {
         message.warning("请先在节点中输入提示词（点击 💬 编辑按钮）");
         return;
       }
-      setRenderingJobs((prev) => new Set(prev).add(segmentId));
-
       try {
         // ── Read current canvas state from refs (stable callback, no drag re-render) ──
         const currentNodes = canvasNodesRef.current;
@@ -4097,14 +4095,6 @@ export default function StoryboardCanvasPage() {
           return;
         }
 
-        setCanvasNodes((nds) =>
-          nds.map((n: any) =>
-            n.id === segmentId
-              ? { ...n, data: { ...n.data, isRendering: true } }
-              : n,
-          ),
-        );
-
         const refs = (isFreeform ? [] : referenceImages).map((img) => ({
           url: img.url,
           role: img.role,
@@ -4120,6 +4110,17 @@ export default function StoryboardCanvasPage() {
           message.error(imageCompatibility.reasons[0]);
           return;
         }
+
+        // Do not show "generating" until all local validation has passed.
+        // A rejected reference/model configuration has no backend job to poll.
+        setRenderingJobs((prev) => new Set(prev).add(segmentId));
+        setCanvasNodes((nds) =>
+          nds.map((n: any) =>
+            n.id === segmentId
+              ? { ...n, data: { ...n.data, isRendering: true } }
+              : n,
+          ),
+        );
 
         const res = await renderStoryboard(
           pid,
@@ -4217,6 +4218,22 @@ export default function StoryboardCanvasPage() {
           next.delete(segmentId);
           return next;
         });
+        setCanvasNodes((nds) =>
+          nds.map((n: any) =>
+            n.id === segmentId
+              ? {
+                  ...n,
+                  data: {
+                    ...n.data,
+                    isRendering: false,
+                    renderJobId: null,
+                    status: "failed",
+                    generationError: getApiErrorMessage(e) || "提交生成任务失败",
+                  },
+                }
+              : n,
+          ),
+        );
       }
     },
     [pid, saveTimerRef, startCanvasJobPoll],

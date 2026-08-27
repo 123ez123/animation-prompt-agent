@@ -1,5 +1,10 @@
 from backend.app.routers.ai import _ensure_shot_plan_contract, _has_usable_shot_plan
-from backend.app.routers.storyboard import _extract_shot_count, _is_freeform_canvas_node, _remove_legacy_edges_to_freeform_nodes
+import base64
+from io import BytesIO
+
+from PIL import Image
+
+from backend.app.routers.storyboard import _extract_shot_count, _extract_shot_descriptions, _is_freeform_canvas_node, _remove_legacy_edges_to_freeform_nodes, _storyboard_grid_size, _storyboard_layout_template_data_uri
 
 
 def test_shot_contract_reads_explicit_machine_field() -> None:
@@ -40,6 +45,33 @@ def test_geo_diagram_by_itself_is_not_a_usable_shot_plan() -> None:
 def test_explicit_storyboard_mode_wins_for_manual_image_edit_node() -> None:
     data = {"scene": "手动添加", "duration": 0, "generationMode": "storyboard"}
     assert not _is_freeform_canvas_node(data)
+
+
+def test_multishot_storyboard_uses_square_grid_with_blank_cells() -> None:
+    # A square grid is the only layout in which both the whole board and every
+    # cell can remain 16:9.  Any unused cells are intentionally left blank.
+    assert _storyboard_grid_size(1) == 1
+    assert _storyboard_grid_size(2) == 2
+    assert _storyboard_grid_size(4) == 2
+    assert _storyboard_grid_size(5) == 3
+    assert _storyboard_grid_size(9) == 3
+    assert _storyboard_grid_size(10) == 4
+    assert _storyboard_grid_size(16) == 4
+
+
+def test_storyboard_accepts_up_to_sixteen_shots_and_preserves_each_plan() -> None:
+    prompt = "镜头数：16\n" + "\n".join(f"镜头 {index}：动作 {index}" for index in range(1, 17))
+    assert _extract_shot_count(prompt) == 16
+    plans = _extract_shot_descriptions(prompt, 16)
+    assert plans[0] == "动作 1"
+    assert plans[-1] == "动作 16"
+
+
+def test_two_shot_layout_template_is_one_16_by_9_board_with_four_cells() -> None:
+    uri = _storyboard_layout_template_data_uri(2)
+    raw = base64.b64decode(uri.split(",", 1)[1])
+    with Image.open(BytesIO(raw)) as image:
+        assert image.size == (2048, 1152)
 
 
 def test_legacy_manual_node_without_mode_remains_freeform() -> None:

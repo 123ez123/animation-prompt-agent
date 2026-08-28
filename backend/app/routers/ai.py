@@ -90,6 +90,7 @@ def _sync_storyboard_prompt_nodes(
 
 ANALYSIS_LONG_SCRIPT_THRESHOLD = 3000
 ANALYSIS_BATCH_CHAR_LIMIT = 2000
+PROMPT_GENERATION_CHUNK_MAX_SEGMENTS = 8
 DIRECTOR_OVERVIEW_REQUIRED_HEADINGS = (
     "创作核心与主题",
     "类型、受众与观看体验",
@@ -3307,12 +3308,11 @@ async def _run_prompt_generation(pid: str, job_id: str, episode_data: dict):
     流程：
     1. 读取完整剧本原文
     2. 收集全部资产图片（去重）
-    3. ≤15 段一次生成，>15 段拆成两批，逐批构建多模态消息（Skill + 全文 + 该批段落 + 关联资产图片）
+    3. 每批最多 8 段，逐批构建多模态消息（Skill + 全文 + 该批段落 + 关联资产图片）
     4. 每批解析分隔标记，合并为全部段落的提示词
 
-    分批原因：M3 已无 8192 输出上限，但一次请求输出过多段落会显著拉长单次耗时，
-    失败后整批重试成本高；保留「≤15 一次、>15 两批」的边界，既减少重复读剧本+资产图
-    的开销，又保留单次超时/失败的天然重试边界。
+    分批原因：一次请求输出过多段落会显著拉长首次可见进度的时间，并放大失败后的
+    重试成本。固定小批次可更早反馈进度，并缩短失败恢复边界。
     """
     from ..database import SessionLocal
     db = SessionLocal()
@@ -3357,13 +3357,8 @@ async def _run_prompt_generation(pid: str, job_id: str, episode_data: dict):
         db.commit()
 
         # ── 分批调用：输出预算随提示词模式变化 ──
-        # M3 已无 8192 输出上限（最大 52 万 token），无需再按 4 段细分。
-        # 分段策略：≤15 段一次生成；>15 段拆成两批（每批 ceil(total/2)），
-        # 减少重复读剧本+资产图的开销，同时保留单次超时/失败的重试边界。
-        if total <= 15:
-            CHUNK_SIZE = total
-        else:
-            CHUNK_SIZE = math.ceil(total / 2)
+        # 即使模型理论输出上限很高，也不能让长剧本长期停在 0/N。
+        CHUNK_SIZE = min(total, PROMPT_GENERATION_CHUNK_MAX_SEGMENTS)
         _mode = (settings.prompt_detail_mode or "auto").strip()
         if _mode in ("电影", "movie", "full", "详细"):
             CHUNK_MAX_TOKENS = 60000

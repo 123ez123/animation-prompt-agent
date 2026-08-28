@@ -10,6 +10,7 @@ from fastapi.responses import JSONResponse
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.staticfiles import StaticFiles
 from sqlalchemy import and_, or_
+from sqlalchemy.exc import IntegrityError
 
 from .config import settings as app_settings
 from .database import engine, ensure_schema_migrations, SessionLocal
@@ -32,6 +33,17 @@ with SessionLocal() as _bootstrap_db:
         _bootstrap_db.commit()
 
 app = FastAPI(title="动画制作准备 Agent", version="0.1.0")
+
+
+@app.exception_handler(IntegrityError)
+async def database_integrity_conflict(_request: Request, exc: IntegrityError):
+    """Return a safe conflict instead of a 500 when concurrent writes collide."""
+    detail = str(getattr(exc, "orig", exc) or "")
+    if "jobs.project_id, jobs.kind, jobs.request_fingerprint" in detail:
+        message = "相同付费任务已在处理中，系统已阻止重复提交"
+    else:
+        message = "数据已被其他操作更新，请刷新后重试"
+    return JSONResponse(status_code=409, content={"detail": message})
 
 
 @app.middleware("http")

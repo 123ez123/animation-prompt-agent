@@ -14,6 +14,7 @@ from pathlib import Path
 from typing import Any
 
 from fastapi import APIRouter, Depends, HTTPException, Query
+from sqlalchemy import case
 from sqlalchemy.orm import Session
 
 from ..config import settings
@@ -2703,7 +2704,13 @@ def list_jobs(
         query = query.filter(Job.project_id.in_(db.query(Project.id).filter(Project.owner_id == user.id)))
     if project_id:
         query = query.filter(Job.project_id == project_id)
-    rows = query.order_by(Job.created_at.desc(), Job.id.desc()).limit(limit).all()
+    # 待对账和运行中任务不能被大量历史成功记录挤出任务中心。
+    operational_priority = case(
+        (Job.status == "unknown", 0),
+        (Job.status.in_(["created", "submitting", "accepted", "polling", "provider_succeeded", "downloading", "persisting", "pending", "running", "reconciling", "cancel_requested", "recovering"]), 1),
+        else_=2,
+    )
+    rows = query.order_by(operational_priority.asc(), Job.created_at.desc(), Job.id.desc()).limit(limit).all()
     items: list[JobListItem] = []
     for job in rows:
         try:

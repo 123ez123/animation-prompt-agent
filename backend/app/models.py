@@ -3,7 +3,7 @@ from __future__ import annotations
 
 from datetime import datetime
 
-from sqlalchemy import Column, ForeignKey, Integer, String, Text
+from sqlalchemy import Column, ForeignKey, Index, Integer, String, Text, text
 from sqlalchemy.orm import DeclarativeBase
 
 
@@ -73,6 +73,25 @@ class Document(Base):
 
 class Job(Base):
     __tablename__ = "jobs"
+    __table_args__ = (
+        Index(
+            "ux_jobs_active_submission",
+            "project_id",
+            "kind",
+            "request_fingerprint",
+            unique=True,
+            sqlite_where=text(
+                "request_fingerprint <> '' AND status IN "
+                "('created','submitting','accepted','polling','provider_succeeded','downloading',"
+                "'persisting','pending','running','unknown','reconciling','cancel_requested','recovering')"
+            ),
+            postgresql_where=text(
+                "request_fingerprint <> '' AND status IN "
+                "('created','submitting','accepted','polling','provider_succeeded','downloading',"
+                "'persisting','pending','running','unknown','reconciling','cancel_requested','recovering')"
+            ),
+        ),
+    )
 
     id = Column(String, primary_key=True)
     project_id = Column(String, ForeignKey("projects.id", ondelete="CASCADE"), nullable=False, index=True)

@@ -304,12 +304,14 @@ export default function ProjectListPage() {
             <Input
               allowClear
               prefix={<SearchOutlined />}
+              aria-label="搜索项目"
               placeholder="搜索项目名称、风格或模型"
               value={searchText}
               onChange={(event) => setSearchText(event.target.value)}
             />
             <Space size={8} wrap>
               <Select
+                aria-label="项目排序方式"
                 value={sortMode}
                 onChange={setSortMode}
                 style={{ width: 132 }}
@@ -367,11 +369,21 @@ export default function ProjectListPage() {
             hoverable
             className="project-card card-lift card-accent primary"
             styles={{ body: { padding: 0 } }}
+            role="link"
+            tabIndex={0}
+            aria-label={`打开项目：${p.name}`}
             onClick={() => navigate(`/projects/${p.id}/assets`)}
+            onKeyDown={(event) => {
+              if (event.currentTarget !== event.target) return;
+              if (event.key === "Enter" || event.key === " ") {
+                event.preventDefault();
+                navigate(`/projects/${p.id}/assets`);
+              }
+            }}
           >
             <div className="project-card-thumb">
               {thumbnailUrl ? (
-                <img src={thumbnailUrl} alt={p.name} />
+                <img src={thumbnailUrl} alt={p.name} loading="lazy" decoding="async" />
               ) : (
                 <FolderOpenOutlined style={{ fontSize: 28, color: "var(--text-muted)", opacity: 0.9 }} />
               )}

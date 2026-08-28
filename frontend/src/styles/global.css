@@ -1022,6 +1022,11 @@ html, body, #root {
   background: var(--bg-card) !important;
 }
 
+.project-card:focus-visible {
+  outline: 2px solid var(--accent-primary);
+  outline-offset: 3px;
+}
+
 .project-card-thumb {
   position: relative;
   aspect-ratio: 16 / 9;
@@ -1058,7 +1063,8 @@ html, body, #root {
   transition: opacity var(--transition-fast);
 }
 
-.project-card:hover .project-card-actions {
+.project-card:hover .project-card-actions,
+.project-card:focus-within .project-card-actions {
   opacity: 1;
 }
 

@@ -1921,3 +1921,50 @@ html, body, #root {
   text-overflow: ellipsis;
   white-space: nowrap;
 }
+
+/* 视频反推：步骤导航与当前工作内容分栏，避免长表单堆叠。 */
+.video-blueprint-workspace { display: grid; grid-template-columns: 254px minmax(0, 1fr); gap: 16px; align-items: start; }
+.video-blueprint-sidebar, .video-blueprint-content { border: 1px solid var(--border-default); background: rgba(18, 21, 26, .9); border-radius: var(--radius-md); box-shadow: var(--shadow-card); }
+.video-blueprint-sidebar { position: sticky; top: 18px; padding: 14px 10px 10px; }
+.video-blueprint-sidebar-heading { display: grid; gap: 3px; padding: 0 8px 12px; }
+.video-blueprint-sidebar-heading .ant-typography-secondary { font-size: 12px; }
+.video-blueprint-section-nav { display: grid; gap: 4px; }
+.video-blueprint-section-nav button { width: 100%; border: 1px solid transparent; border-radius: 9px; padding: 9px 8px; background: transparent; color: var(--text-secondary); text-align: left; cursor: pointer; display: grid; grid-template-columns: 24px minmax(0, 1fr) 8px; gap: 8px; align-items: center; }
+.video-blueprint-section-nav button:hover { background: rgba(255, 255, 255, .04); color: var(--text-primary); }
+.video-blueprint-section-nav button.active { background: var(--color-primary-soft); border-color: rgba(183, 243, 74, .26); color: var(--text-primary); }
+.video-blueprint-section-nav button:focus-visible { outline: 2px solid var(--color-primary); outline-offset: 2px; }
+.video-blueprint-section-step { color: var(--text-muted); font-size: 11px; font-variant-numeric: tabular-nums; }
+.video-blueprint-section-nav button.active .video-blueprint-section-step { color: var(--color-primary); }
+.video-blueprint-section-copy { min-width: 0; display: grid; gap: 2px; }
+.video-blueprint-section-copy b { font-size: 13px; font-weight: 650; }
+.video-blueprint-section-copy small { color: var(--text-muted); font-size: 11px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.video-blueprint-section-ready { width: 6px; height: 6px; border-radius: 50%; background: var(--color-success); box-shadow: 0 0 0 3px var(--color-success-soft); }
+.video-blueprint-sidebar-source { display: grid; gap: 5px; margin: 14px 2px 0; padding: 12px 8px 3px; border-top: 1px solid var(--border-default); }
+.video-blueprint-sidebar-source .ant-tag { width: fit-content; margin: 2px 0 0; }
+.video-blueprint-content { min-height: min(650px, calc(100vh - 170px)); }
+.video-blueprint-content-heading { display: flex; gap: 12px; align-items: center; padding: 18px 22px; border-bottom: 1px solid var(--border-default); }
+.video-blueprint-content-heading > span { display: grid; width: 34px; height: 34px; place-items: center; border-radius: 9px; background: var(--color-primary-soft); color: var(--color-primary); font-size: 12px; font-weight: 700; }
+.video-blueprint-content-heading .ant-typography { margin: 0; }
+.video-blueprint-content-heading .ant-typography-secondary { font-size: 12px; }
+.video-blueprint-content-body { padding: 22px; }
+.video-blueprint-reference-list { display: flex; flex-wrap: wrap; gap: 8px; margin-bottom: 14px; }
+.video-blueprint-source { margin-top: 16px; }
+.video-blueprint-source video { display: block; width: min(760px, 100%); max-height: 430px; border-radius: 8px; background: #000; }
+.video-blueprint-source-actions { display: flex; flex-wrap: wrap; gap: 8px; align-items: center; margin-top: 10px; }
+.video-blueprint-progress-card { margin-top: 16px; background: rgba(56, 189, 248, .07) !important; border-color: rgba(56, 189, 248, .45) !important; }
+.video-blueprint-slot { display: grid; grid-template-columns: minmax(150px, .6fr) minmax(240px, 1fr); gap: 12px; align-items: center; max-width: 720px; padding: 10px 0; border-bottom: 1px solid rgba(255, 255, 255, .06); }
+.video-blueprint-prompt-card { max-width: 980px; }
+
+@media (max-width: 900px) {
+  .video-blueprint-workspace { grid-template-columns: 1fr; }
+  .video-blueprint-sidebar { position: static; padding-bottom: 10px; }
+  .video-blueprint-section-nav { grid-template-columns: repeat(3, minmax(0, 1fr)); }
+  .video-blueprint-section-nav button { grid-template-columns: 20px minmax(0, 1fr); }
+  .video-blueprint-section-ready, .video-blueprint-sidebar-source { display: none; }
+  .video-blueprint-content { min-height: 0; }
+}
+@media (max-width: 620px) {
+  .video-blueprint-section-nav { grid-template-columns: 1fr 1fr; }
+  .video-blueprint-content-heading, .video-blueprint-content-body { padding: 15px; }
+  .video-blueprint-slot { grid-template-columns: 1fr; gap: 6px; }
+}

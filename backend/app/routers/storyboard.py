@@ -23,7 +23,7 @@ from sqlalchemy.orm import Session
 from ..config import settings
 from ..database import get_db
 from ..models import Document, Job, Project
-from ..services.ai_clients import ark_video_client, image_gen_client
+from ..services.ai_clients import ark_video_client, image_gen_client, runninghub_cn_video_client
 from ..services.operation_logs import add_operation_log
 from ..services.provenance import stable_fingerprint
 from ..services.job_submission import find_active_duplicate, find_active_target, request_fingerprint, stamp_submission
@@ -217,15 +217,45 @@ async def _run_queued_storyboard_render(
         )
 
 
-def _normalize_video_duration(model: str | None, duration: int) -> int:
+def _video_provider_and_model(model: str | None) -> tuple[str, str | None]:
+    """把画布模型值解析为独立供应商与供应商模型，并兼容旧 runninghub 值。"""
+    value = str(model or "").strip()
+    lowered = value.lower()
+    if lowered in {"runninghub", "runninghub_cn", "runninghub-cn"}:
+        return "runninghub_cn", runninghub_cn_video_client.default_model
+    if lowered.startswith("runninghub-cn-"):
+        return "runninghub_cn", runninghub_cn_video_client.canonical_model(lowered)
+    return "ark", None if lowered in {"", "default", "ark"} else value
+
+
+def _normalize_video_duration(model: str | None, duration: int, provider: str = "ark") -> int:
     """按火山 Seedance 模型支持范围校正时长。
 
     中文说明：Seedance 2.0 Mini 官方支持 4-15 秒；用户片段如果少于 4 秒，
     这里自动提到 4 秒，避免提交后被火山接口拒绝。
     """
-    model_name = (model or ark_video_client.default_model or "").lower()
+    model_name = (model or (runninghub_cn_video_client.default_model if provider == "runninghub_cn" else ark_video_client.default_model) or "").lower()
+    if provider == "runninghub_cn":
+        minimum = 5 if model_name == "minimax-h3" else 4 if model_name in {"seedance-2.0", "seedance-2.0-mini"} else 2
+        maximum = 15 if model_name in {"seedance-2.0", "seedance-2.0-mini", "minimax-h3"} else 30
+        return max(minimum, min(int(duration or 5), maximum))
     max_duration = 30 if "2-5" in model_name or "2.5" in model_name else 15
     return max(4, min(int(duration or 5), max_duration))
+
+
+def _normalize_video_resolution(provider: str, model: str | None, resolution: str) -> str:
+    """应用每个视频模型的真实分辨率能力，默认优先最低成本档。"""
+    value = str(resolution or "480p").lower()
+    if provider == "ark":
+        return "480p"
+    model_name = str(model or "").lower()
+    if model_name == "minimax-h3":
+        return "2K"
+    if model_name == "wan-3.0":
+        return value if value in {"480p", "720p", "1080p"} else "480p"
+    if model_name == "seedance-2.0":
+        return value if value in {"480p", "720p", "1080p"} else "480p"
+    return value if value in {"480p", "720p"} else "480p"
 
 
 def _estimate_video_cost(usage: dict[str, int]) -> dict | None:
@@ -978,7 +1008,7 @@ def preview_video_manifest(pid: str, body: dict, db: Session = Depends(get_db)):
 
 @router.post("/video-render")
 async def render_video_node(pid: str, body: dict, db: Session = Depends(get_db)):
-    """为无限画布视频节点生成视频 — 火山方舟 Seedance，默认 480p mini。"""
+    """为无限画布视频节点生成视频；火山与 RunningHub 国内站隔离分流。"""
     node_id = str(body.get("node_id") or "").strip()
     prompt = str(body.get("prompt") or "").strip()
     # 构图图只供人在画布上审核镜头，绝不作为视频输入。即使旧前端仍上传，
@@ -991,8 +1021,15 @@ async def render_video_node(pid: str, body: dict, db: Session = Depends(get_db))
         raise HTTPException(400, "需要 node_id")
     if not prompt:
         raise HTTPException(400, "需要视频提示词")
-    if not ark_video_client.is_configured:
+    requested_model = str(body.get("model") or "") or None
+    try:
+        provider, model = _video_provider_and_model(requested_model)
+    except ValueError as exc:
+        raise HTTPException(400, str(exc)) from exc
+    if provider == "ark" and not ark_video_client.is_configured:
         raise HTTPException(400, "火山方舟 ARK_API_KEY 未配置")
+    if provider == "runninghub_cn" and not runninghub_cn_video_client.is_configured:
+        raise HTTPException(400, "RunningHub 国内站视频 API Key 未配置，请先到设置 → 视频生成中配置")
 
     segment_id = str(body.get("segment_id") or re.sub(r"^(?:video-)+", "", node_id)).strip()
     ep_doc = db.query(Document).filter_by(project_id=pid, kind="episode").first()
@@ -1008,19 +1045,20 @@ async def render_video_node(pid: str, body: dict, db: Session = Depends(get_db))
         item for item in reference_media
         if str(item.get("media_type") or item.get("mediaType") or "image") == "audio"
     ]
-    if len(audio_references) > 3:
+    max_audio_references = 5 if provider == "runninghub_cn" and model == "wan-3.0" else 3
+    if len(audio_references) > max_audio_references:
         names = "、".join(str(item.get("name") or "音色") for item in audio_references)
-        raise HTTPException(400, f"本段有 {len(audio_references)} 位角色开口（{names}），超过模型一次最多 3 条音色参考的上限；请拆分镜头后再生成。")
+        raise HTTPException(400, f"本段有 {len(audio_references)} 位角色开口（{names}），超过当前模型一次最多 {max_audio_references} 条音色参考的上限；请拆分镜头后再生成。")
     if len(reference_media) > 12:
         raise HTTPException(400, f"当前分段共有 {len(reference_media)} 个参考素材，超过视频模型上限 12 个；请减少额外连线或拆分镜头。")
 
-    resolution = str(body.get("resolution") or "480p")
+    resolution = _normalize_video_resolution(provider, model, str(body.get("resolution") or "480p"))
     ratio = str(body.get("ratio") or "16:9")
-    model = str(body.get("model") or "") or None
-    duration = _normalize_video_duration(model, int(body.get("duration") or 5))
+    duration = _normalize_video_duration(model, int(body.get("duration") or 5), provider)
 
     content, ref_stats = _build_video_content(
         pid, prompt, reference_media, reference_manifest.get("dialogue_cues"),
+        upload_video_separately=provider == "runninghub_cn",
     )
     if ref_stats["skipped"]:
         raise HTTPException(
@@ -1029,7 +1067,7 @@ async def render_video_node(pid: str, body: dict, db: Session = Depends(get_db))
         )
     # content_bytes includes the base64 expansion and is therefore the value
     # that matters for the provider's HTTP limit, not the original file size.
-    if ref_stats["content_bytes"] > VIDEO_REQUEST_SAFE_BYTES:
+    if provider == "ark" and ref_stats["content_bytes"] > VIDEO_REQUEST_SAFE_BYTES:
         raise HTTPException(
             413,
             detail=(
@@ -1040,7 +1078,7 @@ async def render_video_node(pid: str, body: dict, db: Session = Depends(get_db))
             ),
         )
     # 发生真人误判时仅保留音频参考重试；构图图不属于视频输入。
-    fallback_media = _privacy_fallback_media(reference_media)
+    fallback_media = _privacy_fallback_media(reference_media) if provider == "ark" else None
     fallback_content: list[dict] | None = None
     fallback_stats: dict | None = None
     if fallback_media is not None:
@@ -1049,7 +1087,7 @@ async def render_video_node(pid: str, body: dict, db: Session = Depends(get_db))
         )
 
     submission_key = request_fingerprint({
-        "node_id": node_id, "prompt": prompt, "model": model, "duration": duration,
+        "node_id": node_id, "prompt": prompt, "provider": provider, "model": model, "duration": duration,
         "resolution": resolution, "ratio": ratio, "manifest": reference_manifest.get("fingerprint"),
     })
     existing = find_active_duplicate(db, pid, "render_video", submission_key, str(body.get("client_request_id") or ""))
@@ -1063,6 +1101,7 @@ async def render_video_node(pid: str, body: dict, db: Session = Depends(get_db))
     job.result = json.dumps({
         "stage": "submitting",
         "node_id": node_id,
+        "provider": provider,
         "model": model or ark_video_client.default_model,
         "resolution": resolution,
         "duration": duration,
@@ -1074,8 +1113,9 @@ async def render_video_node(pid: str, body: dict, db: Session = Depends(get_db))
     storyboard_doc = db.query(Document).filter_by(project_id=pid, kind="storyboard").first()
     storyboard_state = json.loads(storyboard_doc.data or "{}") if storyboard_doc else {}
     target_existed_at_submit = any(str(node.get("id") or "") == node_id for node in storyboard_state.get("nodes", []) if isinstance(node, dict))
-    stamp_submission(job, fingerprint=submission_key, client_request_id=str(body.get("client_request_id") or ""), provider="ark", resume_data={
+    stamp_submission(job, fingerprint=submission_key, client_request_id=str(body.get("client_request_id") or ""), provider=provider, resume_data={
         "node_id": node_id, "prompt": prompt, "content": content, "model": model,
+        "provider": provider,
         "duration": duration, "resolution": resolution, "ratio": ratio,
         "reference_stats": ref_stats, "reference_manifest": reference_manifest,
         "fallback_content": fallback_content, "fallback_reference_stats": fallback_stats,
@@ -1089,7 +1129,7 @@ async def render_video_node(pid: str, body: dict, db: Session = Depends(get_db))
         action="video.render.submit",
         status="running",
         message=f"提交视频生成：{node_id}",
-        detail={"node_id": node_id, "job_id": job_id, "duration": duration, "resolution": resolution, "model": model or ark_video_client.default_model, "reference_manifest": reference_manifest},
+        detail={"node_id": node_id, "job_id": job_id, "provider": provider, "duration": duration, "resolution": resolution, "model": model or ark_video_client.default_model, "reference_manifest": reference_manifest},
     )
     db.commit()
 
@@ -1107,6 +1147,7 @@ async def render_video_node(pid: str, body: dict, db: Session = Depends(get_db))
         fallback_content=fallback_content,
         fallback_reference_stats=fallback_stats,
         reference_manifest=reference_manifest,
+        provider=provider,
     ))
     return {"job_id": job_id}
 
@@ -1122,6 +1163,10 @@ _MIME_MAP: dict[str, str] = {
     ".aac": "audio/aac",
     ".ogg": "audio/ogg",
     ".flac": "audio/flac",
+    ".mp4": "video/mp4",
+    ".mov": "video/quicktime",
+    ".webm": "video/webm",
+    ".mkv": "video/x-matroska",
 }
 
 
@@ -1561,6 +1606,7 @@ def _build_video_content(
     prompt: str,
     reference_media: list[dict],
     dialogue_cues: list[dict] | None = None,
+    upload_video_separately: bool = False,
 ) -> tuple[list[dict], dict]:
     """构建火山方舟 content[]，并自动给提示词注入 @imageN / @voiceN。"""
     image_count = 0
@@ -1572,7 +1618,7 @@ def _build_video_content(
     seen_scale_identities: set[str] = set()
     voice_refs: list[tuple[int, str, str]] = []
     stats = {
-        "images": 0, "audio": 0, "skipped": 0,
+        "images": 0, "video": 0, "audio": 0, "skipped": 0,
         "image_source_bytes": 0, "image_compressed_bytes": 0,
         "reference_max_edge": VIDEO_REFERENCE_MAX_EDGE,
         "reference_jpeg_quality": VIDEO_REFERENCE_JPEG_QUALITY,
@@ -1609,6 +1655,15 @@ def _build_video_content(
             stats["audio_source_seconds"] += float(audio_stats["source_seconds"])
             stats["audio_sent_seconds"] += float(audio_stats["sent_seconds"])
             stats["audio_trimmed"] += int(bool(audio_stats["trimmed"]))
+        elif media_type == "video":
+            local_path = _local_media_path(pid, url) if upload_video_separately else None
+            uri = "" if local_path else _local_file_to_data_uri(pid, url)
+            if not local_path and not uri:
+                stats["skipped"] += 1
+                continue
+            video_source = {"path": str(local_path)} if local_path else {"url": uri}
+            content.append({"type": "video_url", "video_url": video_source, "role": "reference_video"})
+            stats["video"] += 1
         else:
             uri, source_bytes, compressed_bytes = _video_reference_image_to_data_uri(pid, url)
             if not uri:
@@ -2201,24 +2256,30 @@ async def _render_video(
     fallback_content: list[dict] | None = None,
     fallback_reference_stats: dict | None = None,
     existing_task_id: str = "",
+    provider: str = "ark",
 ):
-    """后台生成视频：提交火山方舟任务 → 轮询 → 下载视频 → 回写 videoNode。"""
+    """后台生成视频：按已固化的供应商提交、轮询、下载并回写 videoNode。"""
     from ..database import SessionLocal
     db = SessionLocal()
-    ark_task_id = ""
+    provider_task_id = ""
+    is_runninghub_cn = provider == "runninghub_cn"
+    video_client = runninghub_cn_video_client if is_runninghub_cn else ark_video_client
+    provider_label = "RunningHub 国内站" if is_runninghub_cn else "火山方舟"
+    version_provider = "runninghub_cn" if is_runninghub_cn else "volcengine"
     try:
-        create_result: dict = {"task_id": existing_task_id, "payload": {"model": model or ark_video_client.default_model}}
+        create_result: dict = {"task_id": existing_task_id, "payload": {"model": model or video_client.default_model}, "model": model or video_client.default_model}
         try:
             if not existing_task_id:
-                create_result = await ark_video_client.create_video_task(
-                    content=content,
-                    model=model,
-                    resolution=resolution,
-                    ratio=ratio,
-                    duration=duration,
-                    watermark=True,
-                    generate_audio=True,
-                )
+                if is_runninghub_cn:
+                    create_result = await runninghub_cn_video_client.create_video_task(
+                        content=content, model=model, resolution=resolution, ratio=ratio,
+                        duration=duration, generate_audio=True,
+                    )
+                else:
+                    create_result = await ark_video_client.create_video_task(
+                        content=content, model=model, resolution=resolution, ratio=ratio,
+                        duration=duration, watermark=True, generate_audio=True,
+                    )
         except Exception as exc:
             # 部分 AI 角色图会被方舟误判为真人隐私图。移除全部视觉参考、保留音频后仅重试一次。
             if not _should_retry_without_visuals(exc, fallback_content):
@@ -2236,15 +2297,19 @@ async def _render_video(
                 **(fallback_reference_stats or {}),
                 "fallback": "移除可能被误判为真人的单角色参考图后重试",
             }
-        ark_task_id = create_result["task_id"]
+        provider_task_id = create_result["task_id"]
 
         job = db.query(Job).filter_by(id=job_id).first()
         if job:
+            if is_runninghub_cn:
+                job.runninghub_task_id = provider_task_id
             job.result = json.dumps({
                 "stage": "polling" if not existing_task_id else "reconciling",
                 "node_id": node_id,
-                "ark_task_id": ark_task_id,
-                "model": create_result["payload"].get("model"),
+                "provider": provider,
+                "provider_task_id": provider_task_id,
+                **({"runninghub_task_id": provider_task_id} if is_runninghub_cn else {"ark_task_id": provider_task_id}),
+                "model": create_result.get("model") or create_result["payload"].get("model"),
                 "resolution": resolution,
                 "duration": duration,
                 "reference_media": reference_stats,
@@ -2259,19 +2324,20 @@ async def _render_video(
         last_status = ""
         last_raw: dict = {}
         while time.time() < deadline:
-            last_raw = await ark_video_client.get_video_task(ark_task_id)
-            last_status = ark_video_client.task_status(last_raw)
-            video_url = ark_video_client.extract_video_url(last_raw)
+            last_raw = await video_client.get_video_task(provider_task_id)
+            last_status = video_client.task_status(last_raw)
+            video_url = video_client.extract_video_url(last_raw)
             if last_status in {"succeeded", "success", "completed", "done"} and video_url:
                 break
             if last_status in {"failed", "cancelled", "canceled", "error"}:
-                raise RuntimeError(f"火山方舟视频任务失败：{json.dumps(last_raw, ensure_ascii=False)[:500]}")
+                detail = last_raw.get("errorMessage") or last_raw.get("error") or json.dumps(last_raw, ensure_ascii=False)[:500]
+                raise RuntimeError(f"{provider_label}视频任务失败：{detail}")
             await asyncio.sleep(6)
 
         if not video_url:
-            raise RuntimeError(f"火山方舟视频任务超时或未返回视频 URL，最后状态={last_status}")
+            raise RuntimeError(f"{provider_label}视频任务超时或未返回视频 URL，最后状态={last_status}")
 
-        usage = ark_video_client.extract_usage(last_raw)
+        usage = video_client.extract_usage(last_raw)
 
         relative_url = f"videos/{node_id}-{job_id}.mp4"
         from ..services.storage_backend import get_storage
@@ -2283,7 +2349,8 @@ async def _render_video(
             "reference_fingerprint": str((reference_manifest or {}).get("fingerprint") or ""),
             "reference_manifest": reference_manifest or {},
             "compiled_prompt": content[0].get("text", "") if content else "",
-            "model": create_result["payload"].get("model"),
+            "provider": provider,
+            "model": create_result.get("model") or create_result["payload"].get("model"),
             "duration": duration,
             "resolution": resolution,
             "ratio": ratio,
@@ -2306,8 +2373,9 @@ async def _render_video(
                         "prompt": prompt,
                         "compiledPrompt": content[0].get("text", "") if content else "",
                         "jobId": job_id,
-                        "provider": "volcengine",
-                        "arkTaskId": ark_task_id,
+                        "provider": version_provider,
+                        "providerTaskId": provider_task_id,
+                        **({"runningHubTaskId": provider_task_id} if is_runninghub_cn else {"arkTaskId": provider_task_id}),
                         "duration": duration,
                         "resolution": resolution,
                         "createdAt": int(time.time()),
@@ -2318,7 +2386,11 @@ async def _render_video(
                         data["videoPosterUrl"] = thumbnail_url
                         data["status"] = "ready"
                         data["renderJobId"] = None
-                        data["arkTaskId"] = ark_task_id
+                        data["providerTaskId"] = provider_task_id
+                        if is_runninghub_cn:
+                            data["runningHubTaskId"] = provider_task_id
+                        else:
+                            data["arkTaskId"] = provider_task_id
                     found = True
                     break
             job_snapshot = db.query(Job).filter_by(id=job_id).first()
@@ -2346,7 +2418,8 @@ async def _render_video(
                         "videoUrl": saved_url,
                         "videoPosterUrl": thumbnail_url,
                         "status": "ready",
-                        "arkTaskId": ark_task_id,
+                        "providerTaskId": provider_task_id,
+                        **({"runningHubTaskId": provider_task_id} if is_runninghub_cn else {"arkTaskId": provider_task_id}),
                         "currentVersionId": f"{job_id}-video",
                         "versions": [{
                             "id": f"{job_id}-video",
@@ -2356,8 +2429,9 @@ async def _render_video(
                             "prompt": prompt,
                             "compiledPrompt": content[0].get("text", "") if content else "",
                             "jobId": job_id,
-                            "provider": "volcengine",
-                            "arkTaskId": ark_task_id,
+                            "provider": version_provider,
+                            "providerTaskId": provider_task_id,
+                            **({"runningHubTaskId": provider_task_id} if is_runninghub_cn else {"arkTaskId": provider_task_id}),
                             "duration": duration,
                             "resolution": resolution,
                             "createdAt": int(time.time()),
@@ -2378,11 +2452,13 @@ async def _render_video(
             job.result = json.dumps({
                 "stage": "done",
                 "node_id": node_id,
-                "ark_task_id": ark_task_id,
+                "provider": provider,
+                "provider_task_id": provider_task_id,
+                **({"runninghub_task_id": provider_task_id} if is_runninghub_cn else {"ark_task_id": provider_task_id}),
                 "video_url": saved_url,
                 "thumbnail_url": thumbnail_url,
                 "usage": usage,
-                "estimated_cost": _estimate_video_cost(usage),
+                "estimated_cost": None if is_runninghub_cn else _estimate_video_cost(usage),
                 "reference_media": reference_stats,
                 "reference_manifest": reference_manifest or {},
                 "compiled_prompt": content[0].get("text", "") if content else "",
@@ -2396,7 +2472,8 @@ async def _render_video(
             detail={
                 "node_id": node_id,
                 "job_id": job_id,
-                "ark_task_id": ark_task_id,
+                "provider": provider,
+                "provider_task_id": provider_task_id,
                 "duration": duration,
                 "resolution": resolution,
                 "reference_media": reference_stats,
@@ -2408,29 +2485,33 @@ async def _render_video(
         db.commit()
     except Exception as e:
         try:
+            submitted_to_provider = bool(existing_task_id or provider_task_id)
             job = db.query(Job).filter_by(id=job_id).first()
             if job:
-                job.status = "reconciling" if existing_task_id else "failed"
-                job.error = "" if existing_task_id else str(e)[:500]
+                job.status = "reconciling" if submitted_to_provider else "failed"
+                job.error = "" if submitted_to_provider else str(e)[:500]
                 job.result = json.dumps({
-                    "stage": "reconcile_retry" if existing_task_id else "error",
+                    "stage": "reconcile_retry" if submitted_to_provider else "error",
                     "node_id": node_id,
-                    "ark_task_id": ark_task_id,
+                    "provider": provider,
+                    "provider_task_id": provider_task_id,
+                    **({"runninghub_task_id": provider_task_id} if is_runninghub_cn else {"ark_task_id": provider_task_id}),
                     "reference_media": reference_stats,
                     "error": str(e)[:500],
                 }, ensure_ascii=False)
-            if not existing_task_id:
+            if not submitted_to_provider:
                 _persist_storyboard_node_job(db, pid, node_id, None, "failed", error=str(e)[:500], expected_job_id=job_id)
             add_operation_log(
                 db,
                 project_id=pid,
                 action="video.render.failed",
-                status="failed",
-                message=f"视频生成失败：{node_id}",
+                status="warning" if submitted_to_provider else "failed",
+                message=f"视频任务待对账：{node_id}" if submitted_to_provider else f"视频生成失败：{node_id}",
                 detail={
                     "node_id": node_id,
                     "job_id": job_id,
-                    "ark_task_id": ark_task_id,
+                    "provider": provider,
+                    "provider_task_id": provider_task_id,
                     "error": str(e)[:500],
                 },
             )

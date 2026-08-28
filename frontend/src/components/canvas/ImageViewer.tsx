@@ -109,6 +109,9 @@ export default function ImageViewer({ images, initialIndex, onClose }: ImageView
   return (
     <div
       ref={overlayRef}
+      role="dialog"
+      aria-modal="true"
+      aria-label={`${current.label} 图片预览`}
       onClick={onOverlayClick}
       style={{
         position: "fixed",
@@ -131,6 +134,8 @@ export default function ImageViewer({ images, initialIndex, onClose }: ImageView
       {/* Close button */}
       <button
         onClick={onClose}
+        aria-label="关闭图片预览"
+        title="关闭图片预览"
         style={{
           position: "absolute",
           top: 16,
@@ -180,6 +185,8 @@ export default function ImageViewer({ images, initialIndex, onClose }: ImageView
             e.stopPropagation();
             setIndex((i) => i - 1);
           }}
+          aria-label="上一张图片"
+          title="上一张图片"
           style={{
             position: "absolute",
             left: 16,
@@ -210,6 +217,8 @@ export default function ImageViewer({ images, initialIndex, onClose }: ImageView
             e.stopPropagation();
             setIndex((i) => i + 1);
           }}
+          aria-label="下一张图片"
+          title="下一张图片"
           style={{
             position: "absolute",
             right: 16,

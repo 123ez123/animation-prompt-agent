@@ -44,6 +44,9 @@ test("background image success is persisted and remains visible after a browser 
   await expect(page.getByRole("textbox", { name: "资产名称" })).toHaveValue("小雨");
   await expect(page.getByRole("button", { name: "重新生成" })).toBeVisible();
   await expect(page.getByAltText("小雨")).toBeVisible();
+  await expect(page.getByRole("button", { name: "查看 小雨 原图" })).toHaveCount(2);
+  await expect(page.getByRole("button", { name: "查看 小雨 的历史版本" })).toBeVisible();
+  await expect(page.getByRole("button", { name: "编辑 小雨 的提示词" })).toBeVisible();
   await expect.poll(() => page.getByAltText("小雨").evaluate((img: HTMLImageElement) => img.naturalWidth)).toBeGreaterThan(0);
   await page.screenshot({ path: "test-results/asset-persisted-before-reload.png", fullPage: true });
 

@@ -5,6 +5,7 @@ import json
 import re
 import httpx
 from pathlib import Path
+from urllib.parse import urlparse
 
 from fastapi import APIRouter, Depends, HTTPException
 from pydantic import BaseModel
@@ -24,6 +25,7 @@ VIDEO_PROMPT_SKILLS_FILE = settings.data_dir / "video_prompt_skills.json"
 VIDEO_PROMPT_SKILL_META_FILE = settings.data_dir / "video_prompt_skill_meta.json"
 ART_DIRECTION_SKILLS_FILE = settings.data_dir / "art_direction_skills.json"
 ASSET_STYLE_SKILLS_FILE = settings.data_dir / "asset_style_skills.json"
+VIDEO_REVERSE_SKILL_FILE = settings.data_dir / "video_reverse_blueprint_skill.md"
 
 
 def _resolve_secret_value(new_value: str, saved_value: str, env_value: str) -> str:
@@ -55,6 +57,26 @@ LIVE_ACTION_VIDEO_PROMPT_SKILL = """# 实拍电影视频提示词 Skill
 _BUILTIN_VIDEO_PROMPT_SKILLS = [
     {"id": "live-action", "name": "实拍电影（基础版）", "description": "强调真实摄影、自然表演、人物肤质和物理可信的实拍质感。", "content": LIVE_ACTION_VIDEO_PROMPT_SKILL, "built_in": True},
 ]
+
+# This analysis rule is deliberately separate from video-generation styles. It
+# is an editable rule source for the Director Blueprint analyzer, not prompt
+# text sent to the final video model.
+VIDEO_REVERSE_BLUEPRINT_SKILL = """# 高保真视频导演蓝图反推 Skill V3.1
+
+目标：把参考视频反推为可替换角色、场景、道具和剧情，但尽量保留导演语法的结构化 Blueprint；不是普通 Video-to-Prompt。
+
+分析顺序：视频元数据 → FFmpeg candidate cut → 候选前后高密度帧验证 → verified transition → Shot Segmentation → 镜内时间序列分析 → 跨帧校验 → Blueprint JSON。
+
+FFmpeg scene detection 只能产生 candidate cut，绝不能直接认定真实切镜。验证类型只能是 hard_cut、foreground_wipe、body_occlusion、whip_pan、white_flash、crash_zoom、crash_pull_back 或 continuous，并记录 timestamp、frameIndex、置信度和理由。
+
+禁止每镜头只分析一张关键帧：必须有全局低密度抽帧、候选切点/高运动区高密度抽帧、镜内时间序列分析。所有事实保留 timestamp 与 frameIndex。
+
+每个 Shot 必须保留：camera、performance、action、blocking、composition、frameGeometry、vfx、events、temporalLocks、confidence。frameGeometry 应包含 roll、主体屏幕位置/占比、裁切许可、主对角线、前景压迫；temporalLocks 应含目标/最短时长和关键事件的开始/结束约束。
+
+events 必须记录 sourceContent、eventFunction、directorFunction、targetContent、nonSubstitutable、timestamp、frameIndex。Source Content 可以改写；Event Function 与 Director Function（例如高速大前景遮挡摄影机形成 wipe）不得丢失。低置信度必须如实标注。
+
+Story Adapter 以 Source Content → Event Function → Director Function → Target Content 适配用户剧情。角色/资产可以换；已选择保留的镜头时间、动作、站位、摄影机、构图、节奏与不可替代事件不能被简单名词替换破坏。
+"""
 
 # 美术定调只保留两套项目级写法；旧项目没有选择或仍指向旧 default 时，回退到机甲少儿三维。
 DEFAULT_ART_DIRECTION_SKILL_ID = "mecha-kids-3d-art-direction"
@@ -400,6 +422,10 @@ class AppSettings(BaseModel):
     ark_api_base: str = "https://ark.cn-beijing.volces.com/api/v3"
     ark_video_model: str = "doubao-seedance-2-0-mini-260615"
     ark_video_price_per_mtok: float = 9.2
+    # RunningHub 国内站视频生成；不得复用 runninghub.ai 图片地址
+    runninghub_cn_video_api_key: str = ""
+    runninghub_cn_video_api_base: str = "https://www.runninghub.cn"
+    runninghub_cn_video_model: str = "seedance-2.0-mini"
     # 资产概念图生成
     asset_gen_style: str = "高端 3D 动画电影资产参考图，PBR 材质，电影级布光，真实三维体积，非二维插画"  # 资产概念图默认视觉风格
     asset_gen_system_prompt: str = ASSET_GEN_SYSTEM_PROMPT_V3
@@ -613,7 +639,7 @@ _skill_cache: str | None = None
 
 def _get_service_status() -> dict:
     """返回各服务配置状态。"""
-    from ..services.ai_clients import llm_client, vision_client, image_gen_client, voice_design_client, ark_video_client
+    from ..services.ai_clients import llm_client, vision_client, image_gen_client, voice_design_client, ark_video_client, runninghub_cn_video_client
     return {
         "llm_ready": llm_client.is_configured,
         "minimax_llm_ready": bool(settings.minimax_api_key),
@@ -623,6 +649,7 @@ def _get_service_status() -> dict:
         "image_ready": image_gen_client.is_configured,
         "voice_ready": voice_design_client.is_configured,
         "ark_video_ready": ark_video_client.is_configured,
+        "runninghub_cn_video_ready": runninghub_cn_video_client.is_configured,
     }
 
 
@@ -659,6 +686,9 @@ def get_settings() -> AppSettings:
         ark_api_base=saved.get("ark_api_base") or settings.ark_api_base,
         ark_video_model=saved.get("ark_video_model") or settings.ark_video_model,
         ark_video_price_per_mtok=float(saved.get("ark_video_price_per_mtok") or settings.ark_video_price_per_mtok),
+        runninghub_cn_video_api_key=_mask_key(saved.get("runninghub_cn_video_api_key", "") or settings.runninghub_cn_video_api_key),
+        runninghub_cn_video_api_base=saved.get("runninghub_cn_video_api_base") or settings.runninghub_cn_video_api_base,
+        runninghub_cn_video_model=saved.get("runninghub_cn_video_model") or settings.runninghub_cn_video_model,
         asset_gen_style=saved.get("asset_gen_style") or "高端 3D 动画电影资产参考图，PBR 材质，电影级布光，真实三维体积，非二维插画",
         asset_gen_system_prompt=_asset_prompt_or_builtin(saved.get("asset_gen_system_prompt", "")),
     )
@@ -702,6 +732,9 @@ async def get_runninghub_models():
 def update_settings(body: AppSettings) -> AppSettings:
     """保存设置。脱敏 Key 保留原值。"""
     saved = _load_from_file()
+    domestic_host = (urlparse(body.runninghub_cn_video_api_base).hostname or "").lower()
+    if domestic_host != "runninghub.cn" and not domestic_host.endswith(".runninghub.cn"):
+        raise HTTPException(400, "RunningHub 国内视频 API 地址必须使用 runninghub.cn 国内域名，不能填写 runninghub.ai")
 
     def resolve(new_val: str, saved_key: str, env_val: str) -> str:
         return _resolve_secret_value(new_val, saved.get(saved_key, ""), env_val)
@@ -735,6 +768,9 @@ def update_settings(body: AppSettings) -> AppSettings:
         "ark_api_base": body.ark_api_base,
         "ark_video_model": body.ark_video_model,
         "ark_video_price_per_mtok": body.ark_video_price_per_mtok,
+        "runninghub_cn_video_api_key": resolve(body.runninghub_cn_video_api_key, "runninghub_cn_video_api_key", settings.runninghub_cn_video_api_key),
+        "runninghub_cn_video_api_base": body.runninghub_cn_video_api_base,
+        "runninghub_cn_video_model": body.runninghub_cn_video_model,
         "asset_gen_style": body.asset_gen_style,
         "asset_gen_system_prompt": body.asset_gen_system_prompt,
     }
@@ -982,6 +1018,32 @@ def update_skill(body: SkillDoc) -> SkillDoc:
     SKILL_FILE.parent.mkdir(parents=True, exist_ok=True)
     SKILL_FILE.write_text(body.content, "utf-8")
     _clear_skill_cache()
+    return SkillDoc(content=body.content)
+
+
+def load_video_reverse_blueprint_skill() -> str:
+    """The editable rule source used only by reference-video analysis."""
+    if VIDEO_REVERSE_SKILL_FILE.exists():
+        try:
+            content = VIDEO_REVERSE_SKILL_FILE.read_text("utf-8")
+            if content.strip():
+                return content
+        except OSError:
+            pass
+    return VIDEO_REVERSE_BLUEPRINT_SKILL
+
+
+@router.get("/video-reverse-blueprint-skill")
+def get_video_reverse_blueprint_skill() -> SkillDoc:
+    return SkillDoc(content=load_video_reverse_blueprint_skill())
+
+
+@router.put("/video-reverse-blueprint-skill")
+def update_video_reverse_blueprint_skill(body: SkillDoc) -> SkillDoc:
+    if not body.content.strip():
+        raise HTTPException(400, "视频反推分析 Skill 不能为空")
+    VIDEO_REVERSE_SKILL_FILE.parent.mkdir(parents=True, exist_ok=True)
+    VIDEO_REVERSE_SKILL_FILE.write_text(body.content, "utf-8")
     return SkillDoc(content=body.content)
 
 

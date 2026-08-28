@@ -33,6 +33,12 @@ def test_canvas_video_jobs_resume_after_returning_to_page() -> None:
     assert "saveCanvasNow(pid, updated, currentEdges, saveTimerRef)" in source
 
 
+def test_saved_freeform_canvas_nodes_render_without_script_segments() -> None:
+    source = read("frontend/src/pages/StoryboardCanvasPage.tsx")
+
+    assert "frames.length === 0 && canvasNodes.length === 0" in source
+
+
 def test_canvas_running_job_id_survives_stale_browser_save() -> None:
     frontend = read("frontend/src/pages/StoryboardCanvasPage.tsx")
     backend = read("backend/app/routers/storyboard.py")

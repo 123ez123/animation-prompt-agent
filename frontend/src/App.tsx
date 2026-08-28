@@ -15,6 +15,7 @@ const PromptGenerationPage = lazy(() => import("./pages/PromptGenerationPage"));
 const ContinuousStoryboardPage = lazy(() => import("./pages/ContinuousStoryboardPage"));
 const StoryboardCanvasPage = lazy(() => import("./pages/StoryboardCanvasPage"));
 const MusicGenerationPage = lazy(() => import("./pages/MusicGenerationPage"));
+const VideoBlueprintPage = lazy(() => import("./pages/VideoBlueprintPage"));
 const SkillEditorPage = lazy(() => import("./pages/SkillEditorPage"));
 const DirectingSkillLibraryPage = lazy(() => import("./pages/DirectingSkillLibraryPage"));
 const UserManagementPage = lazy(() => import("./pages/UserManagementPage"));
@@ -38,6 +39,7 @@ export default function App() {
             <Route path="/projects/:pid/continuous-storyboard" element={<ContinuousStoryboardPage />} />
             <Route path="/projects/:pid/storyboard" element={<StoryboardCanvasPage />} />
             <Route path="/projects/:pid/music" element={<MusicGenerationPage />} />
+            <Route path="/projects/:pid/video-blueprint" element={<VideoBlueprintPage />} />
             <Route path="/skill-editor" element={<SkillEditorPage />} />
             <Route path="/directing-skills" element={<DirectingSkillLibraryPage />} />
             <Route path="/users" element={<UserManagementPage />} />

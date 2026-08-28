@@ -23,6 +23,7 @@ interface VideoNodeData {
   currentVersionId?: string;
   approvedVersionId?: string;
   model?: string;
+  resolution?: string;
   ratio?: string;
   inputOutdated?: boolean;
   inputChangeReasons?: string[];
@@ -73,6 +74,7 @@ function VideoNode({ data, selected, id }: NodeProps) {
     currentVersionId,
     approvedVersionId,
     model = "default",
+    resolution = "480p",
     ratio = "16:9",
     inputOutdated = false,
     inputChangeReasons = [],
@@ -139,12 +141,24 @@ function VideoNode({ data, selected, id }: NodeProps) {
   const videoOperation: GenerationOperation = referenceCounts.video || referenceCounts.audio || referenceCounts.image > 1
     ? "reference_to_video"
     : referenceCounts.image === 1 ? "image_to_video" : "text_to_video";
+  const resolutionOptions = model === "runninghub-cn-minimax-h3"
+    ? [{ value: "2K", label: "2K（模型固定）" }]
+    : model === "runninghub-cn-wan-3.0"
+      ? [{ value: "480p", label: "480p（省钱）" }, { value: "720p", label: "720p" }, { value: "1080p", label: "1080p" }]
+      : model === "runninghub-cn-seedance"
+        ? [{ value: "480p", label: "480p" }, { value: "720p", label: "720p" }, { value: "1080p", label: "1080p（高清）" }]
+      : model === "runninghub-cn-seedance-mini"
+        ? [{ value: "480p", label: "480p（省钱）" }, { value: "720p", label: "720p" }]
+        : [{ value: "480p", label: "480p Mini（省钱）" }];
+  const effectiveResolution = resolutionOptions.some((item) => item.value.toLowerCase() === resolution.toLowerCase())
+    ? resolutionOptions.find((item) => item.value.toLowerCase() === resolution.toLowerCase())!.value
+    : resolutionOptions[0].value;
   const videoCompatibility = useMemo(() => evaluateGenerationSpec({
     modelId: model === "default" ? undefined : model,
     input: { text: editingPrompt ? draftPrompt : savedPrompt, images: referenceCounts.image, videos: referenceCounts.video, audios: referenceCounts.audio },
     operation: videoOperation,
-    parameters: { duration: duration || undefined, resolution: "480p", ratio },
-  }, CANVAS_MODEL_CAPABILITIES), [draftPrompt, duration, editingPrompt, model, ratio, referenceCounts, savedPrompt, videoOperation]);
+    parameters: { duration: duration || undefined, resolution: effectiveResolution, ratio },
+  }, CANVAS_MODEL_CAPABILITIES), [draftPrompt, duration, editingPrompt, effectiveResolution, model, ratio, referenceCounts, savedPrompt, videoOperation]);
   const videoCompatibilityReason = videoCompatibility.reasons.find((reason) => !reason.startsWith("缺少文本输入"));
   const arkCompatibility = useMemo(() => evaluateGenerationSpec({
     modelId: "ark",
@@ -736,9 +750,21 @@ function VideoNode({ data, selected, id }: NodeProps) {
           gap: 6,
         }}
       >
-        <div className="nodrag nowheel" style={{ display: "grid", gridTemplateColumns: "1fr 72px", gap: 6, width: "100%" }}>
-          <select aria-label="视频生成模型" value={model} onChange={(event) => patchNode({ model: event.target.value })} style={{ minWidth: 0, background: "#151121", color: "#c4b5fd", border: "1px solid #3c3150", borderRadius: 5, padding: "3px 5px", fontSize: 9 }}>
-            <option value="default">默认视频模型</option><option value="ark" disabled={!arkCompatibility.compatible} title={arkCompatibility.reasons[0]}>方舟视频</option><option value="runninghub">RunningHub</option>
+        <div className="nodrag nowheel" style={{ display: "grid", gridTemplateColumns: "1fr 1fr", gap: 6, width: "100%" }}>
+          <select aria-label="视频生成模型" value={model} onChange={(event) => {
+            const nextModel = event.target.value;
+            const nextResolution = nextModel === "runninghub-cn-minimax-h3" ? "2K" : "480p";
+            patchNode({ model: nextModel, resolution: nextResolution });
+          }} style={{ gridColumn: "1 / -1", minWidth: 0, background: "#151121", color: "#c4b5fd", border: "1px solid #3c3150", borderRadius: 5, padding: "3px 5px", fontSize: 9 }}>
+            <option value="default">默认视频模型（火山）</option>
+            <option value="ark" disabled={!arkCompatibility.compatible} title={arkCompatibility.reasons[0]}>火山方舟 Seedance</option>
+            <option value="runninghub-cn-seedance-mini">RunningHub 国内 · Seedance 2.0 Mini（省钱）</option>
+            <option value="runninghub-cn-seedance">RunningHub 国内 · Seedance 2.0 标准版</option>
+            <option value="runninghub-cn-minimax-h3">RunningHub 国内 · MiniMax H3</option>
+            <option value="runninghub-cn-wan-3.0">RunningHub 国内 · Wan 3.0</option>
+          </select>
+          <select aria-label="视频生成分辨率" value={effectiveResolution} onChange={(event) => patchNode({ resolution: event.target.value })} style={{ background: "#151121", color: "#c4b5fd", border: "1px solid #3c3150", borderRadius: 5, padding: "3px 5px", fontSize: 9 }}>
+            {resolutionOptions.map((item) => <option key={item.value} value={item.value}>{item.label}</option>)}
           </select>
           <select aria-label="视频生成比例" value={ratio} onChange={(event) => patchNode({ ratio: event.target.value })} style={{ background: "#151121", color: "#c4b5fd", border: "1px solid #3c3150", borderRadius: 5, padding: "3px 5px", fontSize: 9 }}>
             <option>16:9</option><option>9:16</option><option>1:1</option>

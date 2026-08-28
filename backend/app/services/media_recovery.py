@@ -57,9 +57,16 @@ async def reconcile_media_job(job_id: str) -> bool:
                 result = json.loads(job.result or "{}")
             except (TypeError, json.JSONDecodeError):
                 result = {}
-            task_id = str(result.get("ark_task_id") or "")
+            provider = str(payload.get("provider") or job.provider or "ark")
+            task_id = str(
+                result.get("provider_task_id")
+                or result.get("runninghub_task_id")
+                or result.get("ark_task_id")
+                or (job.runninghub_task_id if provider == "runninghub_cn" else "")
+                or ""
+            )
             if not task_id or not payload.get("content"):
-                mark_unknown(job, "服务重启时缺少方舟任务 ID 或不可变请求快照；未重新提交")
+                mark_unknown(job, "服务重启时缺少视频供应商任务 ID 或不可变请求快照；未重新提交")
                 db.commit()
                 return False
             from ..routers.storyboard import _render_video
@@ -72,6 +79,7 @@ async def reconcile_media_job(job_id: str) -> bool:
                 reference_manifest=dict(payload.get("reference_manifest") or {}),
                 fallback_content=payload.get("fallback_content"), fallback_reference_stats=payload.get("fallback_reference_stats"),
                 existing_task_id=task_id,
+                provider=provider,
             )
             return True
         if job.kind == "asset_image_generate":

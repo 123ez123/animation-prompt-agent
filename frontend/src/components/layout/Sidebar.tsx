@@ -26,6 +26,7 @@ import {
   TeamOutlined,
   SafetyCertificateOutlined,
   LogoutOutlined,
+  VideoCameraOutlined,
 } from "@ant-design/icons";
 import { useQuery } from "@tanstack/react-query";
 import { listOperationLogs, listProjects, listJobs, cancelJob, reconcileJob, allowJobResubmit, getMe, logout, OperationLogItem, JobItem } from "../../api/client";
@@ -57,6 +58,7 @@ const KIND_LABELS: Record<string, string> = {
   continuous_storyboard_render_group: "连续分镜组生成",
   continuous_storyboard_render_panel: "连续分镜单格生成",
   continuous_storyboard_batch: "连续分镜批量生成",
+  video_blueprint_analyze: "视频反推分析",
 };
 
 const kindLabel = (kind: string) => KIND_LABELS[kind] || kind;
@@ -72,6 +74,7 @@ const jobResultPath = (job: JobItem): string | null => {
   if (job.kind.startsWith("continuous_storyboard")) return `${base}/continuous-storyboard`;
   if (job.kind === "render_storyboard" || job.kind === "render_video") return `${base}/storyboard`;
   if (job.kind.startsWith("music_")) return `${base}/music`;
+  if (job.kind === "video_blueprint_analyze") return `${base}/video-blueprint`;
   return null;
 };
 const STATUS_LABELS: Record<string, string> = {
@@ -288,6 +291,12 @@ export default function Sidebar({ collapsed, setCollapsed }: SidebarProps) {
         icon: <CustomerServiceOutlined style={{ color: currentPage === "music" ? undefined : "#c084fc" }} />,
         label: <span className="workflow-nav-label"><b>09</b>AI 音乐</span>,
         onClick: () => navigate(`/projects/${pid}/music`),
+      },
+      {
+        key: "video-blueprint",
+        icon: <VideoCameraOutlined style={{ color: currentPage === "video-blueprint" ? undefined : "#38bdf8" }} />,
+        label: <span className="workflow-nav-label"><b>10</b>视频反推</span>,
+        onClick: () => navigate(`/projects/${pid}/video-blueprint`),
       },
     );
   }

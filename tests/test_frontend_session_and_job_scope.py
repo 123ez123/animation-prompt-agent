@@ -48,7 +48,7 @@ def test_director_page_opens_the_assistant_for_segment_statements_only() -> None
     store = read("frontend/src/store/projectStore.ts")
 
     assert "AI 帮我写分段阐述" in page
-    assert "确认并开始写分段阐述" in page
+    assert "确认总阐述并打开导演助手" in page
     assert "AI 初稿 · 待确认" in page
     assert "confirmDirectorOverview" in page
     assert "openDirectingAssistant" in page

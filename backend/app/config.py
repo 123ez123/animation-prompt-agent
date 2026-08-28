@@ -102,6 +102,11 @@ class Settings:
     # 视频计费单价（元/百万 tokens，输入不含视频）。刊例价 23.00，限时 4 折 9.2。
     ark_video_price_per_mtok: float = float(_env("ARK_VIDEO_PRICE_PER_MTOK", "9.2"))
 
+    # ── RunningHub 国内站视频生成（与 runninghub.ai 图片通道完全独立）──
+    runninghub_cn_video_api_key: str = _env("RUNNINGHUB_CN_VIDEO_API_KEY", "")
+    runninghub_cn_video_api_base: str = _env("RUNNINGHUB_CN_VIDEO_API_BASE", "https://www.runninghub.cn")
+    runninghub_cn_video_model: str = _env("RUNNINGHUB_CN_VIDEO_MODEL", "seedance-2.0-mini")
+
     # ── 存储后端 ──
     storage_backend: str = _env("STORAGE_BACKEND", "local")   # "local" | "cos"
     # 腾讯云 COS 配置（仅 storage_backend=cos 时生效）
@@ -133,6 +138,7 @@ _field_names = [
     "minimax_llm_api_base", "minimax_llm_model",
     "prompt_detail_mode",
     "ark_api_key", "ark_api_base", "ark_video_model", "ark_video_price_per_mtok",
+    "runninghub_cn_video_api_key", "runninghub_cn_video_api_base", "runninghub_cn_video_model",
     "storage_backend", "cos_secret_id", "cos_secret_key", "cos_bucket", "cos_region",
 ]
 for _k in _field_names:

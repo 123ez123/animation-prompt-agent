@@ -54,6 +54,7 @@ export default function ExpandableTextArea({
           size="small"
           type="text"
           icon={<ArrowsAltOutlined />}
+          aria-label={expandTitle}
           title={expandTitle}
           onClick={() => {
             setDraft(String(value ?? ""));

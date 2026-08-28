@@ -10,6 +10,7 @@ import re
 import time
 from pathlib import Path
 from typing import Any, Callable
+from urllib.parse import urlparse
 
 import httpx
 from openai import AsyncOpenAI
@@ -327,6 +328,8 @@ class VisionClient:
         image_urls: list[str],
         prompt: str = "请详细描述这些图片的内容。",
         model: str | None = None,
+        response_format: dict[str, Any] | None = None,
+        max_tokens: int | None = None,
     ) -> str:
         """分析多张图片。如果 Kimi Vision 未配置，返回空字符串。"""
         if not self.is_configured:
@@ -339,11 +342,14 @@ class VisionClient:
             content.append({"type": "image_url", "image_url": {"url": url}})
         content.append({"type": "text", "text": prompt})
 
-        response = await client.chat.completions.create(
-            model=model or self._default_model(),
-            messages=[{"role": "user", "content": content}],
-            max_tokens=2048,
-        )
+        kwargs: dict[str, Any] = {
+            "model": model or self._default_model(),
+            "messages": [{"role": "user", "content": content}],
+            "max_tokens": max_tokens or (8192 if response_format else 2048),
+        }
+        if response_format:
+            kwargs["response_format"] = response_format
+        response = await client.chat.completions.create(**kwargs)
         return response.choices[0].message.content or ""
 
 
@@ -683,6 +689,221 @@ class MiniMaxVoiceDesignClient:
         return ".mp3"
 
 
+class RunningHubCNVideoClient:
+    """RunningHub 国内站标准视频模型客户端。
+
+    该客户端只读取 ``RUNNINGHUB_CN_VIDEO_*``，不会复用海外图片通道的
+    ``IMAGE_API_*``，从配置层保证国内、海外链路互不串线。
+    """
+
+    MODEL_ENDPOINTS = {
+        "seedance-2.0-mini": "rhart-video/sparkvideo-2.0-mini/multimodal-video",
+        "seedance-2.0": "rhart-video/sparkvideo-2.0/multimodal-video",
+        "minimax-h3": "minimax/hailuo-h3/multimodal-to-video",
+        "wan-3.0": "alibaba/wan-3.0/reference-to-video",
+    }
+    MODEL_ALIASES = {
+        "runninghub": "seedance-2.0-mini",
+        "runninghub_cn": "seedance-2.0-mini",
+        "runninghub-cn": "seedance-2.0-mini",
+        "runninghub-cn-seedance-mini": "seedance-2.0-mini",
+        "runninghub-cn-seedance": "seedance-2.0",
+        "runninghub-cn-minimax-h3": "minimax-h3",
+        "runninghub-cn-wan-3.0": "wan-3.0",
+    }
+    _upload_semaphore = asyncio.Semaphore(3)
+
+    @property
+    def is_configured(self) -> bool:
+        hostname = (urlparse(self.base_url).hostname or "").lower()
+        return bool(getattr(settings, "runninghub_cn_video_api_key", "")) and (hostname == "runninghub.cn" or hostname.endswith(".runninghub.cn"))
+
+    @property
+    def api_key(self) -> str:
+        return getattr(settings, "runninghub_cn_video_api_key", "")
+
+    @property
+    def base_url(self) -> str:
+        return (getattr(settings, "runninghub_cn_video_api_base", "") or "https://www.runninghub.cn").rstrip("/")
+
+    @property
+    def default_model(self) -> str:
+        return self.canonical_model(getattr(settings, "runninghub_cn_video_model", "") or "seedance-2.0-mini")
+
+    @classmethod
+    def canonical_model(cls, model: str | None) -> str:
+        value = str(model or "").strip().lower()
+        value = cls.MODEL_ALIASES.get(value, value)
+        if value not in cls.MODEL_ENDPOINTS:
+            raise ValueError(f"不支持的 RunningHub 国内视频模型：{model}")
+        return value
+
+    def _headers(self, *, json_content: bool = True) -> dict[str, str]:
+        headers = {"Authorization": f"Bearer {self.api_key}"}
+        if json_content:
+            headers["Content-Type"] = "application/json"
+        return headers
+
+    @staticmethod
+    def _decode_data_uri(uri: str) -> tuple[bytes, str, str]:
+        try:
+            header, encoded = uri.split(",", 1)
+            mime = header[5:].split(";", 1)[0] or "application/octet-stream"
+            suffix = {
+                "image/png": ".png", "image/jpeg": ".jpg", "image/webp": ".webp",
+                "audio/mpeg": ".mp3", "audio/wav": ".wav", "audio/mp4": ".m4a",
+                "video/mp4": ".mp4", "video/quicktime": ".mov", "video/webm": ".webm",
+            }.get(mime, ".bin")
+            return base64.b64decode(encoded), mime, suffix
+        except Exception as exc:
+            raise ValueError("RunningHub 国内视频参考素材不是有效的 data URI") from exc
+
+    async def upload_data_uri(self, uri: str, index: int) -> str:
+        raw, mime, suffix = self._decode_data_uri(uri)
+        return await self.upload_bytes(raw, f"video_ref_{index}{suffix}", mime)
+
+    async def upload_bytes(self, raw: bytes, filename: str, mime: str) -> str:
+        url = f"{self.base_url}/openapi/v2/media/upload/binary"
+        async with self._upload_semaphore:
+            async with httpx.AsyncClient(timeout=httpx.Timeout(connect=15, read=120, write=120, pool=15)) as client:
+                response = await _guard_network(
+                    "上传素材到 RunningHub 国内站",
+                    client.post(url, headers=self._headers(json_content=False), files={"file": (filename, raw, mime)}),
+                )
+        if response.status_code >= 400:
+            raise RuntimeError(f"RunningHub 国内站素材上传返回 {response.status_code}: {response.text[:500]}")
+        data = response.json()
+        payload = data.get("data") if isinstance(data.get("data"), dict) else {}
+        remote_url = payload.get("download_url") or payload.get("downloadUrl") or payload.get("url")
+        if not remote_url:
+            raise RuntimeError(f"RunningHub 国内站素材上传响应缺少 URL: {json.dumps(data, ensure_ascii=False)[:500]}")
+        return str(remote_url)
+
+    async def _content_inputs(self, content: list[dict[str, Any]]) -> tuple[str, list[str], list[str], list[str]]:
+        prompt = ""
+        buckets: dict[str, list[str]] = {"image": [], "video": [], "audio": []}
+        pending: list[tuple[str, str, int, str]] = []
+        for item in content:
+            kind = str(item.get("type") or "")
+            if kind == "text":
+                prompt = str(item.get("text") or prompt)
+                continue
+            media_kind = "image" if kind == "image_url" else "video" if kind == "video_url" else "audio" if kind == "audio_url" else ""
+            if not media_kind:
+                continue
+            source = item.get(f"{media_kind}_url")
+            source_url = str(source.get("url") or "") if isinstance(source, dict) else str(source or "")
+            source_path = str(source.get("path") or "") if isinstance(source, dict) else ""
+            if source_url.startswith("data:"):
+                pending.append((media_kind, source_url, len(pending) + 1, "data"))
+            elif source_url.startswith(("http://", "https://")):
+                buckets[media_kind].append(source_url)
+            elif source_path:
+                pending.append((media_kind, source_path, len(pending) + 1, "path"))
+        if pending:
+            async def upload(item: tuple[str, str, int, str]) -> str:
+                _kind, value, index, source_type = item
+                if source_type == "data":
+                    return await self.upload_data_uri(value, index)
+                path = Path(value)
+                mime = {".mp4": "video/mp4", ".mov": "video/quicktime", ".webm": "video/webm", ".mkv": "video/x-matroska"}.get(path.suffix.lower(), "application/octet-stream")
+                return await self.upload_bytes(path.read_bytes(), path.name, mime)
+            uploaded = await asyncio.gather(*(upload(item) for item in pending))
+            for (kind, _value, _index, _source_type), remote_url in zip(pending, uploaded):
+                buckets[kind].append(remote_url)
+        return prompt, buckets["image"], buckets["video"], buckets["audio"]
+
+    async def create_video_task(
+        self, *, content: list[dict[str, Any]], model: str | None, resolution: str,
+        ratio: str, duration: int, generate_audio: bool = True,
+    ) -> dict[str, Any]:
+        if not self.is_configured:
+            raise RuntimeError("RunningHub 国内站视频 API Key 未配置，请先到设置 → 视频生成中配置")
+        model_id = self.canonical_model(model or self.default_model)
+        prompt, image_urls, video_urls, audio_urls = await self._content_inputs(content)
+        payload = self.build_payload(
+            model_id, prompt, image_urls, video_urls, audio_urls,
+            resolution=resolution, ratio=ratio, duration=duration, generate_audio=generate_audio,
+        )
+        endpoint = self.MODEL_ENDPOINTS[model_id]
+        async with httpx.AsyncClient(timeout=httpx.Timeout(120.0, connect=15.0)) as client:
+            response = await _guard_network(
+                "提交视频任务到 RunningHub 国内站",
+                client.post(f"{self.base_url}/openapi/v2/{endpoint}", headers=self._headers(), json=payload),
+            )
+        if response.status_code >= 400:
+            raise RuntimeError(f"RunningHub 国内站创建视频任务返回 {response.status_code}: {response.text[:500]}")
+        data = response.json()
+        task_id = data.get("taskId") or (data.get("data") or {}).get("taskId")
+        if not task_id:
+            raise RuntimeError(f"RunningHub 国内站未返回 taskId: {json.dumps(data, ensure_ascii=False)[:500]}")
+        return {"task_id": str(task_id), "raw": data, "payload": payload, "model": model_id}
+
+    @classmethod
+    def build_payload(
+        cls, model_id: str, prompt: str, image_urls: list[str], video_urls: list[str],
+        audio_urls: list[str], *, resolution: str, ratio: str, duration: int,
+        generate_audio: bool,
+    ) -> dict[str, Any]:
+        """把平台统一参数转换为三个官方端点各自的请求 Schema。"""
+        model_id = cls.canonical_model(model_id)
+        duration_text = str(duration)
+        if model_id in {"seedance-2.0-mini", "seedance-2.0"}:
+            requested_resolution = str(resolution or "480p").lower()
+            supported_resolutions = {"480p", "720p", "1080p"} if model_id == "seedance-2.0" else {"480p", "720p"}
+            applied_resolution = requested_resolution if requested_resolution in supported_resolutions else "480p"
+            payload: dict[str, Any] = {
+                "prompt": prompt, "resolution": applied_resolution, "duration": duration_text,
+                "imageUrls": image_urls[:9], "videoUrls": video_urls[:3], "audioUrls": audio_urls[:3],
+                "generateAudio": bool(generate_audio), "ratio": ratio or "adaptive",
+                "realPersonMode": False, "conversionSlots": ["all"], "returnLastFrame": False, "seed": -1,
+            }
+        elif model_id == "minimax-h3":
+            payload = {
+                "prompt": prompt, "imageUrls": image_urls[:9], "videoUrls": video_urls[:3],
+                "audioUrls": audio_urls[:3], "resolution": "2K", "duration": duration_text,
+                "ratio": ratio or "adaptive", "aigc_watermark": True,
+            }
+        else:
+            if not (image_urls or video_urls or audio_urls):
+                raise ValueError("Wan 3.0 参考生视频至少需要一项图片、视频或音频参考素材")
+            requested_resolution = str(resolution or "480p").upper()
+            applied_resolution = requested_resolution if requested_resolution in {"480P", "720P", "1080P"} else "480P"
+            payload = {
+                "prompt": prompt, "imageUrls": image_urls[:10], "videoUrls": video_urls[:5],
+                "audioUrls": audio_urls[:5], "resolution": applied_resolution, "aspectRatio": ratio or "adaptive",
+                "duration": duration_text, "audio": bool(generate_audio),
+            }
+        return payload
+
+    async def get_video_task(self, task_id: str) -> dict[str, Any]:
+        async with httpx.AsyncClient(timeout=httpx.Timeout(30.0, connect=10.0)) as client:
+            response = await _guard_network(
+                "查询 RunningHub 国内站视频任务",
+                client.post(f"{self.base_url}/openapi/v2/query", headers=self._headers(), json={"taskId": task_id}),
+            )
+        if response.status_code >= 400:
+            raise RuntimeError(f"RunningHub 国内站查询视频任务返回 {response.status_code}: {response.text[:500]}")
+        return response.json()
+
+    @staticmethod
+    def task_status(data: dict[str, Any]) -> str:
+        return str(data.get("status") or (data.get("data") or {}).get("status") or "").lower()
+
+    @staticmethod
+    def extract_video_url(data: dict[str, Any]) -> str:
+        for result in data.get("results") or (data.get("data") or {}).get("results") or []:
+            if isinstance(result, dict) and isinstance(result.get("url"), str) and result["url"]:
+                if str(result.get("outputType") or "").lower() == "video" or re.search(r"\.(mp4|mov|webm)(\?|$)", result["url"], re.I):
+                    return result["url"]
+        return ""
+
+    @staticmethod
+    def extract_usage(data: dict[str, Any]) -> dict[str, Any]:
+        usage = data.get("usage") or (data.get("data") or {}).get("usage")
+        return usage if isinstance(usage, dict) else {}
+
+
 class ArkVideoClient:
     """火山方舟 Seedance 视频生成客户端。
 
@@ -815,3 +1036,4 @@ vision_client = VisionClient()
 image_gen_client = ImageGenClient()
 voice_design_client = MiniMaxVoiceDesignClient()
 ark_video_client = ArkVideoClient()
+runninghub_cn_video_client = RunningHubCNVideoClient()

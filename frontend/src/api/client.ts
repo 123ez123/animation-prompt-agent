@@ -374,18 +374,36 @@ export const batchRenderStoryboard = (
 ) =>
   api.post(`/projects/${pid}/storyboard/batch-render`, { segments }).then((r) => r.data);
 
+export interface RenderVideoOptions {
+  model?: string;
+  duration?: number;
+  resolution?: string;
+  ratio?: string;
+  segment_id?: string;
+  active_asset_ids?: string[];
+}
+
+export const buildVideoRenderRequest = (
+  nodeId: string,
+  prompt: string,
+  referenceMedia: RenderReference[] = [],
+  options: RenderVideoOptions = {},
+) => ({
+  node_id: nodeId,
+  prompt,
+  reference_media: referenceMedia,
+  ...options,
+});
+
 export const renderVideo = (
   pid: string,
   nodeId: string,
   prompt: string,
   referenceMedia?: RenderReference[],
-  options?: { model?: string; duration?: number; resolution?: string; ratio?: string; segment_id?: string; active_asset_ids?: string[] }
+  options?: RenderVideoOptions,
 ) =>
   api.post(`/projects/${pid}/storyboard/video-render`, {
-    node_id: nodeId,
-    prompt,
-    reference_media: referenceMedia || [],
-    ...options,
+    ...buildVideoRenderRequest(nodeId, prompt, referenceMedia || [], options || {}),
     client_request_id: clientRequestId(),
   }).then((r) => r.data);
 
@@ -483,6 +501,14 @@ export const uploadCanvasImage = (pid: string, file: File) => {
   return api.post(`/projects/${pid}/upload-image`, fd).then((r) => r.data);
 };
 
+// ── 参考视频导演蓝图 ──
+export const getVideoBlueprint = (pid: string) => api.get(`/projects/${pid}/video-blueprint`).then((r) => r.data as Promise<{ data: any; version: number }>);
+export const uploadVideoBlueprintReference = (pid: string, file: File) => { const fd = new FormData(); fd.append("file", file); return api.post(`/projects/${pid}/video-blueprint/upload`, fd).then((r) => r.data); };
+export const analyzeVideoBlueprint = (pid: string) => api.post(`/projects/${pid}/video-blueprint/analyze`).then((r) => r.data as Promise<{ job_id: string }>);
+export const selectVideoBlueprintReference = (pid: string, referenceId: string) => api.post(`/projects/${pid}/video-blueprint/select/${encodeURIComponent(referenceId)}`).then((r) => r.data);
+export const deleteVideoBlueprintReference = (pid: string, referenceId: string) => api.delete(`/projects/${pid}/video-blueprint/references/${encodeURIComponent(referenceId)}`).then((r) => r.data);
+export const compileVideoBlueprintPrompt = (pid: string, body: { story_text: string; selected_transfer_types: string[]; asset_bindings: Record<string, string>; target_model?: string }) => api.post(`/projects/${pid}/video-blueprint/compile`, body).then((r) => r.data as Promise<{ prompt: string; version: number }>);
+
 // ── 设置 ──
 export interface AppSettings {
   llm_api_key: string;
@@ -513,6 +539,9 @@ export interface AppSettings {
   ark_api_base: string;
   ark_video_model: string;
   ark_video_price_per_mtok: number;
+  runninghub_cn_video_api_key: string;
+  runninghub_cn_video_api_base: string;
+  runninghub_cn_video_model: string;
   asset_gen_style: string;
   asset_gen_system_prompt: string;
 }
@@ -530,6 +559,10 @@ export const getSkill = () =>
   api.get("/settings/skill").then((r) => r.data);
 export const updateSkill = (content: string) =>
   api.put("/settings/skill", { content }).then((r) => r.data);
+export const getVideoReverseBlueprintSkill = () =>
+  api.get("/settings/video-reverse-blueprint-skill").then((r) => r.data as Promise<{ content: string }>);
+export const updateVideoReverseBlueprintSkill = (content: string) =>
+  api.put("/settings/video-reverse-blueprint-skill", { content }).then((r) => r.data as Promise<{ content: string }>);
 export interface VideoPromptSkill {
   id: string;
   name: string;
@@ -594,6 +627,7 @@ export const getServiceStatus = () =>
     image_ready: boolean;
     voice_ready: boolean;
     ark_video_ready: boolean;
+    runninghub_cn_video_ready: boolean;
   }>);
 
 // ── Agent 对话 ──

@@ -80,6 +80,8 @@ python run.py
 
 角色标准身高会按项目级硬约束贯穿视频提示词、连续宫格、无限画布构图和视频生成。系统同时使用米制高度、角色身体落点以及输入图片中真实可见的场景参照物约束比例；详细规则见 [角色体量参照工作流](docs/character-scale-workflow.md)。
 
+视频节点除火山方舟外，还可选择 RunningHub 国内站的 Seedance 2.0、MiniMax H3 和 Wan 3.0；独立配置与使用说明见 [RunningHub 国内视频模型接入](docs/RUNNINGHUB_CN_VIDEO.md)。
+
 ## 项目结构
 
 ```

@@ -1103,6 +1103,9 @@ export default function AssetManagementPage() {
                 <img
                   src={canvasPreviewUrl(resolveUrl(asset.path, pid!), 512)}
                   alt={asset.name}
+                  role="button"
+                  tabIndex={0}
+                  aria-label={`查看 ${asset.name} 原图`}
                   style={{
                     width: "100%",
                     maxHeight: 150,
@@ -1113,6 +1116,12 @@ export default function AssetManagementPage() {
                     cursor: "pointer",
                   }}
                   onClick={(e) => { e.stopPropagation(); openImagePreview(asset); }}
+                  onKeyDown={(e) => {
+                    if (e.key !== "Enter" && e.key !== " ") return;
+                    e.preventDefault();
+                    e.stopPropagation();
+                    openImagePreview(asset);
+                  }}
                   onMouseEnter={(e) => { e.currentTarget.style.transform = "scale(1.03)"; }}
                   onMouseLeave={(e) => { e.currentTarget.style.transform = "scale(1)"; }}
                   onError={(e) => {
@@ -1147,6 +1156,7 @@ export default function AssetManagementPage() {
                       size="small"
                       type="text"
                       icon={<HistoryOutlined />}
+                      aria-label={`查看 ${asset.name} 的历史版本`}
                       onClick={(e) => { e.stopPropagation(); openVersionManager(asset); }}
                       style={{
                         width: 28, height: 28, borderRadius: 6,
@@ -1160,6 +1170,7 @@ export default function AssetManagementPage() {
                       size="small"
                       type="text"
                       icon={<EditOutlined />}
+                      aria-label={`编辑 ${asset.name} 的提示词`}
                       onClick={(e) => { e.stopPropagation(); openEditor(asset); }}
                       style={{
                         width: 28, height: 28, borderRadius: 6,
@@ -1173,6 +1184,7 @@ export default function AssetManagementPage() {
                       size="small"
                       type="text"
                       icon={<FullscreenOutlined />}
+                      aria-label={`查看 ${asset.name} 原图`}
                       onClick={(e) => { e.stopPropagation(); openImagePreview(asset); }}
                       style={{
                         width: 28, height: 28, borderRadius: 6,

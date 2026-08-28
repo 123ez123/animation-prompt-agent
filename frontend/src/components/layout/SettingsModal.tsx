@@ -21,6 +21,7 @@ import DirectingSkillManager from "../settings/DirectingSkillManager";
 import VideoPromptSkillManager from "../settings/VideoPromptSkillManager";
 import ArtDirectionSkillManager from "../settings/ArtDirectionSkillManager";
 import AssetStyleSkillManager from "../settings/AssetStyleSkillManager";
+import VideoReverseSkillManager from "../settings/VideoReverseSkillManager";
 
 const { Text } = Typography;
 
@@ -94,6 +95,7 @@ export default function SettingsModal({ open, onClose, initialTab = "basic", pag
     image_ready: boolean;
     voice_ready: boolean;
     ark_video_ready: boolean;
+    runninghub_cn_video_ready: boolean;
   } | null>(null);
   const [runningHubModels, setRunningHubModels] = useState<string[]>(["google/gemini-3.7-flash"]);
   const [runningHubModelsLoading, setRunningHubModelsLoading] = useState(false);
@@ -112,7 +114,11 @@ export default function SettingsModal({ open, onClose, initialTab = "basic", pag
       setActiveTab(initialTab);
       setFetching(true);
       Promise.all([
-        getSettings().then((s) => form.setFieldsValue(s)),
+        getSettings().then((s) => form.setFieldsValue({
+          ...s,
+          runninghub_cn_video_api_base: s.runninghub_cn_video_api_base || "https://www.runninghub.cn",
+          runninghub_cn_video_model: s.runninghub_cn_video_model || "seedance-2.0-mini",
+        })),
         getServiceStatus().then(setStatus).catch(() => {}),
         getRunningHubModels().then((result) => {
           if (result.models?.length) setRunningHubModels(result.models);
@@ -438,6 +444,7 @@ export default function SettingsModal({ open, onClose, initialTab = "basic", pag
   );
 
   const videoPanel = (
+    <div>
     <div style={PANEL_STYLE}>
       {sectionTitle(
         <VideoCameraOutlined />,
@@ -459,6 +466,30 @@ export default function SettingsModal({ open, onClose, initialTab = "basic", pag
       >
         <Input type="number" step="0.1" min="0" placeholder="9.2" />
       </Form.Item>
+    </div>
+    <div style={PANEL_STYLE}>
+      {sectionTitle(
+        <VideoCameraOutlined />,
+        "RunningHub 国内站（视频生成）",
+        status && statusBadge(status.runninghub_cn_video_ready, "可选"),
+        "独立使用 runninghub.cn 国内线路，不会修改或复用当前 runninghub.ai 图片配置。",
+      )}
+      {apiKeyField("runninghub_cn_video_api_key", "国内站 API Key", "输入 RunningHub 国内站 Enterprise-Shared API Key...")}
+      <Form.Item label="国内 API 地址" name="runninghub_cn_video_api_base" extra="应保持为 https://www.runninghub.cn；国内视频请求不会经过 runninghub.ai。">
+        <Input readOnly placeholder="https://www.runninghub.cn" addonAfter="固定国内线路" />
+      </Form.Item>
+      <Form.Item label="默认国内视频模型" name="runninghub_cn_video_model">
+        <Select options={[
+          { value: "seedance-2.0-mini", label: "Seedance 2.0 Mini（默认省钱）" },
+          { value: "seedance-2.0", label: "Seedance 2.0 标准版（高质量）" },
+          { value: "minimax-h3", label: "MiniMax H3 / Hailuo-03（多模态）" },
+          { value: "wan-3.0", label: "Wan 3.0（参考生视频）" },
+        ]} />
+      </Form.Item>
+      <div style={{ fontSize: 11, color: "#94a3b8", lineHeight: 1.7 }}>
+        这里只设置国内站默认模型；每次生成时的具体模型请在：<b style={{ color: "#c4b5fd" }}>无限画布 → 选中视频节点 → 节点底部的视频生成模型</b> 中切换。
+      </div>
+    </div>
     </div>
   );
 
@@ -520,6 +551,7 @@ export default function SettingsModal({ open, onClose, initialTab = "basic", pag
       <AssetStyleSkillManager compact />
     </div>
   );
+  const videoReverseSkillPanel = (<VideoReverseSkillManager />);
 
   const settingsContent = fetching ? (
     <div style={{ textAlign: "center", padding: 56 }}><Spin /></div>
@@ -537,6 +569,7 @@ export default function SettingsModal({ open, onClose, initialTab = "basic", pag
           { key: "video", label: "视频生成", children: <div className="settings-tab-content">{videoPanel}</div> },
           { key: "prompt", label: "提示词系统", children: <div className="settings-tab-content">{promptPanel}</div> },
           { key: "video-prompt-skill", label: "视频 Skill", children: <div className="settings-tab-content">{videoPromptSkillPanel}</div> },
+          { key: "video-reverse-skill", label: "视频反推 Skill", children: <div className="settings-tab-content">{videoReverseSkillPanel}</div> },
           { key: "art-direction-skill", label: "美术指导 Skill", children: <div className="settings-tab-content">{artDirectionSkillPanel}</div> },
           { key: "asset-style-skill", label: "资产风格 Skill", children: <div className="settings-tab-content">{assetStyleSkillPanel}</div> },
           { key: "directing-skill", label: "导演 Skill", children: <div className="settings-tab-content">{directingSkillPanel}</div> },

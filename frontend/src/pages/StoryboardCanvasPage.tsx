@@ -354,6 +354,9 @@ function dagreLayout(
         videoUrl: "",
         videoPosterUrl: "",
         status: "none",
+        model: "runninghub-cn-seedance-mini",
+        resolution: "480p",
+        ratio: "16:9",
       },
     });
 
@@ -419,7 +422,7 @@ function serializeCanvasPayload(nodes: Node[], edges: Edge[], viewport?: CanvasV
             segmentId: n.data?.segmentId, scene: n.data?.scene, duration: n.data?.duration,
             prompt: n.data?.prompt, promptDocument: n.data?.promptDocument, videoUrl: n.data?.videoUrl, videoPosterUrl: n.data?.videoPosterUrl, status: n.data?.status,
             renderJobId: n.data?.renderJobId, arkTaskId: n.data?.arkTaskId,
-            generationError: n.data?.generationError, model: n.data?.model, ratio: n.data?.ratio,
+            generationError: n.data?.generationError, model: n.data?.model, resolution: n.data?.resolution, ratio: n.data?.ratio,
             startFrameNodeId: n.data?.startFrameNodeId, videoOperation: n.data?.videoOperation,
             versions: n.data?.versions, currentVersionId: n.data?.currentVersionId,
             approvedVersionId: n.data?.approvedVersionId,
@@ -3640,6 +3643,7 @@ export default function StoryboardCanvasPage() {
                 inputOutdated: n.data?.inputOutdated,
                 inputChangeReasons: n.data?.inputChangeReasons,
                 model: n.data?.model,
+                resolution: n.data?.resolution,
                 ratio: n.data?.ratio,
                 startFrameNodeId: n.data?.startFrameNodeId,
                 videoOperation: n.data?.videoOperation,
@@ -3691,6 +3695,7 @@ export default function StoryboardCanvasPage() {
               })),
               name: n.data?.name,
               model: n.data?.model,
+              resolution: n.data?.resolution,
               ratio: n.data?.ratio,
               mediaUsage: n.data?.mediaUsage,
               generationError: n.data?.generationError,
@@ -4280,11 +4285,12 @@ export default function StoryboardCanvasPage() {
         ? "reference_to_video"
         : videoCounts.image === 1 ? "image_to_video" : "text_to_video";
       const selectedVideoModel = String((sourceNode?.data as any)?.model || "") || undefined;
+      const selectedVideoResolution = String((sourceNode?.data as any)?.resolution || "480p");
       const videoCompatibility = evaluateGenerationSpec({
         modelId: selectedVideoModel === "default" ? undefined : selectedVideoModel,
         input: { text: finalPrompt, images: videoCounts.image, videos: videoCounts.video, audios: videoCounts.audio },
         operation: videoOperation,
-        parameters: { duration, resolution: "480p", ratio: String((sourceNode?.data as any)?.ratio || "16:9") },
+        parameters: { duration, resolution: selectedVideoResolution, ratio: String((sourceNode?.data as any)?.ratio || "16:9") },
       }, CANVAS_MODEL_CAPABILITIES);
       if (!videoCompatibility.compatible) {
         message.error(videoCompatibility.reasons[0]);
@@ -4360,7 +4366,7 @@ export default function StoryboardCanvasPage() {
           {
             model: selectedVideoModel,
             duration,
-            resolution: "480p",
+            resolution: selectedVideoResolution,
             ratio: String((sourceNode?.data as any)?.ratio || "16:9"),
             segment_id: segmentId,
             active_asset_ids: promptDocument?.references.map((reference) => reference.assetId).filter((value): value is string => Boolean(value)),
@@ -4409,11 +4415,11 @@ export default function StoryboardCanvasPage() {
                         thumbnailUrl,
                               prompt: finalPrompt,
                               jobId,
-                              provider: "volcengine",
+                              provider: String(result.provider || (selectedVideoModel?.startsWith("runninghub-cn") ? "runninghub_cn" : "volcengine")),
                               createdAt: Math.floor(Date.now() / 1000),
                               status: "ready",
                               duration,
-                              resolution: "480p",
+                              resolution: String(result.resolution || selectedVideoResolution),
                               usage,
                               estimatedCost: cost,
                             },
@@ -4709,12 +4715,13 @@ export default function StoryboardCanvasPage() {
             ? "reference_to_video"
             : counts.image === 1 ? "image_to_video" : "text_to_video";
           const selectedModel = String(item.data.model || "") || undefined;
+          const selectedResolution = String(item.data.resolution || "480p");
           const ratio = String(item.data.ratio || "16:9");
           const compatibility = evaluateGenerationSpec({
             modelId: selectedModel === "default" ? undefined : selectedModel,
             input: { text: finalPrompt, images: counts.image, videos: counts.video, audios: counts.audio },
             operation,
-            parameters: { duration, resolution: "480p", ratio },
+            parameters: { duration, resolution: selectedResolution, ratio },
           }, CANVAS_MODEL_CAPABILITIES);
           if (!compatibility.compatible) throw new Error(`${item.node.id}：${compatibility.reasons[0]}`);
           const res = await renderVideo(
@@ -4728,9 +4735,9 @@ export default function StoryboardCanvasPage() {
               media_type: mediaItem.mediaType,
               asset_id: mediaItem.assetId,
             })),
-            { model: selectedModel, duration, resolution: "480p", ratio, segment_id: segmentId },
+            { model: selectedModel, duration, resolution: selectedResolution, ratio, segment_id: segmentId },
           );
-          return { nodeId: item.node.id, jobId: String(res.job_id), finalPrompt, userPrompt: item.prompt };
+          return { nodeId: item.node.id, jobId: String(res.job_id), finalPrompt, userPrompt: item.prompt, model: selectedModel, resolution: selectedResolution };
         }),
       );
 
@@ -4782,10 +4789,10 @@ export default function StoryboardCanvasPage() {
                                     thumbnailUrl,
                                     prompt: item.finalPrompt,
                                     jobId: item.jobId,
-                                    provider: "volcengine",
+                                    provider: String(result.provider || (item.model?.startsWith("runninghub-cn") ? "runninghub_cn" : "volcengine")),
                                     createdAt: Math.floor(Date.now() / 1000),
                                     status: "ready",
-                                    resolution: "480p",
+                                    resolution: String(result.resolution || item.resolution),
                                   },
                                   "videoUrl",
                                   !n.data?.renderJobId || n.data.renderJobId === item.jobId,
@@ -4932,7 +4939,7 @@ export default function StoryboardCanvasPage() {
         overflow: "hidden",
       }}
     >
-      {frames.length === 0 ? (
+      {frames.length === 0 && canvasNodes.length === 0 ? (
         <div
           style={{
             height: "100%",

@@ -328,8 +328,16 @@ export const allowJobResubmit = (jobId: string) =>
 // ── 画布 ──
 export const getStoryboard = (pid: string) =>
   api.get(`/projects/${pid}/storyboard`).then((r) => r.data);
-export const saveStoryboard = (pid: string, data: unknown, options?: { silent?: boolean }) =>
-  api.put(`/projects/${pid}/storyboard`, data, { params: options?.silent ? { silent: true } : undefined }).then((r) => r.data);
+export const saveStoryboard = (
+  pid: string,
+  data: unknown,
+  options?: { silent?: boolean; expectedVersion?: number },
+) => api.put(`/projects/${pid}/storyboard`, data, {
+  params: {
+    ...(options?.silent ? { silent: true } : {}),
+    ...(options?.expectedVersion !== undefined ? { expected_version: options?.expectedVersion } : {}),
+  },
+}).then((r) => r.data as { ok: boolean; version: number });
 
 /** 参考图描述（前端 → 后端） */
 export interface RenderReference {

@@ -146,6 +146,55 @@ def test_application_startup_schedules_media_reconciliation_when_no_ai_job_exist
     assert len(scheduled) == 1
 
 
+@pytest.mark.parametrize("status", [
+    "created", "submitting", "accepted", "polling", "provider_succeeded",
+    "downloading", "persisting", "cancel_requested", "recovering",
+])
+def test_application_startup_recovers_every_durable_media_phase(tmp_path, monkeypatch, status):
+    db, Session = _session(tmp_path)
+    db.add(Job(
+        id=f"j_startup_{status}", project_id="p_job", kind="render_storyboard", status=status,
+        runninghub_task_id="rh-startup", resume_data=json.dumps({"segment_id": "S01", "prompt": "x", "asset_path_map": {}}),
+    ))
+    db.commit()
+    from backend.app import main
+    scheduled = []
+
+    def capture(coroutine):
+        scheduled.append(coroutine)
+        coroutine.close()
+
+    monkeypatch.setattr(main, "SessionLocal", Session)
+    monkeypatch.setattr(main.asyncio, "create_task", capture)
+    asyncio.run(main._cleanup_orphaned_jobs())
+
+    assert len(scheduled) == 1
+
+
+def test_recovery_coordinator_processes_more_than_fifty_jobs_with_bounded_concurrency(monkeypatch):
+    active = 0
+    peak = 0
+    completed = []
+
+    async def fake_reconcile(job_id):
+        nonlocal active, peak
+        active += 1
+        peak = max(peak, active)
+        await asyncio.sleep(0)
+        completed.append(job_id)
+        active -= 1
+        return True
+
+    monkeypatch.setattr(media_recovery, "reconcile_media_job", fake_reconcile)
+    job_ids = [f"job_{index}" for index in range(57)]
+
+    results = asyncio.run(media_recovery.reconcile_media_jobs(job_ids, max_concurrency=3))
+
+    assert len(results) == 57
+    assert set(completed) == set(job_ids)
+    assert peak <= 3
+
+
 def test_explicit_resubmit_authorization_closes_unknown_receipt_without_provider_call(tmp_path):
     db, _ = _session(tmp_path)
     from backend.app.routers.ai import allow_job_resubmit

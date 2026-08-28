@@ -296,11 +296,13 @@ def _append_node_version(data: dict, version: dict, current_field: str, current_
 def get_storyboard(pid: str, db: Session = Depends(get_db)):
     doc = db.query(Document).filter_by(project_id=pid, kind="storyboard").first()
     if not doc:
-        return {"nodes": [], "edges": []}
+        return {"nodes": [], "edges": [], "_version": 0}
     storyboard = json.loads(doc.data)
     ep_doc = db.query(Document).filter_by(project_id=pid, kind="episode").first()
     episode_data = json.loads(ep_doc.data) if ep_doc else {}
-    return _annotate_storyboard_input_changes(storyboard, episode_data)
+    annotated = _annotate_storyboard_input_changes(storyboard, episode_data)
+    annotated["_version"] = int(doc.version or 0)
+    return annotated
 
 
 def _annotate_storyboard_input_changes(storyboard: dict, episode_data: dict) -> dict:
@@ -462,7 +464,13 @@ def _storyboard_text_quality(payload: dict) -> tuple[int, int, int]:
 
 
 @router.put("")
-def save_storyboard(pid: str, body: dict, silent: bool = Query(False), db: Session = Depends(get_db)):
+def save_storyboard(
+    pid: str,
+    body: dict,
+    silent: bool = Query(False),
+    expected_version: int | None = Query(None),
+    db: Session = Depends(get_db),
+):
     doc = db.query(Document).filter_by(project_id=pid, kind="storyboard").first()
     if doc:
         try:
@@ -488,9 +496,42 @@ def save_storyboard(pid: str, body: dict, silent: bool = Query(False), db: Sessi
     body = _remove_legacy_edges_to_freeform_nodes(body)
     data_str = json.dumps(body, ensure_ascii=False)
     if doc:
-        doc.data = data_str
-        doc.version = doc.version + 1
+        current_version = int(doc.version or 0)
+        if expected_version is not None and expected_version != current_version:
+            raise HTTPException(
+                status_code=409,
+                detail=f"画布已被其他页面更新（当前版本 {current_version}）。为避免覆盖新内容，本次保存已停止，请刷新后继续。",
+            )
+        next_version = current_version + 1
+        if expected_version is None:
+            # 兼容尚未刷新的旧前端；新前端始终携带 expected_version。
+            doc.data = data_str
+            doc.version = next_version
+        else:
+            # 条件更新是跨 Worker 的最终保护。即使两个进程同时通过上面的读取，
+            # 也只有一个能把相同版本推进到下一版。
+            updated = db.query(Document).filter(
+                Document.id == doc.id,
+                Document.version == expected_version,
+            ).update(
+                {Document.data: data_str, Document.version: next_version},
+                synchronize_session=False,
+            )
+            if updated != 1:
+                db.rollback()
+                latest = db.query(Document).filter_by(id=doc.id).first()
+                latest_version = int(latest.version or 0) if latest else current_version
+                raise HTTPException(
+                    status_code=409,
+                    detail=f"画布已被其他页面更新（当前版本 {latest_version}）。为避免覆盖新内容，本次保存已停止，请刷新后继续。",
+                )
+            doc.version = next_version
     else:
+        if expected_version not in {None, 0}:
+            raise HTTPException(
+                status_code=409,
+                detail="画布已被其他页面更新。为避免覆盖新内容，本次保存已停止，请刷新后继续。",
+            )
         doc = Document(project_id=pid, kind="storyboard", data=data_str, version=1)
         db.add(doc)
     if not silent:

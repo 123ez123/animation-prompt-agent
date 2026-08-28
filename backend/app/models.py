@@ -62,6 +62,9 @@ class UserSession(Base):
 
 class Document(Base):
     __tablename__ = "documents"
+    __table_args__ = (
+        Index("ux_documents_project_kind", "project_id", "kind", unique=True),
+    )
 
     id = Column(Integer, primary_key=True, autoincrement=True)
     project_id = Column(String, ForeignKey("projects.id", ondelete="CASCADE"), nullable=False, index=True)

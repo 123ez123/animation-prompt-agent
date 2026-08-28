@@ -41,6 +41,8 @@ async def database_integrity_conflict(_request: Request, exc: IntegrityError):
     detail = str(getattr(exc, "orig", exc) or "")
     if "jobs.project_id, jobs.kind, jobs.request_fingerprint" in detail:
         message = "相同付费任务已在处理中，系统已阻止重复提交"
+    elif "documents.project_id, documents.kind" in detail:
+        message = "画布已被其他页面建立或更新，本次保存已停止，请刷新后继续"
     else:
         message = "数据已被其他操作更新，请刷新后重试"
     return JSONResponse(status_code=409, content={"detail": message})
@@ -80,11 +82,16 @@ async def _cleanup_orphaned_jobs():
         # queued/pending 同样依赖本进程的 asyncio task；重启后不会自行恢复，不能
         # 永久显示“排队中”。统一标为可见失败，用户可明确重试。
         restart_error = "服务器重启导致任务中断"
+        restart_inflight_statuses = [
+            "created", "submitting", "accepted", "polling", "provider_succeeded",
+            "downloading", "persisting", "pending", "running", "reconciling",
+            "cancel_requested", "recovering",
+        ]
         orphaned = db.query(Job).filter(or_(
             # `unknown` is an explicit operator-visible terminal hold.  It is
             # never retried automatically on each restart because doing so can
             # conceal an ambiguous paid-provider outcome.
-            Job.status.in_(["pending", "running", "reconciling"]),
+            Job.status.in_(restart_inflight_statuses),
             and_(Job.status == "failed", Job.error == restart_error),
         )).all()
         recoverable_ai_kinds = {"analyze", "generate_prompts", "generate_director_statements"}
@@ -164,9 +171,10 @@ async def _cleanup_orphaned_jobs():
             for job_id in ai_jobs_to_resume:
                 asyncio.create_task(resume_persisted_job(job_id))
         if media_jobs_to_reconcile:
-            from .services.media_recovery import reconcile_media_job
-            for job_id in media_jobs_to_reconcile[:50]:
-                asyncio.create_task(reconcile_media_job(job_id))
+            from .services.media_recovery import reconcile_media_jobs
+            # 用一个有界协调器处理全部任务，避免旧的 [:50] 截断让后续任务
+            # 永久停在“正在对账”，同时限制对供应商的并发查询压力。
+            asyncio.create_task(reconcile_media_jobs(media_jobs_to_reconcile))
         # 外部启动器在旧进程退出后才会完成重启/恢复，因此最终结果由新进程
         # 启动时补写到审计日志，管理员能看到完整的“请求 -> 完成”链路。
         from .services.operation_logs import add_operation_log

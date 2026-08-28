@@ -31,6 +31,9 @@ def ensure_schema_migrations() -> None:
     只添加缺失字段，不改已有数据，避免影响现有项目。
     """
     with engine.begin() as conn:
+        conn.exec_driver_sql(
+            "CREATE UNIQUE INDEX IF NOT EXISTS ux_documents_project_kind ON documents(project_id, kind)"
+        )
         project_columns = {
             row[1]
             for row in conn.exec_driver_sql("PRAGMA table_info(projects)").fetchall()

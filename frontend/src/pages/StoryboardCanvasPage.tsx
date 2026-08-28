@@ -486,8 +486,55 @@ async function saveCanvasNow(
   }
   if (viewport) cacheViewport(pid, viewport);
   window.dispatchEvent(new CustomEvent("canvas-save-status", { detail: "saving" }));
-  await saveStoryboard(pid, serializeCanvasPayload(nodes, edges, viewport || viewportCache.get(pid)), { silent });
+  await saveCanvasVersioned(pid, serializeCanvasPayload(nodes, edges, viewport || viewportCache.get(pid)), silent);
   window.dispatchEvent(new CustomEvent("canvas-save-status", { detail: "saved" }));
+}
+
+type CanvasSaveState = {
+  version: number;
+  conflicted: boolean;
+  tail: Promise<unknown>;
+};
+
+// 每个浏览器标签页各自维护版本和写入队列：队列阻止本标签页的慢请求乱序，
+// expected_version 则阻止其他标签页或 Worker 用旧快照覆盖新内容。
+const canvasSaveStates = new Map<string, CanvasSaveState>();
+
+function primeCanvasSaveVersion(pid: string, version: number) {
+  canvasSaveStates.set(pid, { version, conflicted: false, tail: Promise.resolve() });
+}
+
+function isCanvasSaveConflict(error: unknown) {
+  const detail = String((error as any)?.response?.data?.detail || "");
+  return Number((error as any)?.response?.status || 0) === 409
+    && (detail.includes("其他页面") || detail.includes("其他操作更新"));
+}
+
+async function saveCanvasVersioned(pid: string, payload: unknown, silent = true) {
+  const state = canvasSaveStates.get(pid) || { version: 0, conflicted: false, tail: Promise.resolve() };
+  canvasSaveStates.set(pid, state);
+  const run = async () => {
+    if (state.conflicted) {
+      const error = new Error("canvas version conflict");
+      (error as any).canvasConflict = true;
+      throw error;
+    }
+    try {
+      const result = await saveStoryboard(pid, payload, { silent, expectedVersion: state.version });
+      state.version = Number(result.version || state.version + 1);
+      return result;
+    } catch (error) {
+      if (isCanvasSaveConflict(error)) {
+        state.conflicted = true;
+        window.dispatchEvent(new CustomEvent("canvas-save-status", { detail: "conflict" }));
+        message.warning("其他页面已更新，当前改动未覆盖服务器内容。请先保留本页文字，再刷新获取最新版。", 8);
+      }
+      throw error;
+    }
+  };
+  const request = state.tail.then(run, run);
+  state.tail = request.then(() => undefined, () => undefined);
+  return request;
 }
 
 function debouncedSave(
@@ -504,10 +551,10 @@ function debouncedSave(
     try {
       window.dispatchEvent(new CustomEvent("canvas-save-status", { detail: "saving" }));
       const payload = serializeCanvasPayload(nodes, edges, viewport || viewportCache.get(pid));
-      await saveStoryboard(pid, payload, { silent: true });
+      await saveCanvasVersioned(pid, payload, true);
       window.dispatchEvent(new CustomEvent("canvas-save-status", { detail: "saved" }));
-    } catch {
-      window.dispatchEvent(new CustomEvent("canvas-save-status", { detail: "failed" }));
+    } catch (error) {
+      window.dispatchEvent(new CustomEvent("canvas-save-status", { detail: isCanvasSaveConflict(error) || (error as any)?.canvasConflict ? "conflict" : "failed" }));
     }
   }, 800);
 }
@@ -910,7 +957,7 @@ function InnerCanvas({
   const { fitView, setCenter, zoomIn, zoomOut, getZoom, screenToFlowPosition } = useReactFlow();
   const [zoomLevel, setZoomLevel] = useState(100);
   const [nodeDetail, setNodeDetail] = useState<"full" | "compact" | "minimal">("full");
-  const [saveStatus, setSaveStatus] = useState<"saved" | "dirty" | "saving" | "failed">("saved");
+  const [saveStatus, setSaveStatus] = useState<"saved" | "dirty" | "saving" | "failed" | "conflict">("saved");
   const [isNodeDragging, setIsNodeDragging] = useState(false);
   const [draggingNodeId, setDraggingNodeId] = useState<string | null>(null);
   const [visibleNodeIds, setVisibleNodeIds] = useState<Set<string>>(new Set());
@@ -994,7 +1041,7 @@ function InnerCanvas({
   useEffect(() => {
     const handler = (event: Event) => {
       const detail = (event as CustomEvent).detail;
-      if (detail === "saved" || detail === "dirty" || detail === "saving" || detail === "failed") {
+      if (detail === "saved" || detail === "dirty" || detail === "saving" || detail === "failed" || detail === "conflict") {
         setSaveStatus(detail);
       }
     };
@@ -1094,12 +1141,23 @@ function InnerCanvas({
   // 缩放数字只在手势结束后更新；不能用 200ms 定时器驱动整个画布重渲染。
   const handleMoveEnd = useCallback((_: unknown, viewport: CanvasViewport) => {
     const nextViewport = { x: viewport.x, y: viewport.y, zoom: viewport.zoom };
+    const previousViewport = viewportCache.get(pid);
     const nextZoomLevel = Math.round(viewport.zoom * 100);
     setZoomLevel((current) => current === nextZoomLevel ? current : nextZoomLevel);
     setViewportRevision((current) => current + 1);
     onInteractionChange(false);
     onViewportChange(nextViewport);
-    if (pid) debouncedSave(pid, nodes, edges, saveTimerRef, nextViewport);
+    const unchanged = previousViewport
+      && Math.abs(previousViewport.x - nextViewport.x) < 0.5
+      && Math.abs(previousViewport.y - nextViewport.y) < 0.5
+      && Math.abs(previousViewport.zoom - nextViewport.zoom) < 0.001;
+    if (!previousViewport) {
+      // React Flow 初始化/首次 fitView 不是用户编辑，先只存浏览器会话；否则两个
+      // 标签页仅仅打开就会互相制造一次无意义的版本冲突。
+      cacheViewport(pid, nextViewport);
+      return;
+    }
+    if (!unchanged && pid) debouncedSave(pid, nodes, edges, saveTimerRef, nextViewport);
   }, [edges, nodes, onInteractionChange, onViewportChange, pid, saveTimerRef]);
 
   const handleMoveStart = useCallback(() => {
@@ -1111,6 +1169,16 @@ function InnerCanvas({
     const nextDetail = viewport.zoom < 0.3 ? "minimal" : viewport.zoom < 0.7 ? "compact" : "full";
     setNodeDetail((current) => current === nextDetail ? current : nextDetail);
   }, []);
+
+  useEffect(() => {
+    const warnBeforeClose = (event: BeforeUnloadEvent) => {
+      if (saveStatus === "saved") return;
+      event.preventDefault();
+      event.returnValue = "";
+    };
+    window.addEventListener("beforeunload", warnBeforeClose);
+    return () => window.removeEventListener("beforeunload", warnBeforeClose);
+  }, [saveStatus]);
 
   // ── Re-sync only on explicit version bump (render completion / page load) ──
   // Does NOT trigger on drag → avoids fighting with onNodesChange
@@ -1127,9 +1195,17 @@ function InnerCanvas({
       const isActiveDrag = changes.some(
         (change) => change.type === "position" && change.dragging,
       );
+      const hasDurableChange = changes.some((change) =>
+        (change.type === "position" && !change.dragging)
+        || change.type === "add"
+        || change.type === "remove"
+        || change.type === "replace",
+      );
       setNodes((nds) => {
         const next = applyNodeChanges(changes, nds);
-        if (!isActiveDrag) {
+        // React Flow 会在首次测量节点尺寸、选择节点时触发 change。这些只是本地
+        // UI 状态，不能推进服务端版本，否则两个标签页仅打开就会互相冲突。
+        if (!isActiveDrag && hasDurableChange) {
           onLayoutChange(next, edges, false);
           if (pid) debouncedSave(pid, next, edges, saveTimerRef);
         }
@@ -2271,7 +2347,7 @@ function InnerCanvas({
           borderRadius: 8,
           padding: "5px 9px",
           color:
-            saveStatus === "failed"
+            saveStatus === "failed" || saveStatus === "conflict"
               ? "#f48771"
               : saveStatus === "saved"
                 ? "#7dd3a8"
@@ -2284,10 +2360,12 @@ function InnerCanvas({
       >
         <span
           className={`status-dot ${
-            saveStatus === "failed" ? "warning" : saveStatus === "saved" ? "active" : "idle"
+            saveStatus === "failed" || saveStatus === "conflict" ? "warning" : saveStatus === "saved" ? "active" : "idle"
           }`}
         />
-        {saveStatus === "failed"
+        {saveStatus === "conflict"
+          ? "其他页面已修改，请刷新"
+          : saveStatus === "failed"
           ? "保存失败"
           : saveStatus === "saving"
             ? "保存中..."
@@ -3479,6 +3557,7 @@ export default function StoryboardCanvasPage() {
         getDocument(pid, "prompts").catch(() => ({ data: { prompts: [] }, version: 0 })),
         getStoryboard(pid),
       ]);
+      primeCanvasSaveVersion(pid, Number(sbData._version || 0));
       setProject(proj);
       const serverViewport = sbData.viewport && typeof sbData.viewport.zoom === "number"
         ? {
@@ -4910,12 +4989,16 @@ export default function StoryboardCanvasPage() {
       // a second abbreviated mapper once dropped renderJobId/promptDocument
       // fields and made refresh recovery depend on which save path ran last.
       const payload = serializeCanvasPayload(canvasNodes, canvasEdges, savedViewport || viewportCache.get(pid));
-      await saveStoryboard(pid, payload);
+      await saveCanvasVersioned(pid, payload, false);
       window.dispatchEvent(new CustomEvent("canvas-save-status", { detail: "saved" }));
       message.success("画布局已保存");
-    } catch {
+    } catch (error) {
       window.dispatchEvent(new CustomEvent("canvas-save-status", { detail: "failed" }));
-      message.error("保存失败");
+      if (isCanvasSaveConflict(error) || (error as any)?.canvasConflict) {
+        window.dispatchEvent(new CustomEvent("canvas-save-status", { detail: "conflict" }));
+      } else {
+        message.error("保存失败");
+      }
     }
     setSaving(false);
   };

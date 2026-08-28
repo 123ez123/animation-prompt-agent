@@ -6,6 +6,7 @@ second paid request during recovery.
 """
 from __future__ import annotations
 
+import asyncio
 import json
 from datetime import datetime
 
@@ -13,6 +14,17 @@ from ..database import SessionLocal
 from ..models import Document, Job
 from .job_recovery import get_resume_data
 from .job_submission import mark_unknown
+
+
+async def reconcile_media_jobs(job_ids: list[str], max_concurrency: int = 5) -> list[object]:
+    """Reconcile every persisted job without flooding upstream providers."""
+    semaphore = asyncio.Semaphore(max(1, max_concurrency))
+
+    async def run(job_id: str):
+        async with semaphore:
+            return await reconcile_media_job(job_id)
+
+    return await asyncio.gather(*(run(job_id) for job_id in job_ids), return_exceptions=True)
 
 
 def _mark_batch_assets_interrupted(db, job: Job, message: str) -> int:

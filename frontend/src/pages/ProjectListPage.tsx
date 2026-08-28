@@ -16,7 +16,7 @@ import {
   ProjectItem,
   ProjectFolder,
 } from "../api/client";
-import { resolveUrl } from "../api/utils";
+import { canvasPreviewUrl, resolveUrl } from "../api/utils";
 import PageHeader from "../components/layout/PageHeader";
 
 function formatDate(value: string) {
@@ -353,7 +353,9 @@ export default function ProjectListPage() {
       ) : (
         <div className="project-grid">
           {visibleProjects.map((p) => {
-            const thumbnailUrl = p.thumbnail_url ? resolveUrl(p.thumbnail_url, p.id) : "";
+            const thumbnailUrl = p.thumbnail_url
+              ? canvasPreviewUrl(resolveUrl(p.thumbnail_url, p.id), 512)
+              : "";
             const moveItems: MenuProps["items"] = [
               { key: "unfiled", icon: <FolderOutlined />, label: "未分类", onClick: () => handleMoveProject(p, "") },
               ...folders.map((folder) => ({

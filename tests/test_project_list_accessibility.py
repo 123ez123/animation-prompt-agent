@@ -12,6 +12,7 @@ def test_project_cards_support_keyboard_and_lazy_thumbnails():
     assert "tabIndex={0}" in source
     assert 'event.key === "Enter" || event.key === " "' in source
     assert 'loading="lazy" decoding="async"' in source
+    assert "canvasPreviewUrl(resolveUrl(p.thumbnail_url, p.id), 512)" in source
     assert 'aria-label="搜索项目"' in source
     assert 'aria-label="项目排序方式"' in source
     assert ".project-card:focus-visible" in styles

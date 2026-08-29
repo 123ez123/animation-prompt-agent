@@ -70,6 +70,10 @@ class JobResponse(BaseModel):
     result: dict[str, Any] | None = None
     error: str | None = None
     created_at: str
+    provider: str = ""
+    provider_task_id: str = ""
+    client_request_id: str = ""
+    reconcile_attempts: int = 0
 
 
 class JobListItem(BaseModel):
@@ -82,6 +86,10 @@ class JobListItem(BaseModel):
     progress: str | None = None
     result: dict[str, Any] | None = None
     created_at: str
+    provider: str = ""
+    provider_task_id: str = ""
+    client_request_id: str = ""
+    reconcile_attempts: int = 0
 
 
 # ── Chat ──

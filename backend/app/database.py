@@ -60,6 +60,34 @@ def ensure_schema_migrations() -> None:
             if name not in job_columns:
                 conn.exec_driver_sql(f"ALTER TABLE jobs ADD COLUMN {name} {definition}")
         conn.exec_driver_sql("CREATE INDEX IF NOT EXISTS ix_jobs_submission_identity ON jobs(project_id, kind, request_fingerprint)")
+        # A client request ID represents one logical user action for its
+        # project and job kind, including after success or failure. Older
+        # versions allowed sequential duplicates; retain the earliest receipt
+        # and clear only the duplicate transport IDs before enforcing it.
+        duplicate_client_ids = conn.exec_driver_sql(
+            """
+            SELECT project_id, kind, client_request_id, MIN(rowid) AS keep_rowid
+            FROM jobs
+            WHERE client_request_id <> ''
+            GROUP BY project_id, kind, client_request_id
+            HAVING COUNT(*) > 1
+            """
+        ).fetchall()
+        for project_id, kind, client_request_id, keep_rowid in duplicate_client_ids:
+            conn.exec_driver_sql(
+                """
+                UPDATE jobs SET client_request_id = ''
+                WHERE project_id = ? AND kind = ? AND client_request_id = ? AND rowid <> ?
+                """,
+                (project_id, kind, client_request_id, keep_rowid),
+            )
+        conn.exec_driver_sql(
+            """
+            CREATE UNIQUE INDEX IF NOT EXISTS ux_jobs_client_request
+            ON jobs(project_id, kind, client_request_id)
+            WHERE client_request_id <> ''
+            """
+        )
         # 最后一层付费保护：应用层的“先查再插”在多 Worker 并发下存在竞态窗口。
         # 部分唯一索引只锁住活动/待对账任务；成功、失败或明确放行后仍可重新生成。
         conn.exec_driver_sql(

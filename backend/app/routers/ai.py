@@ -2692,6 +2692,18 @@ def _extract_progress(result: dict | None) -> str | None:
     return None
 
 
+def _provider_task_id(job: Job, result: dict | None) -> str:
+    payload = result if isinstance(result, dict) else {}
+    return str(
+        job.runninghub_task_id
+        or payload.get("provider_task_id")
+        or payload.get("runninghub_task_id")
+        or payload.get("ark_task_id")
+        or payload.get("task_id")
+        or ""
+    )
+
+
 @router.get("/jobs")
 def list_jobs(
     project_id: str | None = Query(default=None),
@@ -2726,6 +2738,10 @@ def list_jobs(
             progress=_extract_progress(result),
             result=result,
             created_at=job.created_at or "",
+            provider=job.provider or "",
+            provider_task_id=_provider_task_id(job, result),
+            client_request_id=job.client_request_id or "",
+            reconcile_attempts=int(job.reconcile_attempts or 0),
         ))
     return items
 
@@ -2737,13 +2753,21 @@ def get_job(job_id: str, db: Session = Depends(get_db), user: User = Depends(cur
         raise HTTPException(404, "任务不存在")
     if not can_access_project(db, job.project_id, user):
         raise HTTPException(404, "任务不存在")
+    try:
+        result = json.loads(job.result) if job.result else None
+    except (json.JSONDecodeError, TypeError):
+        result = None
     return JobResponse(
         id=job.id,
         kind=job.kind,
         status=job.status,
-        result=json.loads(job.result) if job.result else None,
+        result=result,
         error=job.error or None,
         created_at=job.created_at or "",
+        provider=job.provider or "",
+        provider_task_id=_provider_task_id(job, result),
+        client_request_id=job.client_request_id or "",
+        reconcile_attempts=int(job.reconcile_attempts or 0),
     )
 
 
@@ -2752,7 +2776,8 @@ def cancel_job(job_id: str, db: Session = Depends(get_db), user: User = Depends(
     """取消长任务。
 
     中文说明：外部大模型请求一旦发出，通常不能被本地立即强杀；
-    这里把任务标记为 canceled，后台任务返回后会检查这个状态，不再保存成功结果。
+    尚未获得供应商任务号时可本地取消；供应商已经接单后只能标记为
+    cancel_requested 并继续对账，不能向用户承诺未计费。
     """
     job = db.query(Job).filter_by(id=job_id).first()
     if not job:
@@ -2764,18 +2789,36 @@ def cancel_job(job_id: str, db: Session = Depends(get_db), user: User = Depends(
     # without the explicit fee-risk confirmation required by allow-resubmit.
     if job.status in {"success", "failed", "canceled", "unknown", "resubmit_allowed"}:
         return {"ok": True, "job_id": job.id, "status": job.status}
-    job.status = "canceled"
-    job.error = "用户取消任务"
     try:
         result = json.loads(job.result) if job.result else {}
     except (json.JSONDecodeError, TypeError):
         result = {}
-    result.update({"stage": "canceled", "message": "用户已取消任务"})
+    provider_task_id = str(
+        job.runninghub_task_id
+        or result.get("provider_task_id")
+        or result.get("runninghub_task_id")
+        or result.get("ark_task_id")
+        or result.get("task_id")
+        or ""
+    )
+    provider_accepted = bool(provider_task_id)
+    if provider_accepted:
+        job.status = "cancel_requested"
+        job.error = "供应商已接单，无法保证取消或退款；系统将继续对账"
+        result.update({
+            "stage": "cancel_requested",
+            "message": "供应商已接单，已记录停止意图并继续等待结果",
+            "provider_task_id": provider_task_id,
+        })
+    else:
+        job.status = "canceled"
+        job.error = "用户取消任务"
+        result.update({"stage": "canceled", "message": "用户已取消任务"})
     job.result = json.dumps(result, ensure_ascii=False)
     # Persistent button/card feedback is stored on the episode document. Clear
     # only fields owned by this job, otherwise a canceled task leaves cards in
     # "generating" forever and a later batch will appear stuck after navigation.
-    if job.kind in {"asset_batch_generate", "asset_image_generate", "asset_voice_generate"}:
+    if not provider_accepted and job.kind in {"asset_batch_generate", "asset_image_generate", "asset_voice_generate"}:
         document = db.query(Document).filter_by(project_id=job.project_id, kind="episode").first()
         if document:
             try:
@@ -2802,7 +2845,7 @@ def cancel_job(job_id: str, db: Session = Depends(get_db), user: User = Depends(
         action="job.cancel",
         status="warning",
         message=f"取消任务：{job.kind}",
-        detail={"job_id": job.id, "kind": job.kind},
+        detail={"job_id": job.id, "kind": job.kind, "provider_accepted": provider_accepted},
     )
     db.commit()
     return {"ok": True, "job_id": job.id, "status": job.status}

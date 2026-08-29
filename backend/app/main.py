@@ -55,7 +55,9 @@ def _tenant_project_id(path: str) -> str:
 async def database_integrity_conflict(_request: Request, exc: IntegrityError):
     """Return a safe conflict instead of a 500 when concurrent writes collide."""
     detail = str(getattr(exc, "orig", exc) or "")
-    if "jobs.project_id, jobs.kind, jobs.request_fingerprint" in detail:
+    if "jobs.project_id, jobs.kind, jobs.client_request_id" in detail:
+        message = "该请求编号已经提交，系统已阻止重复付费"
+    elif "jobs.project_id, jobs.kind, jobs.request_fingerprint" in detail:
         message = "相同付费任务已在处理中，系统已阻止重复提交"
     elif "documents.project_id, documents.kind" in detail:
         message = "画布已被其他页面建立或更新，本次保存已停止，请刷新后继续"

@@ -43,7 +43,10 @@ def find_active_duplicate(db: Session, project_id: str, kind: str, fingerprint: 
             .order_by(Job.created_at.desc(), Job.id.desc())
             .first()
         )
-        if by_client and by_client.status in ACTIVE_STATUSES:
+        # A stable client ID identifies one logical click/request forever. A
+        # terminal receipt is still the authoritative replay result after a
+        # lost HTTP response; deliberate retries must use a new client ID.
+        if by_client:
             return by_client
     rows = (
         db.query(Job)
@@ -76,10 +79,14 @@ def find_recent_success(db: Session, project_id: str, kind: str, fingerprint: st
     rows = db.query(Job).filter(Job.project_id == project_id, Job.kind == kind, Job.request_fingerprint == fingerprint, Job.status == "success").order_by(Job.created_at.desc(), Job.id.desc()).limit(10).all()
     for job in rows:
         try:
-            created = datetime.fromisoformat(str(job.created_at or ""))
-        except ValueError:
+            result = json.loads(job.result or "{}")
+        except (TypeError, json.JSONDecodeError):
+            result = {}
+        try:
+            completed = datetime.fromisoformat(str(result.get("completed_at") or job.created_at or ""))
+        except (TypeError, ValueError):
             continue
-        if created >= cutoff:
+        if completed >= cutoff:
             return job
     return None
 
@@ -139,8 +146,18 @@ def durable_sync_receipt(kind: str, *, seconds: int = 60):
                     pass
             body = bound.arguments.get("body")
             client_id = str(body.get("client_request_id") or "") if isinstance(body, dict) else ""
-            if find_active_duplicate(db, pid, kind, fingerprint, client_id):
+            duplicate = find_active_duplicate(db, pid, kind, fingerprint, client_id)
+            if duplicate:
                 from fastapi import HTTPException
+                if duplicate.status == "success":
+                    try:
+                        cached = json.loads(duplicate.result or "{}").get("response")
+                    except (TypeError, json.JSONDecodeError):
+                        cached = None
+                    if cached is not None:
+                        return cached
+                if duplicate.status not in ACTIVE_STATUSES:
+                    raise HTTPException(409, f"该请求编号已有{duplicate.status}任务记录；如需重新执行，请发起新的操作")
                 raise HTTPException(409, "相同付费请求正在处理中，请勿重复提交")
             receipt = Job(id=f"job_{secrets.token_hex(6)}", project_id=pid, kind=kind, status="running")
             stamp_submission(receipt, fingerprint=fingerprint, client_request_id=client_id, provider="llm", resume_data=payload)
@@ -151,7 +168,7 @@ def durable_sync_receipt(kind: str, *, seconds: int = 60):
                 current = db.query(Job).filter_by(id=receipt.id).first()
                 if current:
                     current.status = "success"
-                    current.result = json.dumps({"response": serializable(response)}, ensure_ascii=False, default=str)
+                    current.result = json.dumps({"response": serializable(response), "completed_at": datetime.now().isoformat(timespec="seconds")}, ensure_ascii=False, default=str)
                     db.commit()
                 return response
             except Exception as exc:

@@ -20,7 +20,7 @@ from ..models import Document, Job, Project
 from ..services.ai_clients import image_gen_client, llm_client
 from ..services.operation_logs import add_operation_log
 from ..services.storage import project_data_dir
-from ..services.job_submission import find_active_duplicate, find_active_target, find_recent_success, request_fingerprint, stamp_submission
+from ..services.job_submission import ACTIVE_STATUSES, find_active_duplicate, find_active_target, find_recent_success, request_fingerprint, stamp_submission
 from ..services.storage_backend import validate_downloaded_media
 
 router = APIRouter(prefix="/api/projects/{pid}/music", tags=["music"])
@@ -425,6 +425,15 @@ async def compose_music_prompt(pid: str, body: dict, db: Session = Depends(get_d
             pass
     existing = find_active_duplicate(db, pid, "music_compose", fingerprint, str(body.get("client_request_id") or ""))
     if existing:
+        if existing.status == "success":
+            try:
+                cached = json.loads(existing.result or "{}").get("response")
+            except (TypeError, json.JSONDecodeError):
+                cached = None
+            if isinstance(cached, dict):
+                return cached
+        if existing.status not in ACTIVE_STATUSES:
+            raise HTTPException(409, f"该请求编号已有{existing.status}任务记录；如需重新执行，请重新点击生成")
         raise HTTPException(409, "相同音乐提示词请求正在处理中，请勿重复提交")
     receipt = Job(id=f"job_{secrets.token_hex(6)}", project_id=pid, kind="music_compose", status="running")
     stamp_submission(receipt, fingerprint=fingerprint, client_request_id=str(body.get("client_request_id") or ""), provider="llm", resume_data={"body": body})
@@ -456,7 +465,7 @@ vocal_mode=instrumental时lyrics必须为空，styles明确instrumental、无人
     receipt = db.query(Job).filter_by(id=receipt.id).first()
     if receipt:
         receipt.status = "success"
-        receipt.result = json.dumps({"response": response}, ensure_ascii=False)
+        receipt.result = json.dumps({"response": response, "completed_at": datetime.now().isoformat(timespec="seconds")}, ensure_ascii=False)
         db.commit()
     return response
 

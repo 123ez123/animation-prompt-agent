@@ -7,7 +7,9 @@ import base64
 import json
 import logging
 import re
+import threading
 import time
+import weakref
 from pathlib import Path
 from typing import Any, Callable
 from urllib.parse import urlparse
@@ -18,6 +20,20 @@ from openai import AsyncOpenAI
 from ..config import settings
 
 logger = logging.getLogger(__name__)
+
+_video_submit_gates: weakref.WeakKeyDictionary = weakref.WeakKeyDictionary()
+_video_submit_gates_lock = threading.Lock()
+
+
+def _video_submit_gate() -> asyncio.Semaphore:
+    """Return a loop-local gate shared by every paid video provider."""
+    loop = asyncio.get_running_loop()
+    with _video_submit_gates_lock:
+        gate = _video_submit_gates.get(loop)
+        if gate is None:
+            gate = asyncio.Semaphore(3)
+            _video_submit_gates[loop] = gate
+        return gate
 
 
 class LLMClient:
@@ -50,6 +66,7 @@ class LLMClient:
             self._primary_client = AsyncOpenAI(
                 base_url=settings.llm_api_base,
                 api_key=settings.llm_api_key,
+                max_retries=0,
                 timeout=httpx.Timeout(180.0, connect=10.0),
             )
         return self._primary_client
@@ -61,6 +78,7 @@ class LLMClient:
             self._fallback_client = AsyncOpenAI(
                 base_url=settings.llm_fallback_api_base,
                 api_key=settings.llm_fallback_api_key,
+                max_retries=0,
                 timeout=httpx.Timeout(180.0, connect=10.0),
             )
         return self._fallback_client
@@ -72,6 +90,7 @@ class LLMClient:
             self._qwen_client = AsyncOpenAI(
                 base_url=settings.qwen_api_base,
                 api_key=settings.qwen_api_key,
+                max_retries=0,
                 timeout=httpx.Timeout(180.0, connect=10.0),
             )
         return self._qwen_client
@@ -84,6 +103,7 @@ class LLMClient:
             self._minimax_client = AsyncOpenAI(
                 base_url=settings.minimax_llm_api_base,
                 api_key=settings.minimax_api_key,
+                max_retries=0,
                 # 每批 10 段电影模式提示词耗时可达数分钟，读超时放宽到 20 分钟。
                 timeout=httpx.Timeout(1200.0, connect=10.0),
             )
@@ -97,6 +117,7 @@ class LLMClient:
             self._runninghub_client = AsyncOpenAI(
                 base_url=settings.runninghub_llm_api_base,
                 api_key=settings.image_api_key,
+                max_retries=0,
                 timeout=httpx.Timeout(180.0, connect=10.0),
             )
         return self._runninghub_client
@@ -288,10 +309,12 @@ class VisionClient:
             return AsyncOpenAI(
                 base_url=settings.qwen_api_base,
                 api_key=settings.qwen_api_key,
+                max_retries=0,
             )
         return AsyncOpenAI(
             base_url=settings.vision_api_base,
             api_key=settings.vision_api_key,
+            max_retries=0,
         )
 
     def _default_model(self) -> str:
@@ -417,26 +440,21 @@ class ImageGenClient:
         }
         url = f"{self.base_url}/openapi/v2/{endpoint}"
         # write 超时放大：图生图会传 base64 参考图，body 大，默认 5s 写超时会 WriteTimeout
-        # A gateway timeout happens before the provider accepts a task and has
-        # no taskId to reconcile. Retry only transient gateway failures; other
-        # 4xx responses remain immediate, actionable configuration errors.
-        for attempt in range(3):
-            async with self._submit_semaphore:
-                async with httpx.AsyncClient(timeout=httpx.Timeout(connect=15, read=120, write=120, pool=15)) as client:
-                    resp = await _guard_network("提交任务到 RunningHub", client.post(url, headers=headers, json=payload))
-            print(f"[submit_task] {endpoint} status={resp.status_code} body={resp.text[:200]}", flush=True)
-            if resp.status_code in {502, 503, 504} and attempt < 2:
-                await asyncio.sleep(2 * (attempt + 1))
-                continue
-            if resp.status_code >= 400:
-                detail = resp.text[:500]
-                raise RuntimeError(f"Runninghub API 返回 {resp.status_code}: {detail}")
-            data = resp.json()
-            task_id = data.get("taskId") or data.get("data", {}).get("taskId", "")
-            if not task_id:
-                raise RuntimeError(f"Runninghub 返回中未找到 taskId: {json.dumps(data, ensure_ascii=False)[:500]}")
-            return task_id
-        raise RuntimeError("RunningHub 提交任务重试耗尽")
+        # Never retry a paid create-task POST without a provider-supported
+        # idempotency key. A gateway error may happen after upstream accepted
+        # the task, so a silent retry can buy the same generation twice.
+        async with self._submit_semaphore:
+            async with httpx.AsyncClient(timeout=httpx.Timeout(connect=15, read=120, write=120, pool=15)) as client:
+                resp = await _guard_network("提交任务到 RunningHub", client.post(url, headers=headers, json=payload))
+        print(f"[submit_task] {endpoint} status={resp.status_code} body={resp.text[:200]}", flush=True)
+        if resp.status_code >= 400:
+            detail = resp.text[:500]
+            raise RuntimeError(f"Runninghub API 返回 {resp.status_code}: {detail}")
+        data = resp.json()
+        task_id = data.get("taskId") or data.get("data", {}).get("taskId", "")
+        if not task_id:
+            raise RuntimeError(f"Runninghub 返回中未找到 taskId: {json.dumps(data, ensure_ascii=False)[:500]}")
+        return task_id
 
     async def poll_task(
         self,
@@ -826,11 +844,12 @@ class RunningHubCNVideoClient:
             resolution=resolution, ratio=ratio, duration=duration, generate_audio=generate_audio,
         )
         endpoint = self.MODEL_ENDPOINTS[model_id]
-        async with httpx.AsyncClient(timeout=httpx.Timeout(120.0, connect=15.0)) as client:
-            response = await _guard_network(
-                "提交视频任务到 RunningHub 国内站",
-                client.post(f"{self.base_url}/openapi/v2/{endpoint}", headers=self._headers(), json=payload),
-            )
+        async with _video_submit_gate():
+            async with httpx.AsyncClient(timeout=httpx.Timeout(120.0, connect=15.0)) as client:
+                response = await _guard_network(
+                    "提交视频任务到 RunningHub 国内站",
+                    client.post(f"{self.base_url}/openapi/v2/{endpoint}", headers=self._headers(), json=payload),
+                )
         if response.status_code >= 400:
             raise RuntimeError(f"RunningHub 国内站创建视频任务返回 {response.status_code}: {response.text[:500]}")
         data = response.json()
@@ -955,12 +974,13 @@ class ArkVideoClient:
             "watermark": watermark,
             "generate_audio": generate_audio,
         }
-        async with httpx.AsyncClient(timeout=httpx.Timeout(60.0, connect=10.0)) as client:
-            resp = await client.post(
-                f"{self.base_url}/contents/generations/tasks",
-                headers=self._headers(),
-                json=payload,
-            )
+        async with _video_submit_gate():
+            async with httpx.AsyncClient(timeout=httpx.Timeout(60.0, connect=10.0)) as client:
+                resp = await client.post(
+                    f"{self.base_url}/contents/generations/tasks",
+                    headers=self._headers(),
+                    json=payload,
+                )
         if resp.status_code >= 400:
             raise RuntimeError(f"火山方舟创建视频任务返回 {resp.status_code}: {resp.text[:500]}")
         data = resp.json()

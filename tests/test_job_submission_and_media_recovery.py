@@ -1,13 +1,16 @@
 import asyncio
 import json
 import pytest
+from datetime import datetime, timedelta
 
 from sqlalchemy import create_engine
+from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import sessionmaker
 
 from backend.app.models import Base, Document, Job, Project, User
 from backend.app.services import job_submission, media_recovery
 from backend.app.services.ai_clients import ImageGenClient
+from backend.app.services import ai_clients
 from backend.app.services.mock_provider import AcceptedButDisconnected, MockTaskProvider
 
 
@@ -36,6 +39,71 @@ def test_submission_identity_reuses_only_active_identical_request(tmp_path):
     assert job_submission.find_active_duplicate(db, "p_job", "render_video", fingerprint) is None
 
 
+def test_same_client_request_id_replays_terminal_receipt_instead_of_buying_again(tmp_path):
+    db, _ = _session(tmp_path)
+    original = Job(id="j-success", project_id="p_job", kind="render_video", status="success")
+    job_submission.stamp_submission(
+        original,
+        fingerprint=job_submission.request_fingerprint({"prompt": "original"}),
+        client_request_id="stable-client-request",
+        provider="ark",
+    )
+    db.add(original)
+    db.commit()
+
+    replay = job_submission.find_active_duplicate(
+        db,
+        "p_job",
+        "render_video",
+        job_submission.request_fingerprint({"prompt": "changed-after-timeout"}),
+        "stable-client-request",
+    )
+
+    assert replay is not None
+    assert replay.id == original.id
+
+
+def test_database_rejects_concurrent_reuse_of_client_request_id(tmp_path):
+    db, _ = _session(tmp_path)
+    first = Job(id="j-first", project_id="p_job", kind="render_video", status="success")
+    second = Job(id="j-second", project_id="p_job", kind="render_video", status="running")
+    job_submission.stamp_submission(first, fingerprint="fingerprint-a", client_request_id="same-client-id")
+    job_submission.stamp_submission(second, fingerprint="fingerprint-b", client_request_id="same-client-id")
+    db.add(first)
+    db.commit()
+    db.add(second)
+
+    with pytest.raises(IntegrityError):
+        db.commit()
+
+
+def test_legacy_duplicate_client_ids_are_reconciled_before_unique_migration(tmp_path, monkeypatch):
+    from backend.app import database
+
+    engine = create_engine(f"sqlite:///{tmp_path / 'legacy-client-ids.db'}")
+    Base.metadata.create_all(engine)
+    with engine.begin() as connection:
+        connection.exec_driver_sql("DROP INDEX ux_jobs_client_request")
+        connection.exec_driver_sql("INSERT INTO projects (id, owner_id, name) VALUES ('p_legacy', '', 'Legacy')")
+        connection.exec_driver_sql(
+            "INSERT INTO jobs (id, project_id, kind, status, client_request_id, request_fingerprint) VALUES "
+            "('j1', 'p_legacy', 'render_video', 'success', 'duplicate-client', 'a'), "
+            "('j2', 'p_legacy', 'render_video', 'running', 'duplicate-client', 'b')"
+        )
+    monkeypatch.setattr(database, "engine", engine)
+
+    database.ensure_schema_migrations()
+
+    with engine.begin() as connection:
+        retained = connection.exec_driver_sql(
+            "SELECT COUNT(*) FROM jobs WHERE client_request_id = 'duplicate-client'"
+        ).scalar_one()
+        indexes = connection.exec_driver_sql("PRAGMA index_list(jobs)").fetchall()
+    assert retained == 1
+    assert any(row[1] == "ux_jobs_client_request" and row[2] == 1 for row in indexes)
+    engine.dispose()
+
+
 def test_request_fingerprint_ignores_transport_ids_but_not_generation_parameters():
     first = job_submission.request_fingerprint({"prompt": " same ", "client_request_id": "tab-a", "resolution": "2k"})
     retry = job_submission.request_fingerprint({"prompt": "same", "client_request_id": "tab-b", "resolution": "2k"})
@@ -59,6 +127,79 @@ def test_durable_sync_receipt_replays_response_without_second_paid_call(tmp_path
     assert first == second == {"answer": "persisted"}
     assert calls == ["same"]
     assert db.query(Job).filter_by(kind="sync_paid_test", status="success").count() == 1
+
+
+def test_long_sync_call_replay_window_starts_at_completion_not_submission(tmp_path):
+    db, _ = _session(tmp_path)
+    calls = []
+
+    @job_submission.durable_sync_receipt("slow_sync_paid_test", seconds=60)
+    async def paid_route(pid: str, body: dict, db):
+        calls.append(body["prompt"])
+        receipt = db.query(Job).filter_by(kind="slow_sync_paid_test", status="running").one()
+        receipt.created_at = (datetime.now() - timedelta(minutes=10)).isoformat(timespec="seconds")
+        db.commit()
+        return {"answer": "persisted-after-long-call"}
+
+    first = asyncio.run(paid_route("p_job", {"prompt": "same", "client_request_id": "tab-a"}, db))
+    second = asyncio.run(paid_route("p_job", {"prompt": "same", "client_request_id": "tab-b"}, db))
+
+    assert first == second
+    assert calls == ["same"]
+
+
+def test_same_client_id_replays_sync_success_after_time_window(tmp_path):
+    db, _ = _session(tmp_path)
+    calls = []
+
+    @job_submission.durable_sync_receipt("sync_client_replay", seconds=1)
+    async def paid_route(pid: str, body: dict, db):
+        calls.append(body["prompt"])
+        return {"answer": "persisted"}
+
+    body = {"prompt": "same", "client_request_id": "stable-sync-id"}
+    first = asyncio.run(paid_route("p_job", body, db))
+    receipt = db.query(Job).filter_by(kind="sync_client_replay").one()
+    receipt.created_at = "2000-01-01T00:00:00"
+    payload = json.loads(receipt.result)
+    payload["completed_at"] = "2000-01-01T00:00:00"
+    receipt.result = json.dumps(payload)
+    db.commit()
+
+    second = asyncio.run(paid_route("p_job", body, db))
+
+    assert first == second == {"answer": "persisted"}
+    assert calls == ["same"]
+
+
+def test_storyboard_batch_replay_reuses_durable_child_receipts(tmp_path, monkeypatch):
+    db, _ = _session(tmp_path)
+    db.add(Document(
+        project_id="p_job",
+        kind="episode",
+        version=1,
+        data=json.dumps({"segments": [{"segment_id": "S01", "asset_ids": []}], "assets": []}),
+    ))
+    db.commit()
+    from backend.app.routers import storyboard
+
+    def capture(coroutine):
+        coroutine.close()
+
+    monkeypatch.setattr(storyboard.asyncio, "create_task", capture)
+    body = {
+        "client_request_id": "batch-click-1",
+        "segments": [{"segment_id": "S01", "prompt": "locked prompt", "mode": "inline"}],
+    }
+
+    first = asyncio.run(storyboard.batch_render_storyboard("p_job", body, db))
+    second = asyncio.run(storyboard.batch_render_storyboard("p_job", body, db))
+
+    assert first["jobs"][0]["job_id"] == second["jobs"][0]["job_id"]
+    assert second["jobs"][0]["reused"] is True
+    assert db.query(Job).filter_by(project_id="p_job", kind="render_storyboard").count() == 1
+    receipt = db.query(Job).filter_by(project_id="p_job", kind="render_storyboard").one()
+    assert json.loads(receipt.resume_data)["segment_id"] == "S01"
 
 
 def test_restart_reconciliation_resumes_existing_video_task_without_resubmission(tmp_path, monkeypatch):
@@ -229,6 +370,31 @@ def test_cancel_cannot_bypass_unknown_paid_task_review(tmp_path):
 
     assert response["status"] == "unknown"
     assert db.query(Job).filter_by(id="j_unknown_cancel").one().status == "unknown"
+    assert job_submission.find_active_duplicate(db, "p_job", "render_storyboard", fingerprint) is not None
+
+
+def test_cancel_after_provider_acceptance_stays_active_for_reconciliation(tmp_path):
+    db, _ = _session(tmp_path)
+    from backend.app.routers.ai import cancel_job
+    user = User(id="admin", username="admin", name="管理员", password_hash="x", role="admin", active=1)
+    fingerprint = job_submission.request_fingerprint({"node": "n1", "prompt": "paid"})
+    accepted = Job(
+        id="j-accepted",
+        project_id="p_job",
+        kind="render_storyboard",
+        status="running",
+        runninghub_task_id="provider-task-1",
+    )
+    job_submission.stamp_submission(accepted, fingerprint=fingerprint, provider="runninghub")
+    db.add_all([user, accepted])
+    db.commit()
+
+    response = cancel_job("j-accepted", db, user)
+
+    assert response["status"] == "cancel_requested"
+    db.refresh(accepted)
+    assert accepted.status == "cancel_requested"
+    assert accepted.runninghub_task_id == "provider-task-1"
     assert job_submission.find_active_duplicate(db, "p_job", "render_storyboard", fingerprint) is not None
 
 
@@ -414,3 +580,91 @@ def test_mock_provider_exposes_accepted_task_id_when_response_disconnects():
         asyncio.run(provider.submit_task("image", {}))
     assert caught.value.task_id == "mock-1"
     assert len(provider.submits) == 1
+
+
+def test_paid_image_submission_does_not_retry_ambiguous_gateway_error(monkeypatch):
+    calls = []
+
+    class Response:
+        status_code = 503
+        text = "gateway unavailable after upstream timeout"
+
+        @staticmethod
+        def json():
+            return {}
+
+    class Client:
+        async def __aenter__(self):
+            return self
+
+        async def __aexit__(self, *_args):
+            return None
+
+        async def post(self, *_args, **_kwargs):
+            calls.append(True)
+            return Response()
+
+    async def no_sleep(*_args, **_kwargs):
+        return None
+
+    monkeypatch.setattr(ai_clients.httpx, "AsyncClient", lambda **_kwargs: Client())
+    monkeypatch.setattr(ai_clients.asyncio, "sleep", no_sleep)
+
+    with pytest.raises(RuntimeError, match="503"):
+        asyncio.run(ImageGenClient().submit_task("paid/image", {"prompt": "one click"}))
+
+    assert len(calls) == 1
+
+
+def test_llm_sdk_hidden_post_retries_are_disabled(monkeypatch):
+    monkeypatch.setattr(ai_clients.settings, "llm_api_key", "test-key")
+    client = ai_clients.LLMClient()._get_primary_client()
+    assert client is not None
+    assert client.max_retries == 0
+
+
+def test_video_provider_submissions_have_global_concurrency_limit(monkeypatch):
+    active = 0
+    peak = 0
+    counter = 0
+
+    class Response:
+        status_code = 200
+        text = "ok"
+
+        def __init__(self, task_id):
+            self.task_id = task_id
+
+        def json(self):
+            return {"id": self.task_id}
+
+    class Client:
+        async def __aenter__(self):
+            return self
+
+        async def __aexit__(self, *_args):
+            return None
+
+        async def post(self, *_args, **_kwargs):
+            nonlocal active, peak, counter
+            active += 1
+            peak = max(peak, active)
+            counter += 1
+            task_id = f"video-{counter}"
+            await asyncio.sleep(0)
+            active -= 1
+            return Response(task_id)
+
+    monkeypatch.setattr(ai_clients.settings, "ark_api_key", "test-key")
+    monkeypatch.setattr(ai_clients.httpx, "AsyncClient", lambda **_kwargs: Client())
+
+    async def submit_many():
+        client = ai_clients.ArkVideoClient()
+        return await asyncio.gather(*[
+            client.create_video_task(content=[{"type": "text", "text": str(index)}])
+            for index in range(10)
+        ])
+
+    results = asyncio.run(submit_many())
+    assert len(results) == 10
+    assert peak <= 3

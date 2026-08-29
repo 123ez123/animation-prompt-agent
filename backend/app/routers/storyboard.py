@@ -705,6 +705,26 @@ async def batch_render_storyboard(pid: str, body: dict, db: Session = Depends(ge
     jobs = []
     queued_work: list[tuple[str, str, str, dict[str, str], str, list[dict], str]] = []
     batch_id = f"batch_{secrets.token_hex(6)}"
+    batch_client_id = str(body.get("client_request_id") or "").strip()
+    if batch_client_id:
+        requested_client_ids = [
+            f"{batch_client_id}:{str(item.get('segment_id') or '')}"
+            for item in segments if item.get("segment_id")
+        ]
+        prior = (
+            db.query(Job)
+            .filter(
+                Job.project_id == pid,
+                Job.kind == "render_storyboard",
+                Job.client_request_id.in_(requested_client_ids),
+            )
+            .order_by(Job.created_at.asc(), Job.id.asc())
+            .first()
+        )
+        if prior:
+            prior_batch_id = str(_job_result_dict(prior).get("batch_id") or "")
+            if prior_batch_id:
+                batch_id = prior_batch_id
 
     for seg in segments:
         segment_id = seg.get("segment_id", "")
@@ -732,6 +752,25 @@ async def batch_render_storyboard(pid: str, body: dict, db: Session = Depends(ge
             if aid in asset_path_map_global:
                 seg_asset_paths[aid] = asset_path_map_global[aid]
 
+        child_client_id = f"{batch_client_id}:{segment_id}" if batch_client_id else ""
+        submission_key = request_fingerprint({
+            "target": segment_id,
+            "prompt": prompt_text,
+            "model": model_name,
+            "mode": mode,
+            "freeform": False,
+            "ratio": "16:9",
+            "assets": seg_asset_paths,
+            "references": reference_images,
+        })
+        existing = find_active_duplicate(db, pid, "render_storyboard", submission_key, child_client_id)
+        if existing:
+            jobs.append({"segment_id": segment_id, "job_id": existing.id, "reused": True})
+            continue
+        conflict = find_active_target(db, pid, "render_storyboard", "segment_id", segment_id)
+        if conflict:
+            raise HTTPException(409, f"{segment_id} 已有不同参数的构图任务进行中")
+
         job_id = f"job_{secrets.token_hex(6)}"
         # 先完整地把整个批次落库，再启动后台队列。这样接口不会出现只创建了一半
         # 任务却返回错误的情况，页面也始终可以用 jobId 恢复进度。
@@ -745,6 +784,23 @@ async def batch_render_storyboard(pid: str, body: dict, db: Session = Depends(ge
             "canvas_sources": len(reference_images),
             "mode": mode,
         }, ensure_ascii=False)
+        stamp_submission(
+            job,
+            fingerprint=submission_key,
+            client_request_id=child_client_id,
+            provider="runninghub",
+            resume_data={
+                "segment_id": segment_id,
+                "prompt": prompt_text,
+                "asset_path_map": seg_asset_paths,
+                "model": model_name,
+                "reference_images": reference_images,
+                "mode": mode,
+                "freeform": False,
+                "aspect_ratio": "16:9",
+                "batch_id": batch_id,
+            },
+        )
         db.add(job)
         add_operation_log(
             db,
@@ -754,7 +810,7 @@ async def batch_render_storyboard(pid: str, body: dict, db: Session = Depends(ge
             message=f"构图任务已入队：{segment_id}",
             detail={"segment_id": segment_id, "job_id": job_id, "batch_id": batch_id, "reference_count": len(seg_asset_paths) + len(reference_images), "mode": mode},
         )
-        jobs.append({"segment_id": segment_id, "job_id": job_id})
+        jobs.append({"segment_id": segment_id, "job_id": job_id, "reused": False})
         queued_work.append((job_id, segment_id, prompt_text, seg_asset_paths, model_name, reference_images, mode))
 
     if not jobs:

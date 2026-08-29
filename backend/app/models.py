@@ -78,6 +78,15 @@ class Job(Base):
     __tablename__ = "jobs"
     __table_args__ = (
         Index(
+            "ux_jobs_client_request",
+            "project_id",
+            "kind",
+            "client_request_id",
+            unique=True,
+            sqlite_where=text("client_request_id <> ''"),
+            postgresql_where=text("client_request_id <> ''"),
+        ),
+        Index(
             "ux_jobs_active_submission",
             "project_id",
             "kind",

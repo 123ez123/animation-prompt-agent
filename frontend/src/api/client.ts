@@ -313,6 +313,10 @@ export interface JobItem {
   progress?: string | null;
   result?: any;
   created_at: string;
+  provider?: string;
+  provider_task_id?: string;
+  client_request_id?: string;
+  reconcile_attempts?: number;
 }
 export const listJobs = (params?: { project_id?: string; limit?: number }) =>
   api.get("/jobs", { params }).then((r) => r.data as JobItem[]);
@@ -380,7 +384,7 @@ export const batchRenderStoryboard = (
     mode?: string;
   }>,
 ) =>
-  api.post(`/projects/${pid}/storyboard/batch-render`, { segments }).then((r) => r.data);
+  api.post(`/projects/${pid}/storyboard/batch-render`, { segments, client_request_id: clientRequestId() }).then((r) => r.data);
 
 export interface RenderVideoOptions {
   model?: string;

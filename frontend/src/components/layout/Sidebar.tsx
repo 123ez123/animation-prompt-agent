@@ -375,12 +375,13 @@ export default function Sidebar({ collapsed, setCollapsed }: SidebarProps) {
                         <Button size="small" danger type="link">允许重新提交</Button>
                       </Popconfirm>,
                     ]
-                  : active
+                  : active && job.status !== "cancel_requested"
                   ? [
                       ...(returnAction ? [returnAction] : []),
                       <Popconfirm
                         key="cancel"
-                        title="取消这个任务？"
+                        title={job.provider_task_id ? "供应商已经接单，仍要记录停止意图？" : "取消这个任务？"}
+                        description={job.provider_task_id ? "任务可能已经计费，平台无法承诺供应商取消或退款；系统会保留任务号并继续对账。" : "尚未确认供应商接单，平台将停止本地任务。"}
                         onConfirm={() => handleCancel(job.id)}
                         okText="取消任务"
                         cancelText="返回"
@@ -412,6 +413,13 @@ export default function Sidebar({ collapsed, setCollapsed }: SidebarProps) {
                   {new Date(job.created_at).toLocaleString()}
                   {job.project_id ? ` · ${job.project_id}` : ""}
                 </Typography.Text>
+                {(job.provider || job.provider_task_id) && (
+                  <Typography.Paragraph type="secondary" style={{ margin: "3px 0 0", fontSize: 11, wordBreak: "break-all" }}>
+                    {job.provider ? `供应商 ${job.provider}` : ""}
+                    {job.provider_task_id ? `${job.provider ? " · " : ""}任务号 ${job.provider_task_id}` : ""}
+                    {job.reconcile_attempts ? ` · 已对账 ${job.reconcile_attempts} 次` : ""}
+                  </Typography.Paragraph>
+                )}
               </div>
             </List.Item>
           );

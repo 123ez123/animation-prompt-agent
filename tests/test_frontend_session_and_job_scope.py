@@ -63,8 +63,10 @@ def test_director_page_opens_the_assistant_for_segment_statements_only() -> None
 
 def test_sidebar_uses_complete_durable_job_states_and_adaptive_polling() -> None:
     sidebar = read("frontend/src/components/layout/Sidebar.tsx")
-    assert "const ACTIVE_JOB_STATUSES = new Set" in sidebar
+    lifecycle = read("frontend/src/utils/jobLifecycle.ts")
+    assert 'import { ACTIVE_JOB_STATUSES } from "../../utils/jobLifecycle"' in sidebar
     for status in ("submitting", "accepted", "polling", "downloading", "persisting", "cancel_requested"):
-        assert f'"{status}"' in sidebar
+        assert f'"{status}"' in lifecycle
     assert "return list?.length ? 2500 : 15000" in sidebar
     assert "ACTIVE_JOB_STATUSES.has(job.status)" in sidebar
+    assert "const active = ACTIVE_JOB_STATUSES.has(job.status)" in sidebar

@@ -21,6 +21,7 @@ import {
   type ContinuousStoryboardState,
 } from "../api/client";
 import { resolveUrl } from "../api/utils";
+import { isJobTerminal, jobStoppedMessage } from "../utils/jobLifecycle";
 import PageHeader from "../components/layout/PageHeader";
 
 const { TextArea } = Input;
@@ -112,10 +113,10 @@ export default function ContinuousStoryboardPage() {
           stopPolling();
           await load();
           message.success(`${label}已完成`);
-        } else if (["failed", "canceled"].includes(current.status)) {
+        } else if (isJobTerminal(current.status)) {
           stopPolling();
           await load();
-          message.error(current.error || `${label}失败`);
+          message.error(jobStoppedMessage(current.status, current.error, `${label}失败`));
         } else {
           setJob({
             id, label, total: current.result?.total || total,

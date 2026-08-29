@@ -7,6 +7,7 @@ import ExpandableTextArea from "../components/common/ExpandableTextArea";
 import { resolveUrl } from "../api/utils";
 import { analyzeMusicProject, composeAllMusicPrompts, generateAllMusicProject, generateMusicProject, getJob, getMusicProject, getProject, listJobs, saveMusicProject } from "../api/client";
 import { useProjectTaskStatus } from "../hooks/useProjectTaskStatus";
+import { isJobActive, isJobTerminal, jobStoppedMessage } from "../utils/jobLifecycle";
 
 type Draft = { title: string; styles: string; lyrics: string; vocal_mode: "instrumental" | "vocal" | "vocalise" };
 type Cue = Draft & { id: string; segment_ids: string[]; summary?: string; dramatic_function?: string };
@@ -53,14 +54,14 @@ export default function MusicGenerationPage() {
     const pollOnce = async () => {
       try {
         const job = await getJob(jobId);
-        if (job.status === "success" || job.status === "failed" || job.status === "canceled") {
+        if (isJobTerminal(job.status)) {
           if (settled) return;
           settled = true;
           window.clearInterval(musicPollTimers.current[jobId]);
           delete musicPollTimers.current[jobId];
           done();
           await load();
-          if (job.status !== "success") message.error(job.error || "任务失败");
+          if (job.status !== "success") message.error(jobStoppedMessage(job.status, job.error));
         }
       } catch { /* continue polling */ }
     };
@@ -76,7 +77,7 @@ export default function MusicGenerationPage() {
       try {
         const jobs = await listJobs({ project_id: pid, limit: 100 });
         if (disposed) return;
-        for (const job of jobs.filter((item) => item.kind.startsWith("music_") && (item.status === "pending" || item.status === "running"))) {
+        for (const job of jobs.filter((item) => item.kind.startsWith("music_") && isJobActive(item.status))) {
           if (job.kind === "music_analyze") setAnalyzing(true);
           else if (job.kind === "music_compose_all") setComposing(true);
           else { setGenerating(true); setGenerationScope(job.kind === "music_generate_all" ? "all" : "current"); }

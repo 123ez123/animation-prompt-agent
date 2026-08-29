@@ -214,6 +214,24 @@ def test_explicit_resubmit_authorization_closes_unknown_receipt_without_provider
     assert job_submission.find_active_duplicate(db, "p_job", "render_storyboard", fingerprint) is None
 
 
+def test_cancel_cannot_bypass_unknown_paid_task_review(tmp_path):
+    """An ambiguous provider receipt must remain blocked until explicit risk authorization."""
+    db, _ = _session(tmp_path)
+    from backend.app.routers.ai import cancel_job
+    user = User(id="admin", username="admin", name="管理员", password_hash="x", role="admin", active=1)
+    fingerprint = job_submission.request_fingerprint({"node": "n1", "prompt": "paid"})
+    unknown = Job(id="j_unknown_cancel", project_id="p_job", kind="render_storyboard", status="unknown")
+    job_submission.stamp_submission(unknown, fingerprint=fingerprint, provider="runninghub")
+    db.add_all([user, unknown])
+    db.commit()
+
+    response = cancel_job("j_unknown_cancel", db, user)
+
+    assert response["status"] == "unknown"
+    assert db.query(Job).filter_by(id="j_unknown_cancel").one().status == "unknown"
+    assert job_submission.find_active_duplicate(db, "p_job", "render_storyboard", fingerprint) is not None
+
+
 def test_restart_reconciliation_reuses_runninghub_asset_task(tmp_path, monkeypatch):
     db, Session = _session(tmp_path)
     job = Job(id="j_asset", project_id="p_job", kind="asset_image_generate", status="running", runninghub_task_id="rh-1", resume_data=json.dumps({"asset_id": "C01", "body": {"prompt": "locked"}}))

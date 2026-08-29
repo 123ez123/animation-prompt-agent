@@ -31,14 +31,9 @@ import {
 import { useQuery } from "@tanstack/react-query";
 import { listOperationLogs, listProjects, listJobs, cancelJob, reconcileJob, allowJobResubmit, getMe, logout, OperationLogItem, JobItem } from "../../api/client";
 import { useProjectStore } from "../../store/projectStore";
+import { ACTIVE_JOB_STATUSES } from "../../utils/jobLifecycle";
 
 const { Sider } = Layout;
-
-const ACTIVE_JOB_STATUSES = new Set([
-  "created", "submitting", "accepted", "polling", "provider_succeeded",
-  "downloading", "persisting", "pending", "running", "reconciling",
-  "cancel_requested", "recovering",
-]);
 
 interface SidebarProps {
   collapsed: boolean;
@@ -84,6 +79,13 @@ const jobResultPath = (job: JobItem): string | null => {
   return null;
 };
 const STATUS_LABELS: Record<string, string> = {
+  created: "已建立",
+  submitting: "正在提交",
+  accepted: "供应商已接收",
+  polling: "供应商处理中",
+  provider_succeeded: "供应商已完成",
+  downloading: "正在下载",
+  persisting: "正在保存",
   pending: "等待中",
   running: "运行中",
   success: "成功",
@@ -93,6 +95,7 @@ const STATUS_LABELS: Record<string, string> = {
   unknown: "状态未知",
   reconciling: "正在对账",
   recovering: "正在恢复",
+  cancel_requested: "正在取消",
   resubmit_allowed: "已授权重试",
 };
 
@@ -116,6 +119,9 @@ const statusTag = (status: string) => {
     case "resubmit_allowed":
       return <Tag color="orange" style={{ margin: 0 }}>已授权重试</Tag>;
     default:
+      if (ACTIVE_JOB_STATUSES.has(status)) {
+        return <Tag icon={<LoadingOutlined spin />} color="blue" style={{ margin: 0 }}>{STATUS_LABELS[status] || "处理中"}</Tag>;
+      }
       return <Tag color="default" style={{ margin: 0 }}>{status}</Tag>;
   }
 };
@@ -335,7 +341,7 @@ export default function Sidebar({ collapsed, setCollapsed }: SidebarProps) {
       <List
         dataSource={jobs}
         renderItem={(job) => {
-          const active = ["pending", "running", "reconciling", "recovering"].includes(job.status);
+          const active = ACTIVE_JOB_STATUSES.has(job.status);
           const ambiguous = job.status === "unknown";
           const resultPath = jobResultPath(job);
           const returnAction = resultPath ? (

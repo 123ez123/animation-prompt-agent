@@ -19,6 +19,7 @@ import PageHeader from "../components/layout/PageHeader";
 import ExpandableTextArea from "../components/common/ExpandableTextArea";
 import { useProjectTaskStatus } from "../hooks/useProjectTaskStatus";
 import { PersistentOperationReceipt, usePersistentOperationReceipt } from "../components/common/PersistentOperationReceipt";
+import { isJobTerminal, jobStoppedMessage } from "../utils/jobLifecycle";
 
 const REF_ASSET_TYPES = ["location", "character", "prop", "vehicle"];
 
@@ -194,11 +195,21 @@ export default function ArtDirectionPage() {
           setGenerating((prev) => ({ ...prev, [scene]: false }));
           await load();
           message.success(`场景《${scene}》定调图已生成`);
-        } else if (job.status === "failed") {
+        } else if (isJobTerminal(job.status)) {
           stopPoll(scene);
           setGenerating((prev) => ({ ...prev, [scene]: false }));
           await load();
-          message.error(job.error || "定调图生成失败，请检查 API 配置或余额");
+          if (job.status === "unknown" || job.status === "resubmit_allowed") {
+            setAnchors((prev) => ({
+              ...prev,
+              [scene]: {
+                ...(prev[scene] || {}),
+                status: job.status,
+                generation_error: jobStoppedMessage(job.status, job.error, "定调图生成已停止"),
+              },
+            }));
+          }
+          message.error(jobStoppedMessage(job.status, job.error, "定调图生成失败，请检查 API 配置或余额"));
         }
       } catch {
         // 查询偶发失败不打断任务，下一轮继续查。
@@ -538,6 +549,16 @@ export default function ArtDirectionPage() {
                       </Button>
                     </Space>
                   </div>
+                  {(status === "unknown" || status === "resubmit_allowed") && (
+                    <Alert
+                      type="warning"
+                      showIcon
+                      style={{ marginBottom: 8 }}
+                      message="本次生成已停止，等待人工处理"
+                      description={anchor?.generation_error || "请在任务中心核对供应商状态；系统没有自动重新提交。"}
+                      action={<Button size="small" onClick={() => window.dispatchEvent(new CustomEvent("open-task-center"))}>任务中心</Button>}
+                    />
+                  )}
                   {uploadModeScene === group.scene ? (
                     <div
                       className="art-direction-preview"

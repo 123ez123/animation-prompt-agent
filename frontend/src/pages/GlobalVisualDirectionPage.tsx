@@ -9,6 +9,7 @@ import {
   selectGlobalVisualSkill, selectGlobalVisualVersion, uploadGlobalVisualImage,
   listAssetStyleSkills, type AssetStyleSkill,
 } from "../api/client";
+import { isJobTerminal, jobStoppedMessage } from "../utils/jobLifecycle";
 
 type VisualVersion = { id: string; image_path: string; prompt?: string; source?: string; created_at?: string };
 type VisualCard = {
@@ -129,7 +130,7 @@ export default function GlobalVisualDirectionPage() {
     const check = async () => {
       try {
         const job = await getJob(jobId);
-        if (["success", "failed", "canceled"].includes(job.status)) {
+        if (isJobTerminal(job.status)) {
           window.clearInterval(pollers.current[pollerKey]);
           delete pollers.current[pollerKey];
           setBusy((prev) => ({ ...prev, [pollerKey]: false }));
@@ -138,7 +139,7 @@ export default function GlobalVisualDirectionPage() {
           if (notify) {
             const successText = task === "draft" ? "视觉圣经与整套定调提示词已生成" : task === "rewrite" ? "AI 已按客户意见生成新版提示词" : "候选定调图已生成，请确认版本后再发布";
             const failedText = task === "draft" ? "视觉圣经起草失败" : task === "rewrite" ? "AI 修改提示词失败" : "定调图生成失败";
-            job.status === "success" ? message.success(successText) : message.error(job.error || failedText);
+            job.status === "success" ? message.success(successText) : message.error(jobStoppedMessage(job.status, job.error, failedText));
           }
         }
       } catch { /* 下轮继续；临时查询失败不能清除持久任务反馈。 */ }

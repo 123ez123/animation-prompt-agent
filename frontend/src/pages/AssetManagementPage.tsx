@@ -56,6 +56,7 @@ import ExpandableTextArea from "../components/common/ExpandableTextArea";
 import { getApiErrorMessage, showApiErrorModal } from "../utils/apiErrorModal";
 import { useProjectTaskStatus } from "../hooks/useProjectTaskStatus";
 import { PersistentOperationReceipt, usePersistentOperationReceipt } from "../components/common/PersistentOperationReceipt";
+import { isJobTerminal, jobStoppedMessage } from "../utils/jobLifecycle";
 
 const { Dragger } = Upload;
 
@@ -531,10 +532,10 @@ export default function AssetManagementPage() {
           setVoiceLoading((prev) => ({ ...prev, [aid]: false }));
           const assetType = nextAsset?.type || assets.find((a) => a.id === aid)?.type;
           message.success(`${aid} ${assetType === "sound" ? "音色样本" : "AI 概念图"}已生成`);
-        } else if (job.status === "failed") {
+        } else if (isJobTerminal(job.status)) {
           completedAssetJobs.current.add(jobId);
           stopAssetJobPoll(aid);
-          const errorText = job.error || "生成失败，请检查 API 配置或余额";
+          const errorText = jobStoppedMessage(job.status, job.error, "生成失败，请检查 API 配置或余额");
           mergeAssetState(aid, { generation_status: "failed", generation_error: errorText, renderJobId: "" });
           setGenLoading((prev) => ({ ...prev, [aid]: false }));
           setVoiceLoading((prev) => ({ ...prev, [aid]: false }));
@@ -786,7 +787,7 @@ export default function AssetManagementPage() {
           } catch {
             // 拉取失败不打断轮询
           }
-          if (job.status === "success" || job.status === "failed") {
+          if (isJobTerminal(job.status)) {
             clearInterval(pollBatch);
             setBatchGenerating(false);
             void batchTaskStatus.refresh();
@@ -797,7 +798,7 @@ export default function AssetManagementPage() {
                 `批量生成完成：成功 ${r.succeeded?.length || 0}，失败 ${r.failed?.length || 0}，跳过 ${r.skipped?.length || 0}`,
               );
             } else {
-              message.error(job.error || "批量生成失败");
+              message.error(jobStoppedMessage(job.status, job.error, "批量生成失败"));
             }
             load();
           }

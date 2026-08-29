@@ -2759,7 +2759,10 @@ def cancel_job(job_id: str, db: Session = Depends(get_db), user: User = Depends(
         raise HTTPException(404, "任务不存在")
     if not can_access_project(db, job.project_id, user):
         raise HTTPException(404, "任务不存在")
-    if job.status in {"success", "failed", "canceled"}:
+    # `unknown` is an operator-review hold for a possibly accepted paid task.
+    # Turning it into `canceled` would remove duplicate-submission protection
+    # without the explicit fee-risk confirmation required by allow-resubmit.
+    if job.status in {"success", "failed", "canceled", "unknown", "resubmit_allowed"}:
         return {"ok": True, "job_id": job.id, "status": job.status}
     job.status = "canceled"
     job.error = "用户取消任务"

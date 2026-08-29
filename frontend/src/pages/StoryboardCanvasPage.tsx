@@ -75,6 +75,7 @@ import { resolveUrl } from "../api/utils";
 import ExpandableTextArea from "../components/common/ExpandableTextArea";
 import { CANVAS_MODEL_CAPABILITIES, evaluateGenerationSpec, type GenerationOperation } from "../utils/canvasGenerationSpec";
 import { evaluateCanvasConnection } from "../utils/canvasConnectionPolicy";
+import { isJobTerminal, jobStoppedMessage } from "../utils/jobLifecycle";
 import {
   collectInputImages,
   collectInputMedia,
@@ -4242,7 +4243,7 @@ export default function StoryboardCanvasPage() {
         const poll = async () => {
           try {
             const job = await getJob(jobId);
-            if (job.status === "success" || job.status === "failed") {
+            if (isJobTerminal(job.status)) {
               setRenderingJobs((prev) => {
                 const next = new Set(prev);
                 next.delete(segmentId);
@@ -4280,14 +4281,15 @@ export default function StoryboardCanvasPage() {
                   setNodesVersion((v) => v + 1);
                 }
               } else {
-                if (!showApiErrorModal(job.error || "未知错误", "image", `${segmentId} 生成失败`)) {
-                  message.error(`${segmentId} 生成失败: ${job.error || "未知错误"}`);
+                const errorText = jobStoppedMessage(job.status, job.error, "图片生成失败");
+                if (!showApiErrorModal(errorText, "image", `${segmentId} 生成失败`)) {
+                  message.error(`${segmentId} 生成失败: ${errorText}`);
                 }
                 setCanvasNodes((nds) =>
                   nds.map((n: any) =>
                     n.id === segmentId
                       && (!n.data?.renderJobId || n.data.renderJobId === jobId)
-                      ? { ...n, data: { ...n.data, isRendering: false, renderJobId: null } }
+                      ? { ...n, data: { ...n.data, isRendering: false, renderJobId: null, status: "failed", generationError: errorText } }
                               : n,
                           ),
                         );
@@ -4646,7 +4648,7 @@ export default function StoryboardCanvasPage() {
               void startCanvasJobPoll(j.jobId, async () => {
                 try {
                   const job = await getJob(j.jobId);
-                  if (job.status === "success" || job.status === "failed") {
+                  if (isJobTerminal(job.status)) {
                     completed++;
                     setBatchDone(completed);
                     setRenderingJobs((prev) => {
@@ -4679,7 +4681,7 @@ export default function StoryboardCanvasPage() {
                         setNodesVersion((v) => v + 1);
                       }
                     } else {
-                      failedItems.push({ segmentId: j.segmentId, error: job.error || "图片生成失败" });
+                      failedItems.push({ segmentId: j.segmentId, error: jobStoppedMessage(job.status, job.error, "图片生成失败") });
                     }
                     return true;
                   }

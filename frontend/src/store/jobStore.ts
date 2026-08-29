@@ -1,9 +1,9 @@
 import { create } from "zustand";
 import { getJob } from "../api/client";
+import { isJobTerminal } from "../utils/jobLifecycle";
 
 const JOB_STORAGE_KEY = "animation_prompt_agent_active_jobs";
 const LEGACY_JOB_STORAGE_KEY = "animation_prompt_agent_active_job";
-const TERMINAL_STATUSES = new Set(["success", "failed", "canceled"]);
 
 export interface JobState {
   jobId: string;
@@ -29,7 +29,7 @@ interface JobStore {
 }
 
 function isTrackable(job: JobState): boolean {
-  return Boolean(job.jobId) && !TERMINAL_STATUSES.has(job.status || "");
+  return Boolean(job.jobId) && !isJobTerminal(job.status);
 }
 
 function normalizeJob(value: any): JobState | null {
@@ -151,7 +151,7 @@ export const useJobStore = create<JobStore>((set, get) => {
           const job = await getJob(id);
           const current = get().activeById[id];
           // 取消等终态是用户刚做出的操作，不能被一个较早发出的轮询响应回写。
-          if (!current || TERMINAL_STATUSES.has(current.status || "")) return;
+          if (!current || isJobTerminal(current.status)) return;
           const next: JobState = {
             ...current,
             status: job.status as JobState["status"],

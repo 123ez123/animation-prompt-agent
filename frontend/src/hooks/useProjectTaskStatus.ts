@@ -1,11 +1,11 @@
 import { useCallback, useEffect, useMemo, useState } from "react";
 import { listJobs, type JobItem } from "../api/client";
+import { isJobActive } from "../utils/jobLifecycle";
 
 // These are durable server states, not just component-local animations.  A
 // restart reconciliation must continue to drive loading feedback after remount.
 // `unknown` is a stopped reconciliation hold, not an in-progress operation.
 // The backend still protects it from accidental duplicate paid submission.
-const ACTIVE = new Set(["created", "submitting", "accepted", "polling", "provider_succeeded", "downloading", "persisting", "pending", "running", "reconciling", "cancel_requested", "recovering"]);
 
 /**
  * Durable page-level task feedback.
@@ -38,7 +38,7 @@ export function useProjectTaskStatus(pid: string | undefined, kinds: string[]) {
 
   useEffect(() => { void refresh(); }, [refresh]);
 
-  const runningJobs = useMemo(() => jobs.filter((job) => ACTIVE.has(job.status)), [jobs]);
+  const runningJobs = useMemo(() => jobs.filter((job) => isJobActive(job.status)), [jobs]);
   const latestJob = jobs[0] || null;
 
   useEffect(() => {

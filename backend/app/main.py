@@ -18,6 +18,7 @@ from .models import Base, Document, Job, Project, ProjectFolder, User, UserSessi
 from .services.auth import can_access_project, migrate_legacy_users
 from .routers import admin_system, ai, art_direction, assets, auth, chat, continuous_storyboard, documents, global_visual_direction, logs, music, projects, settings, storyboard, video_blueprint
 from .services.document_backups import register_document_backup_events
+from .services.operation_logs import reset_operation_actor, set_operation_actor
 
 # 创建数据库表
 Base.metadata.create_all(bind=engine)
@@ -33,6 +34,21 @@ with SessionLocal() as _bootstrap_db:
         _bootstrap_db.commit()
 
 app = FastAPI(title="动画制作准备 Agent", version="0.1.0")
+
+
+def _tenant_project_id(path: str) -> str:
+    """Extract a project id from every project-scoped API or file route.
+
+    Imported and legacy projects are not guaranteed to use the current ``p_``
+    prefix, so authorization must be based on route shape rather than an ID
+    naming convention.
+    """
+    parts = path.strip("/").split("/")
+    if len(parts) >= 3 and parts[:2] == ["api", "projects"]:
+        return "" if parts[2] in {"folders", "trash"} else parts[2]
+    if len(parts) >= 2 and parts[0] == "files":
+        return parts[1]
+    return ""
 
 
 @app.exception_handler(IntegrityError)
@@ -52,26 +68,29 @@ async def database_integrity_conflict(_request: Request, exc: IntegrityError):
 async def enforce_tenant_boundary(request: Request, call_next):
     """所有 API 都需要登录；项目与文件链接由后端统一做归属校验。"""
     path = request.url.path
-    if app_settings.auth_dev_bypass or path in {"/api/health", "/api/auth/login"} or not (path.startswith("/api/") or path.startswith("/files/")):
+    if path in {"/api/health", "/api/auth/login"} or not (path.startswith("/api/") or path.startswith("/files/")):
         return await call_next(request)
-    header = request.headers.get("Authorization", "")
-    token = header[7:].strip() if header.startswith("Bearer ") else request.cookies.get("animation_session", "")
     with SessionLocal() as db:
-        session = db.query(UserSession).filter(UserSession.token == token).first() if token else None
-        user = db.query(User).filter(User.id == session.user_id, User.active == 1).first() if session and session.expires_at > __import__("datetime").datetime.now().isoformat() else None
+        if app_settings.auth_dev_bypass:
+            user = db.query(User).filter(User.role == "admin", User.active == 1).order_by(User.created_at.asc()).first()
+        else:
+            header = request.headers.get("Authorization", "")
+            session_token = header[7:].strip() if header.startswith("Bearer ") else request.cookies.get("animation_session", "")
+            session = db.query(UserSession).filter(UserSession.token == session_token).first() if session_token else None
+            user = db.query(User).filter(User.id == session.user_id, User.active == 1).first() if session and session.expires_at > __import__("datetime").datetime.now().isoformat() else None
         if not user:
             return JSONResponse(status_code=401, content={"detail": "请先登录"})
         if user.role == "viewer" and request.method not in {"GET", "HEAD", "OPTIONS"} and path != "/api/auth/logout":
             return JSONResponse(status_code=403, content={"detail": "只读角色不能修改项目内容"})
-        parts = path.strip("/").split("/")
-        project_id = ""
-        if len(parts) >= 3 and parts[:2] == ["api", "projects"] and parts[2].startswith("p_"):
-            project_id = parts[2]
-        elif len(parts) >= 2 and parts[0] == "files" and parts[1].startswith("p_"):
-            project_id = parts[1]
+        project_id = _tenant_project_id(path)
         if project_id and not can_access_project(db, project_id, user):
             return JSONResponse(status_code=404, content={"detail": "项目不存在或无权访问"})
-    return await call_next(request)
+        actor_id, actor_name = user.id, user.name
+    actor_token = set_operation_actor(actor_id, actor_name)
+    try:
+        return await call_next(request)
+    finally:
+        reset_operation_actor(actor_token)
 
 
 @app.on_event("startup")

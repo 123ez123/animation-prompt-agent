@@ -52,6 +52,9 @@ class Settings:
     # with AUTH_DEV_BYPASS=true, but a missing environment variable must never
     # turn a production deployment into an anonymous write-enabled service.
     auth_dev_bypass: bool = _env("AUTH_DEV_BYPASS", "false").strip().lower() in {"1", "true", "yes", "on"}
+    # The fixed-credential account exists only for deliberate local test runs.
+    # It is disabled (and its sessions revoked) in every normal deployment.
+    enable_codex_test_account: bool = _env("ENABLE_CODEX_TEST_ACCOUNT", "false").strip().lower() in {"1", "true", "yes", "on"}
     # ── Kimi LLM (primary) ──
     llm_api_key: str = _env("LLM_API_KEY", "")
     llm_api_base: str = _env("LLM_API_BASE", "https://api.kimi.com/coding/v1")

@@ -18,8 +18,12 @@ logger = logging.getLogger(__name__)
 _actor_context: ContextVar[tuple[str | None, str] | None] = ContextVar("operation_log_actor", default=None)
 
 
-def set_operation_actor(user_id: str | None, user_name: str) -> None:
-    _actor_context.set((user_id, user_name or "系统"))
+def set_operation_actor(user_id: str | None, user_name: str):
+    return _actor_context.set((user_id, user_name or "系统"))
+
+
+def reset_operation_actor(token) -> None:
+    _actor_context.reset(token)
 
 
 def add_operation_log(

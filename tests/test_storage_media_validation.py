@@ -1,9 +1,11 @@
+import asyncio
 from io import BytesIO
 
 import pytest
 from PIL import Image
 
-from backend.app.services.storage_backend import validate_downloaded_media
+from backend.app.config import settings
+from backend.app.services.storage_backend import LocalStorageBackend, validate_downloaded_media
 
 
 def _png() -> bytes:
@@ -28,3 +30,13 @@ def test_invalid_provider_media_is_rejected_before_persistence(path, content, me
 
 def test_minimal_recognized_audio_header_is_accepted():
     validate_downloaded_media("music/track.mp3", b"ID3" + b"\0" * 32)
+
+
+def test_local_storage_rejects_relative_path_escape(monkeypatch, tmp_path):
+    monkeypatch.setattr(settings, "data_dir", tmp_path / "data")
+    storage = LocalStorageBackend()
+
+    with pytest.raises(ValueError, match="不安全"):
+        asyncio.run(storage.save("p_safe", "../outside.txt", b"private"))
+
+    assert not (settings.data_dir / "projects" / "outside.txt").exists()

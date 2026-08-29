@@ -69,7 +69,17 @@ class LocalStorageBackend(StorageBackend):
     """本地文件系统 — 图片写入 data/projects/{pid}/ 目录。"""
 
     def _target(self, project_id: str, relative_path: str) -> Path:
-        return settings.data_dir / "projects" / project_id / relative_path
+        projects_root = (settings.data_dir / "projects").resolve()
+        project_root = (projects_root / project_id).resolve()
+        target = (project_root / relative_path).resolve()
+        try:
+            project_root.relative_to(projects_root)
+            target.relative_to(project_root)
+        except ValueError as exc:
+            raise ValueError("不安全的存储路径") from exc
+        if project_root == projects_root or target == project_root:
+            raise ValueError("不安全的存储路径")
+        return target
 
     async def save(self, project_id: str, relative_path: str, content: bytes) -> str:
         target = self._target(project_id, relative_path)

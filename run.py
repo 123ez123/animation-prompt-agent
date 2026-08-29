@@ -28,13 +28,22 @@ def _lan_ip() -> str:
         return "127.0.0.1"
 
 
+def effective_bind_host(configured_host: str, auth_dev_bypass: bool) -> str:
+    """Never expose administrator bypass mode to another machine."""
+    if auth_dev_bypass and configured_host.strip().lower() not in {"127.0.0.1", "localhost", "::1"}:
+        return "127.0.0.1"
+    return configured_host
+
+
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description="启动动画制作准备 Agent Web 版")
     parser.add_argument("--reload", action="store_true", help="开发模式：监听文件改动自动重启（会中断运行中的后台任务）")
     args = parser.parse_args()
 
     ip = _lan_ip()
+    bind_host = effective_bind_host(settings.host, settings.auth_dev_bypass)
     reload_note = "⚠️ reload=ON（开发模式，后台任务可能被中断）" if args.reload else "reload=OFF（生产模式）"
+    security_note = "免登录模式已限制为仅本机访问" if bind_host != settings.host else "访问边界按当前配置启用"
     print(f"""
 ╔══════════════════════════════════════════════╗
 ║     动画制作准备 Agent Web 版                ║
@@ -44,13 +53,14 @@ if __name__ == "__main__":
 ║  API  文档: http://localhost:{settings.port}/docs     ║
 ║                                              ║
 ║  {reload_note:<44}║
+║  {security_note:<44}║
 ║  按 Ctrl+C 停止服务                          ║
 ╚══════════════════════════════════════════════╝
     """)
 
     uvicorn.run(
         "app.main:app",
-        host=settings.host,
+        host=bind_host,
         port=settings.port,
         reload=args.reload,
         reload_dirs=[str(Path(__file__).parent / "backend" / "app")] if args.reload else None,

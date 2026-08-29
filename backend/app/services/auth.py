@@ -90,26 +90,31 @@ def create_session(db: Session, user: User) -> dict:
 
 def migrate_legacy_users(db: Session) -> None:
     """一次性复制旧项目用户。仅 admin 账号保留管理员，测试账号不导入。"""
-    if db.query(User).count():
-        return
-    legacy = Path(r"D:\codex\shot-review-platform-windows-deploy\projects\.auth\shot-review-auth.sqlite")
-    if legacy.exists():
-        source = sqlite3.connect(str(legacy))
-        source.row_factory = sqlite3.Row
-        try:
-            rows = source.execute("SELECT id, username, name, password_hash, role, active, created_at, updated_at FROM users").fetchall()
-            for row in rows:
-                username = str(row["username"] or "")
-                if username.startswith("__codex_") or username.startswith("codex_") or not username:
-                    continue
-                role = "admin" if username == "admin" else OLD_ROLE_MAP.get(str(row["role"]), "producer")
-                db.add(User(id=str(row["id"]), username=username, name=str(row["name"] or username), password_hash=str(row["password_hash"]), role=role, active=int(row["active"]), created_at=str(row["created_at"]), updated_at=str(row["updated_at"])))
-        finally:
-            source.close()
-        # 先落库再检查默认账号，避免 SQLAlchemy 的待写入对象与查询结果不同步。
-        db.flush()
-    if not db.query(User).filter(User.role == "admin").first():
-        db.add(User(id="user_admin", username="admin", name="管理员", password_hash=_hash_password("admin123"), role="admin"))
-    if not db.query(User).filter(User.username == CODEX_TEST_USERNAME).first():
-        db.add(User(id="user_codex_test", username=CODEX_TEST_USERNAME, name="Codex 测试账号", password_hash=_hash_password(CODEX_TEST_PASSWORD), role="producer"))
+    if not db.query(User).count():
+        legacy = Path(r"D:\codex\shot-review-platform-windows-deploy\projects\.auth\shot-review-auth.sqlite")
+        if legacy.exists():
+            source = sqlite3.connect(str(legacy))
+            source.row_factory = sqlite3.Row
+            try:
+                rows = source.execute("SELECT id, username, name, password_hash, role, active, created_at, updated_at FROM users").fetchall()
+                for row in rows:
+                    username = str(row["username"] or "")
+                    if username.startswith("__codex_") or username.startswith("codex_") or not username:
+                        continue
+                    role = "admin" if username == "admin" else OLD_ROLE_MAP.get(str(row["role"]), "producer")
+                    db.add(User(id=str(row["id"]), username=username, name=str(row["name"] or username), password_hash=str(row["password_hash"]), role=role, active=int(row["active"]), created_at=str(row["created_at"]), updated_at=str(row["updated_at"])))
+            finally:
+                source.close()
+            # 先落库再检查默认账号，避免 SQLAlchemy 的待写入对象与查询结果不同步。
+            db.flush()
+        if not db.query(User).filter(User.role == "admin").first():
+            db.add(User(id="user_admin", username="admin", name="管理员", password_hash=_hash_password("admin123"), role="admin"))
+
+    test_user = db.query(User).filter(User.username == CODEX_TEST_USERNAME).first()
+    if settings.enable_codex_test_account:
+        if not test_user:
+            db.add(User(id="user_codex_test", username=CODEX_TEST_USERNAME, name="Codex 测试账号", password_hash=_hash_password(CODEX_TEST_PASSWORD), role="producer"))
+    elif test_user:
+        test_user.active = 0
+        db.query(UserSession).filter(UserSession.user_id == test_user.id).delete(synchronize_session=False)
     db.commit()

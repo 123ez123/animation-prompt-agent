@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import json
+import hashlib
 import os
 import shutil
 import sqlite3
@@ -138,7 +139,22 @@ def create_backup_async(mode: str, actor_id: str, actor_name: str) -> dict:
                     target_db.close()
                     source_db.close()
 
-                manifest = {"id": backup_id, "created_at": _now(), "mode": mode, "app": "animation-prompt-agent", "format": 1}
+                snapshot_path = temp_dir / "app.db"
+                check_db = sqlite3.connect(str(snapshot_path))
+                try:
+                    integrity = check_db.execute("PRAGMA integrity_check").fetchone()
+                finally:
+                    check_db.close()
+                if not integrity or str(integrity[0]).lower() != "ok":
+                    raise RuntimeError(f"数据库快照完整性检查失败：{integrity[0] if integrity else '无结果'}")
+                manifest = {
+                    "id": backup_id,
+                    "created_at": _now(),
+                    "mode": mode,
+                    "app": "animation-prompt-agent",
+                    "format": 2,
+                    "database_sha256": hashlib.sha256(snapshot_path.read_bytes()).hexdigest(),
+                }
                 (temp_dir / "manifest.json").write_text(json.dumps(manifest, ensure_ascii=False, indent=2), "utf-8")
                 _write_json(BACKUP_STATUS_FILE, {**initial, "progress": "正在压缩备份文件"})
                 with zipfile.ZipFile(destination, "w", zipfile.ZIP_DEFLATED, compresslevel=6) as archive:

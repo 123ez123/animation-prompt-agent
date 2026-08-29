@@ -29,6 +29,7 @@ from ..services.provenance import stable_fingerprint
 from ..services.job_submission import find_active_duplicate, find_active_target, request_fingerprint, stamp_submission
 from ..services.character_scale import canonical_height_m, character_scale_entries, scale_contract_text
 from ..services.storage import project_data_dir, storyboard_dir
+from ..services.document_backups import backup_document_snapshot
 
 router = APIRouter(prefix="/api/projects/{pid}/storyboard", tags=["storyboard"])
 
@@ -510,6 +511,7 @@ def save_storyboard(
         else:
             # 条件更新是跨 Worker 的最终保护。即使两个进程同时通过上面的读取，
             # 也只有一个能把相同版本推进到下一版。
+            previous_data_str = doc.data
             updated = db.query(Document).filter(
                 Document.id == doc.id,
                 Document.version == expected_version,
@@ -525,6 +527,13 @@ def save_storyboard(
                     status_code=409,
                     detail=f"画布已被其他页面更新（当前版本 {latest_version}）。为避免覆盖新内容，本次保存已停止，请刷新后继续。",
                 )
+            # SQLAlchemy bulk update 不触发 Document.before_update，因此这里
+            # 必须显式保留旧内容；否则恰恰是新版前端的并发安全保存没有快照。
+            try:
+                backup_document_snapshot(pid, "storyboard", current_version, previous_data_str)
+            except OSError:
+                # 快照是最后一道恢复保护，磁盘异常不能反向破坏已通过并发校验的保存。
+                pass
             doc.version = next_version
     else:
         if expected_version not in {None, 0}:

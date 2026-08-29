@@ -12,6 +12,7 @@ from ..database import get_db
 from ..models import Job, User
 from ..services.auth import require_admin
 from ..services.operation_logs import add_operation_log
+from ..services.job_submission import ACTIVE_STATUSES
 from ..services.system_control import backup_path, backup_status, control_request, create_backup_async, launcher_status, list_backups, request_control
 
 router = APIRouter(prefix="/api/admin/system", tags=["admin-system"], dependencies=[Depends(require_admin)])
@@ -22,7 +23,10 @@ class BackupCreate(BaseModel):
 
 
 def _running_jobs(db: Session) -> int:
-    return db.query(Job).filter(Job.status.in_(["pending", "running"])).count()
+    # `unknown` is a stopped operator-review hold; every other durable active
+    # phase can still mutate the database or media tree and must block control
+    # operations that require a stable snapshot.
+    return db.query(Job).filter(Job.status.in_(sorted(ACTIVE_STATUSES - {"unknown"}))).count()
 
 
 @router.get("/status")
@@ -64,6 +68,9 @@ def backups():
 @router.post("/backups", status_code=202)
 def create_backup(body: BackupCreate, admin: User = Depends(require_admin), db: Session = Depends(get_db)):
     mode = body.mode if body.mode in {"core", "full"} else "core"
+    running = _running_jobs(db)
+    if running:
+        raise HTTPException(409, f"当前有 {running} 个生成任务运行中，请等待完成后再创建一致性备份")
     try:
         task = create_backup_async(mode, admin.id, admin.name)
     except RuntimeError as exc:

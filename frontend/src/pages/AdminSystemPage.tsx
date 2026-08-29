@@ -34,6 +34,7 @@ export default function AdminSystemPage() {
   const current = status.data;
   const task = backups.data?.task || current?.backup_task;
   const launcherInfo = current?.launcher?.status || {};
+  const hasRunningJobs = Number(current?.running_jobs || 0) > 0;
 
   return <div className="page-enter admin-system-page" style={{ width: "100%", padding: "8px 0 40px" }}>
     <div className="page-header" style={{ marginBottom: 18 }}>
@@ -55,13 +56,14 @@ export default function AdminSystemPage() {
         </Descriptions>
         {!current?.launcher.online && <Alert type="info" showIcon style={{ marginTop: 12 }} message="网页重启尚不可用" description="请以后使用 start-platform.bat 启动，外部启动器在线后网页才能安全重启。" />}
         <Popconfirm title="确认重启平台？" description="正在使用平台的人会短暂断开；存在运行中任务时后端会拒绝重启。" onConfirm={() => restartMutation.mutate()}>
-          <Button danger style={{ marginTop: 16 }} loading={restartMutation.isPending} disabled={!current?.launcher.online}>重启平台</Button>
+          <Button danger style={{ marginTop: 16 }} loading={restartMutation.isPending} disabled={!current?.launcher.online || hasRunningJobs}>重启平台</Button>
         </Popconfirm>
       </Card></Col>
 
       <Col xs={24} lg={12}><Card title={<Space><DatabaseOutlined />数据备份</Space>}>
         <Typography.Paragraph type="secondary">核心备份保存数据库和系统配置；完整备份额外保存全部项目图片、声音和视频。</Typography.Paragraph>
-        <Space wrap><Button type="primary" loading={backupMutation.isPending || task?.status === "running"} onClick={() => backupMutation.mutate("core")}>创建核心备份</Button><Button loading={backupMutation.isPending || task?.status === "running"} onClick={() => backupMutation.mutate("full")}>创建完整备份</Button></Space>
+        {hasRunningJobs && <Alert type="warning" showIcon style={{ marginBottom: 12 }} message={`有 ${current?.running_jobs} 个生成任务仍在运行`} description="为保证数据库与媒体文件属于同一时点，任务结束前暂停备份、恢复和重启。" />}
+        <Space wrap><Button type="primary" disabled={hasRunningJobs} loading={backupMutation.isPending || task?.status === "running"} onClick={() => backupMutation.mutate("core")}>创建核心备份</Button><Button disabled={hasRunningJobs} loading={backupMutation.isPending || task?.status === "running"} onClick={() => backupMutation.mutate("full")}>创建完整备份</Button></Space>
         {task?.status && <Alert style={{ marginTop: 14 }} type={task.status === "failed" ? "error" : task.status === "success" ? "success" : "info"} showIcon message={String(task.progress || task.status)} description={task.error ? String(task.error) : undefined} />}
       </Card></Col>
     </Row>
@@ -71,7 +73,7 @@ export default function AdminSystemPage() {
         { title: "创建时间", dataIndex: "created_at", render: (v) => v ? new Date(v).toLocaleString() : "—" },
         { title: "类型", dataIndex: "mode", render: (v) => <Tag color={v === "full" ? "purple" : "blue"}>{v === "full" ? "完整" : "核心"}</Tag> },
         { title: "大小", dataIndex: "size", render: formatSize },
-        { title: "操作", render: (_, item) => <Space><Button icon={<CloudDownloadOutlined />} href={`/api/admin/system/backups/${encodeURIComponent(item.id)}/download`}>下载</Button><Popconfirm title="恢复这个备份？" description="当前数据会被替换，平台会自动重启。建议先创建最新备份。" okText="确认恢复" okButtonProps={{ danger: true }} onConfirm={() => restoreMutation.mutate(item.id)}><Button danger disabled={!current?.launcher.online || (current?.running_jobs || 0) > 0}>恢复</Button></Popconfirm></Space> },
+        { title: "操作", render: (_, item) => <Space><Button icon={<CloudDownloadOutlined />} href={`/api/admin/system/backups/${encodeURIComponent(item.id)}/download`}>下载</Button><Popconfirm title="恢复这个备份？" description="当前数据会被替换，平台会自动重启。建议先创建最新备份。" okText="确认恢复" okButtonProps={{ danger: true }} onConfirm={() => restoreMutation.mutate(item.id)}><Button danger disabled={!current?.launcher.online || hasRunningJobs}>恢复</Button></Popconfirm></Space> },
       ]} />
     </Card>
   </div>;

@@ -3,7 +3,9 @@
 from __future__ import annotations
 
 import json
+import hashlib
 import shutil
+import sqlite3
 import subprocess
 import sys
 import time
@@ -86,6 +88,34 @@ def safe_extract(archive: zipfile.ZipFile, destination: Path) -> None:
     archive.extractall(destination)
 
 
+def validate_manifest(manifest: object, backup_id: str) -> dict:
+    if not isinstance(manifest, dict):
+        raise RuntimeError("备份清单无效")
+    if manifest.get("app") != "animation-prompt-agent":
+        raise RuntimeError("备份清单不属于当前平台")
+    if manifest.get("mode") not in {"core", "full"}:
+        raise RuntimeError("备份清单模式无效")
+    if manifest.get("format") not in {1, 2}:
+        raise RuntimeError("备份清单版本不受支持")
+    if str(manifest.get("id") or "") != backup_id:
+        raise RuntimeError("备份清单 ID 与文件不一致")
+    return manifest
+
+
+def validate_sqlite_database(path: Path) -> None:
+    try:
+        connection = sqlite3.connect(f"file:{path.as_posix()}?mode=ro", uri=True)
+        try:
+            result = connection.execute("PRAGMA integrity_check").fetchone()
+            if not result or str(result[0]).lower() != "ok":
+                raise RuntimeError(f"数据库完整性检查失败：{result[0] if result else '无结果'}")
+            connection.execute("SELECT name FROM sqlite_master LIMIT 1").fetchone()
+        finally:
+            connection.close()
+    except (sqlite3.DatabaseError, OSError) as exc:
+        raise RuntimeError(f"数据库完整性检查失败：{exc}") from exc
+
+
 def restore_backup(backup_id: str) -> None:
     backup_path = BACKUP_DIR / f"{Path(backup_id).stem}.zip"
     if not backup_path.exists():
@@ -95,39 +125,60 @@ def restore_backup(backup_id: str) -> None:
     shutil.rmtree(staging, ignore_errors=True)
     shutil.rmtree(previous, ignore_errors=True)
     staging.mkdir(parents=True)
-    with zipfile.ZipFile(backup_path) as archive:
-        if "manifest.json" not in archive.namelist() or "data/app.db" not in archive.namelist():
-            raise RuntimeError("备份格式无效")
-        manifest = json.loads(archive.read("manifest.json"))
-        safe_extract(archive, staging)
-    restored_data = staging / "data"
     current_data = ROOT / "data"
-    # 核心备份不包含大型媒体。恢复时以当前 data 为底，再覆盖数据库和配置，
-    # 绝不能因为恢复核心备份而删除项目图片、声音或视频。
-    if manifest.get("mode") == "core" and current_data.exists():
-        merged = staging / "merged-data"
-        shutil.copytree(current_data, merged)
-        for item in restored_data.rglob("*"):
-            relative = item.relative_to(restored_data)
-            target = merged / relative
-            if item.is_dir():
-                target.mkdir(parents=True, exist_ok=True)
-            else:
-                target.parent.mkdir(parents=True, exist_ok=True)
-                shutil.copy2(item, target)
-        shutil.rmtree(restored_data)
-        merged.replace(restored_data)
+    swapped = False
     try:
-        if current_data.exists():
-            current_data.replace(previous)
-        restored_data.replace(current_data)
-    except Exception:
-        if not current_data.exists() and previous.exists():
-            previous.replace(current_data)
-        raise
+        with zipfile.ZipFile(backup_path) as archive:
+            if "manifest.json" not in archive.namelist() or "data/app.db" not in archive.namelist():
+                raise RuntimeError("备份格式无效")
+            broken_member = archive.testzip()
+            if broken_member:
+                raise RuntimeError(f"备份文件校验失败：{broken_member}")
+            try:
+                manifest = validate_manifest(json.loads(archive.read("manifest.json")), backup_id)
+            except (json.JSONDecodeError, UnicodeDecodeError) as exc:
+                raise RuntimeError("备份清单无效") from exc
+            safe_extract(archive, staging)
+        restored_data = staging / "data"
+        restored_db = restored_data / "app.db"
+        validate_sqlite_database(restored_db)
+        expected_hash = str(manifest.get("database_sha256") or "")
+        if int(manifest.get("format") or 0) >= 2:
+            actual_hash = hashlib.sha256(restored_db.read_bytes()).hexdigest()
+            if not expected_hash or actual_hash != expected_hash:
+                raise RuntimeError("备份数据库摘要校验失败")
+
+        # 核心备份不包含大型媒体。恢复时以当前 data 为底，再覆盖数据库和配置，
+        # 绝不能因为恢复核心备份而删除项目图片、声音或视频。
+        if manifest.get("mode") == "core" and current_data.exists():
+            merged = staging / "merged-data"
+            shutil.copytree(current_data, merged)
+            for item in restored_data.rglob("*"):
+                relative = item.relative_to(restored_data)
+                target = merged / relative
+                if item.is_dir():
+                    target.mkdir(parents=True, exist_ok=True)
+                else:
+                    target.parent.mkdir(parents=True, exist_ok=True)
+                    shutil.copy2(item, target)
+            shutil.rmtree(restored_data)
+            merged.replace(restored_data)
+
+        try:
+            if current_data.exists():
+                current_data.replace(previous)
+            restored_data.replace(current_data)
+            swapped = True
+        except Exception:
+            if current_data.exists() and previous.exists():
+                shutil.rmtree(current_data, ignore_errors=True)
+            if not current_data.exists() and previous.exists():
+                previous.replace(current_data)
+            raise
     finally:
         shutil.rmtree(staging, ignore_errors=True)
-    shutil.rmtree(previous, ignore_errors=True)
+        if swapped:
+            shutil.rmtree(previous, ignore_errors=True)
 
 
 def main() -> int:

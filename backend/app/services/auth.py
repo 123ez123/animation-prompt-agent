@@ -31,6 +31,11 @@ def _hash_password(password: str) -> str:
     return f"scrypt:{salt}:{digest}"
 
 
+# Unknown and inactive accounts still perform one real scrypt verification so
+# response timing cannot cheaply reveal which usernames exist.
+DUMMY_PASSWORD_HASH = _hash_password(secrets.token_urlsafe(24))
+
+
 def verify_password(password: str, stored: str) -> bool:
     try:
         method, salt, expected = stored.split(":", 2)
@@ -81,11 +86,42 @@ def can_access_project(db: Session, project_id: str, user: User) -> bool:
 
 
 def create_session(db: Session, user: User) -> dict:
+    current = now()
+    db.query(UserSession).filter(
+        UserSession.user_id == user.id,
+        UserSession.expires_at <= current.isoformat(),
+    ).delete(synchronize_session=False)
+    active_sessions = (
+        db.query(UserSession)
+        .filter(UserSession.user_id == user.id)
+        .order_by(UserSession.created_at.desc(), UserSession.token.desc())
+        .all()
+    )
+    # Retain nine existing devices so the newly issued session keeps the
+    # per-account total bounded at ten.
+    for stale_session in active_sessions[9:]:
+        db.delete(stale_session)
     token = f"sess_{secrets.token_urlsafe(32)}"
-    expires = now() + timedelta(days=30)
+    expires = current + timedelta(days=30)
     db.add(UserSession(token=token, user_id=user.id, expires_at=expires.isoformat()))
     db.commit()
     return {"token": token, "expires_at": expires.isoformat(), "user": public_user(user)}
+
+
+def create_bootstrap_admin(db: Session) -> User:
+    """Create the first administrator without any source-known password."""
+    password = settings.bootstrap_admin_password
+    if len(password) < 12:
+        raise RuntimeError("全新安装必须设置至少 12 位的 BOOTSTRAP_ADMIN_PASSWORD")
+    admin = User(
+        id="user_admin",
+        username="admin",
+        name="管理员",
+        password_hash=_hash_password(password),
+        role="admin",
+    )
+    db.add(admin)
+    return admin
 
 
 def migrate_legacy_users(db: Session) -> None:
@@ -108,7 +144,7 @@ def migrate_legacy_users(db: Session) -> None:
             # 先落库再检查默认账号，避免 SQLAlchemy 的待写入对象与查询结果不同步。
             db.flush()
         if not db.query(User).filter(User.role == "admin").first():
-            db.add(User(id="user_admin", username="admin", name="管理员", password_hash=_hash_password("admin123"), role="admin"))
+            create_bootstrap_admin(db)
 
     test_user = db.query(User).filter(User.username == CODEX_TEST_USERNAME).first()
     if settings.enable_codex_test_account:

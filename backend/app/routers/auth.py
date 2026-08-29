@@ -11,14 +11,15 @@ from sqlalchemy.orm import Session
 
 from ..database import get_db
 from ..models import User, UserSession
-from ..services.auth import ROLES, _hash_password, create_session, current_user, public_user, require_admin, verify_password
+from ..services.auth import DUMMY_PASSWORD_HASH, ROLES, _hash_password, create_session, current_user, public_user, require_admin, verify_password
+from ..services.login_security import login_rate_limiter
 from ..services.operation_logs import add_operation_log
 
 router = APIRouter(prefix="/api/auth", tags=["auth"])
 
 class LoginBody(BaseModel):
-    username: str
-    password: str
+    username: str = Field(min_length=1, max_length=64)
+    password: str = Field(min_length=1, max_length=128)
 
 class UserCreate(BaseModel):
     username: str = Field(min_length=2, max_length=64)
@@ -33,14 +34,39 @@ class UserUpdate(BaseModel):
     active: bool | None = None
 
 @router.post("/login")
-def login(body: LoginBody, response: Response, db: Session = Depends(get_db)):
-    user = db.query(User).filter(User.username == body.username.strip(), User.active == 1).first()
-    if not user or not verify_password(body.password, user.password_hash):
+def login(body: LoginBody, request: Request, response: Response, db: Session = Depends(get_db)):
+    username = body.username.strip()
+    client_ip = request.client.host if request.client else "unknown"
+    retry_after = login_rate_limiter.retry_after(username, client_ip)
+    if retry_after:
+        raise HTTPException(429, "登录尝试过多，请稍后再试", headers={"Retry-After": str(retry_after)})
+
+    user = db.query(User).filter(User.username == username).first()
+    password_valid = verify_password(body.password, user.password_hash if user else DUMMY_PASSWORD_HASH)
+    if not user or not user.active or not password_valid:
+        login_rate_limiter.record_failure(username, client_ip)
+        add_operation_log(
+            db,
+            action="auth.login.failed",
+            status="warning",
+            message="登录失败",
+            detail={"username": username, "client_ip": client_ip},
+        )
+        db.commit()
         raise HTTPException(401, "账号或密码不正确")
+    login_rate_limiter.record_success(username)
     result = create_session(db, user)
-    add_operation_log(db, action="auth.login", message="登录平台", actor_id=user.id, actor_name=user.name)
+    add_operation_log(db, action="auth.login", message="登录平台", detail={"client_ip": client_ip}, actor_id=user.id, actor_name=user.name)
     db.commit()
-    response.set_cookie("animation_session", result["token"], httponly=True, samesite="lax", max_age=30 * 24 * 3600)
+    response.set_cookie(
+        "animation_session",
+        result["token"],
+        httponly=True,
+        secure=request.url.scheme == "https",
+        samesite="lax",
+        max_age=30 * 24 * 3600,
+        path="/",
+    )
     return result
 
 @router.post("/logout")
@@ -77,14 +103,18 @@ def update_user(user_id: str, body: UserUpdate, admin: User = Depends(require_ad
     user = db.query(User).filter(User.id == user_id).first()
     if not user: raise HTTPException(404, "用户不存在")
     if user.id == admin.id and body.active is False: raise HTTPException(400, "不能停用当前管理员账号")
+    if user.id == admin.id and body.role is not None and body.role != "admin": raise HTTPException(400, "不能取消当前唯一管理员的管理员角色")
     if body.role == "admin" and user.id != admin.id: raise HTTPException(400, "系统只允许一个管理员")
     if body.name is not None: user.name = body.name.strip()
-    if body.password: user.password_hash = _hash_password(body.password)
+    password_changed = bool(body.password)
+    if body.password:
+        user.password_hash = _hash_password(body.password)
+        db.query(UserSession).filter(UserSession.user_id == user.id).delete(synchronize_session=False)
     if body.role is not None: user.role = body.role
     if body.active is not None:
         user.active = 1 if body.active else 0
         if not user.active: db.query(UserSession).filter(UserSession.user_id == user.id).delete()
     user.updated_at = datetime.now().isoformat(timespec="seconds")
-    add_operation_log(db, action="admin.user.update", message=f"更新用户：{user.name}", detail={"user_id": user.id, "role": user.role, "active": bool(user.active)}, actor_id=admin.id, actor_name=admin.name)
+    add_operation_log(db, action="admin.user.update", message=f"更新用户：{user.name}", detail={"user_id": user.id, "role": user.role, "active": bool(user.active), "password_changed": password_changed}, actor_id=admin.id, actor_name=admin.name)
     db.commit()
     return {"user": public_user(user)}

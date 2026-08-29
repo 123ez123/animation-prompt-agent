@@ -123,9 +123,9 @@ export default function UserManagementPage() {
         confirmLoading={save.isPending}
       >
         <Form form={form} layout="vertical" onFinish={(values) => save.mutate(values)}>
-          <Form.Item name="name" label="姓名" rules={[{ required: true }]}><Input /></Form.Item>
-          {!editing && <Form.Item name="username" label="账号" rules={[{ required: true }]}><Input /></Form.Item>}
-          <Form.Item name="password" label={editing ? "重置密码（留空不修改）" : "密码"} rules={editing ? [] : [{ required: true, min: 8 }]}><Input.Password /></Form.Item>
+          <Form.Item name="name" label="姓名" rules={[{ required: true, max: 80 }]}><Input maxLength={80} /></Form.Item>
+          {!editing && <Form.Item name="username" label="账号" rules={[{ required: true, min: 2, max: 64 }]}><Input maxLength={64} autoComplete="username" /></Form.Item>}
+          <Form.Item name="password" label={editing ? "重置密码（留空不修改）" : "密码"} rules={editing ? [{ max: 128 }] : [{ required: true, min: 8, max: 128 }]}><Input.Password maxLength={128} autoComplete="new-password" /></Form.Item>
           <Form.Item name="role" label="角色"><Select options={editing?.role === "admin" ? [{ value: "admin", label: "管理员" }] : roles} /></Form.Item>
           {editing && editing.role !== "admin" && <Form.Item name="active" label="启用账号" valuePropName="checked"><Switch /></Form.Item>}
         </Form>

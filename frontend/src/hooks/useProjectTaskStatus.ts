@@ -26,7 +26,7 @@ export function useProjectTaskStatus(pid: string | undefined, kinds: string[]) {
     }
     setLoading(true);
     try {
-      const all = await listJobs({ project_id: pid, limit: 100 });
+      const all = await listJobs({ project_id: pid, kinds: kindKey, limit: 100 });
       const allowed = new Set(kinds);
       setJobs(all
         .filter((job) => allowed.has(job.kind))

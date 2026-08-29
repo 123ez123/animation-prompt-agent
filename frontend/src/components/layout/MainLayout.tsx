@@ -1,8 +1,9 @@
 import { Outlet, useParams } from "react-router-dom";
-import { useEffect, useState } from "react";
+import { lazy, Suspense, useEffect, useState } from "react";
 import { Layout } from "antd";
 import Sidebar from "./Sidebar";
-import AgentDrawer from "../agent/AgentDrawer";
+
+const AgentDrawer = lazy(() => import("../agent/AgentDrawer"));
 
 const { Content } = Layout;
 
@@ -36,7 +37,7 @@ export default function MainLayout() {
           <Outlet />
         </Content>
       </Layout>
-      {pid && <AgentDrawer pid={pid} />}
+      {pid && <Suspense fallback={null}><AgentDrawer pid={pid} /></Suspense>}
     </Layout>
   );
 }

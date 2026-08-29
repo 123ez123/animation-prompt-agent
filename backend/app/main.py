@@ -36,6 +36,15 @@ with SessionLocal() as _bootstrap_db:
 app = FastAPI(title="动画制作准备 Agent", version="0.1.0")
 
 
+@app.middleware("http")
+async def cache_hashed_frontend_assets(request: Request, call_next):
+    """Vite 文件名带内容哈希，可跨页面和发布长期复用。"""
+    response = await call_next(request)
+    if request.url.path.startswith("/assets/") and response.status_code == 200:
+        response.headers["Cache-Control"] = "public, max-age=31536000, immutable"
+    return response
+
+
 def _tenant_project_id(path: str) -> str:
     """Extract a project id from every project-scoped API or file route.
 

@@ -318,7 +318,7 @@ export interface JobItem {
   client_request_id?: string;
   reconcile_attempts?: number;
 }
-export const listJobs = (params?: { project_id?: string; limit?: number }) =>
+export const listJobs = (params?: { project_id?: string; limit?: number; active_only?: boolean; kinds?: string }) =>
   api.get("/jobs", { params }).then((r) => r.data as JobItem[]);
 export const getJob = (jobId: string) =>
   api.get(`/jobs/${jobId}`).then((r) => r.data);

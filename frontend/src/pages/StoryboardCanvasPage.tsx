@@ -75,7 +75,7 @@ import { resolveUrl } from "../api/utils";
 import ExpandableTextArea from "../components/common/ExpandableTextArea";
 import { CANVAS_MODEL_CAPABILITIES, evaluateGenerationSpec, type GenerationOperation } from "../utils/canvasGenerationSpec";
 import { evaluateCanvasConnection } from "../utils/canvasConnectionPolicy";
-import { isJobTerminal, jobStoppedMessage } from "../utils/jobLifecycle";
+import { ACTIVE_JOB_STATUSES, isJobTerminal, jobStoppedMessage } from "../utils/jobLifecycle";
 import {
   collectInputImages,
   collectInputMedia,
@@ -3489,8 +3489,15 @@ export default function StoryboardCanvasPage() {
   const [batchVideoRendering, setBatchVideoRendering] = useState(false);
   const [batchVideoTotal, setBatchVideoTotal] = useState(0);
   const [batchVideoDone, setBatchVideoDone] = useState(0);
-  const storyboardTaskStatus = useProjectTaskStatus(pid, ["render_storyboard"]);
-  const videoTaskStatus = useProjectTaskStatus(pid, ["render_video"]);
+  const mediaTaskStatus = useProjectTaskStatus(pid, ["render_storyboard", "render_video"]);
+  const storyboardJobs = useMemo(
+    () => mediaTaskStatus.jobs.filter((job) => job.kind === "render_storyboard"),
+    [mediaTaskStatus.jobs],
+  );
+  const videoJobs = useMemo(
+    () => mediaTaskStatus.jobs.filter((job) => job.kind === "render_video"),
+    [mediaTaskStatus.jobs],
+  );
 
   const [canvasNodes, setCanvasNodes] = useState<Node[]>([]);
   const [canvasEdges, setCanvasEdges] = useState<Edge[]>([]);
@@ -5072,12 +5079,12 @@ export default function StoryboardCanvasPage() {
                 canUndo={canUndo}
                 canRedo={canRedo}
                 onBatchRender={handleBatchRender}
-                batchRendering={batchRendering || storyboardTaskStatus.isRunning}
-                batchTotal={batchTotal || storyboardTaskStatus.jobs.filter((job) => job.status === "pending" || job.status === "running").length}
+                batchRendering={batchRendering || storyboardJobs.some((job) => ACTIVE_JOB_STATUSES.has(job.status))}
+                batchTotal={batchTotal || storyboardJobs.filter((job) => ACTIVE_JOB_STATUSES.has(job.status)).length}
                 batchDone={batchDone}
                 onBatchVideoRender={handleBatchVideoRender}
-                batchVideoRendering={batchVideoRendering || videoTaskStatus.isRunning}
-                batchVideoTotal={batchVideoTotal || videoTaskStatus.jobs.filter((job) => job.status === "pending" || job.status === "running").length}
+                batchVideoRendering={batchVideoRendering || videoJobs.some((job) => ACTIVE_JOB_STATUSES.has(job.status))}
+                batchVideoTotal={batchVideoTotal || videoJobs.filter((job) => ACTIVE_JOB_STATUSES.has(job.status)).length}
                 batchVideoDone={batchVideoDone}
                 saveTimerRef={saveTimerRef}
                 nodesVersion={nodesVersion}

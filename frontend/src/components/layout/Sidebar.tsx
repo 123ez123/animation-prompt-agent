@@ -178,8 +178,7 @@ export default function Sidebar({ collapsed, setCollapsed }: SidebarProps) {
   const { data: activeJobs = [] } = useQuery<JobItem[]>({
     queryKey: ["active-jobs-indicator"],
     queryFn: async () => {
-      const allJobs = await listJobs({ limit: 80 });
-      return allJobs.filter((job) => ACTIVE_JOB_STATUSES.has(job.status));
+      return listJobs({ limit: 80, active_only: true });
     },
     // 活跃时保持及时反馈；空闲时降频，并继续依靠窗口聚焦自动刷新。
     // 这样不会让每个已打开页面在没有任务时持续高频请求后台。

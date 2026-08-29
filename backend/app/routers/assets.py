@@ -2402,7 +2402,15 @@ def serve_file(project_id: str, relative_path: str, thumb: int | None = None):
             media_type="image/webp",
             headers={"Cache-Control": "public, max-age=31536000, immutable"},
         )
-    return FileResponse(path)
+    # 生成结果用 job ID 固化在文件名中，不会被覆盖，可以长期缓存；
+    # 手工上传等兼容路径可能被同名替换，只做短缓存并要求重新验证。
+    versioned = "-job_" in path.name or bool(re.search(r"--\d{8}(?:[_-]\d{6})?[-_]", path.name))
+    cache_control = (
+        "private, max-age=31536000, immutable"
+        if versioned
+        else "private, max-age=60, must-revalidate"
+    )
+    return FileResponse(path, headers={"Cache-Control": cache_control})
 
 
 @router.post("/api/projects/{pid}/upload-image")

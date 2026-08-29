@@ -37,7 +37,7 @@ from ..services.project_context import get_project_visual_style
 from ..services.provenance import stable_fingerprint
 from ..services.job_recovery import get_resume_data, set_resume_data
 from ..services.character_scale import canonical_height_m, character_scale_entries, normalize_height_m, scale_contract_text
-from ..services.job_submission import durable_sync_receipt, find_active_duplicate, request_fingerprint, stamp_submission
+from ..services.job_submission import ACTIVE_STATUSES, durable_sync_receipt, find_active_duplicate, request_fingerprint, stamp_submission
 
 logger = logging.getLogger(__name__)
 
@@ -2708,6 +2708,8 @@ def _provider_task_id(job: Job, result: dict | None) -> str:
 def list_jobs(
     project_id: str | None = Query(default=None),
     limit: int = Query(default=50, ge=1, le=200),
+    active_only: bool = False,
+    kinds: str = "",
     db: Session = Depends(get_db),
     user: User = Depends(current_user),
 ) -> list[JobListItem]:
@@ -2716,6 +2718,12 @@ def list_jobs(
         query = query.filter(Job.project_id.in_(db.query(Project.id).filter(Project.owner_id == user.id)))
     if project_id:
         query = query.filter(Job.project_id == project_id)
+    if active_only:
+        # unknown 是人工核对挂起：仍参与计费防重，但不应显示为正在运行。
+        query = query.filter(Job.status.in_(sorted(ACTIVE_STATUSES - {"unknown"})))
+    kind_values = [value.strip() for value in kinds.split(",") if value.strip()][:30]
+    if kind_values:
+        query = query.filter(Job.kind.in_(kind_values))
     # 待对账和运行中任务不能被大量历史成功记录挤出任务中心。
     operational_priority = case(
         (Job.status == "unknown", 0),

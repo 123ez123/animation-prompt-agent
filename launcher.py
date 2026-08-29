@@ -95,11 +95,49 @@ def validate_manifest(manifest: object, backup_id: str) -> dict:
         raise RuntimeError("备份清单不属于当前平台")
     if manifest.get("mode") not in {"core", "full"}:
         raise RuntimeError("备份清单模式无效")
-    if manifest.get("format") not in {1, 2}:
+    if manifest.get("format") not in {1, 2, 3}:
         raise RuntimeError("备份清单版本不受支持")
     if str(manifest.get("id") or "") != backup_id:
         raise RuntimeError("备份清单 ID 与文件不一致")
     return manifest
+
+
+def validate_archive_inventory(archive: zipfile.ZipFile, manifest: dict) -> None:
+    if int(manifest.get("format") or 0) < 3:
+        return
+    declared = manifest.get("files")
+    if not isinstance(declared, list) or not declared:
+        raise RuntimeError("备份文件清单无效")
+
+    expected: dict[str, tuple[int, str]] = {}
+    for item in declared:
+        if not isinstance(item, dict):
+            raise RuntimeError("备份文件清单无效")
+        path = str(item.get("path") or "")
+        try:
+            size = int(item.get("size"))
+        except (TypeError, ValueError) as exc:
+            raise RuntimeError("备份文件清单无效") from exc
+        crc32 = str(item.get("crc32") or "").lower()
+        valid_crc32 = len(crc32) == 8 and all(character in "0123456789abcdef" for character in crc32)
+        if not path.startswith("data/") or path.endswith("/") or size < 0 or path in expected or not valid_crc32:
+            raise RuntimeError("备份文件清单无效")
+        expected[path] = (size, crc32)
+
+    actual: dict[str, tuple[int, str]] = {}
+    for info in archive.infolist():
+        if info.is_dir() or info.filename == "manifest.json":
+            continue
+        if info.filename in actual:
+            raise RuntimeError("备份文件清单存在重复路径")
+        actual[info.filename] = (info.file_size, f"{info.CRC:08x}")
+
+    if expected.keys() != actual.keys():
+        raise RuntimeError("备份文件清单与压缩包内容不一致")
+    for path, (size, crc32) in expected.items():
+        actual_size, actual_crc32 = actual[path]
+        if size != actual_size or crc32 != actual_crc32:
+            raise RuntimeError(f"备份文件清单校验失败：{path}")
 
 
 def validate_sqlite_database(path: Path) -> None:
@@ -116,7 +154,28 @@ def validate_sqlite_database(path: Path) -> None:
         raise RuntimeError(f"数据库完整性检查失败：{exc}") from exc
 
 
+def recover_interrupted_restore() -> None:
+    """Repair the only ambiguous state left by a process crash during data swap."""
+    current_data = ROOT / "data"
+    staging = SYSTEM_DIR / "restore-staging"
+    previous = SYSTEM_DIR / "restore-previous-data"
+
+    if previous.exists():
+        if current_data.exists():
+            # The restored directory was already installed; only cleanup was
+            # interrupted. The current directory is the completed new state.
+            shutil.rmtree(previous)
+        else:
+            # The process stopped after moving current data out of the way but
+            # before installing the validated restore. Put the known-good data
+            # back before validating or attempting any later restore.
+            current_data.parent.mkdir(parents=True, exist_ok=True)
+            previous.replace(current_data)
+    shutil.rmtree(staging, ignore_errors=True)
+
+
 def restore_backup(backup_id: str) -> None:
+    recover_interrupted_restore()
     backup_path = BACKUP_DIR / f"{Path(backup_id).stem}.zip"
     if not backup_path.exists():
         raise RuntimeError("备份文件不存在")
@@ -138,6 +197,7 @@ def restore_backup(backup_id: str) -> None:
                 manifest = validate_manifest(json.loads(archive.read("manifest.json")), backup_id)
             except (json.JSONDecodeError, UnicodeDecodeError) as exc:
                 raise RuntimeError("备份清单无效") from exc
+            validate_archive_inventory(archive, manifest)
             safe_extract(archive, staging)
         restored_data = staging / "data"
         restored_db = restored_data / "app.db"
@@ -202,6 +262,13 @@ def main() -> int:
     child: subprocess.Popen | None = None
     last_request = ""
     try:
+        try:
+            recover_interrupted_restore()
+        except Exception as exc:
+            message = f"检测到未完成的恢复，但自动恢复旧数据失败：{exc}"
+            print(message)
+            update_status(None, running=False, recovery_error=message)
+            return 1
         while True:
             if child is None or child.poll() is not None:
                 child = start_child()

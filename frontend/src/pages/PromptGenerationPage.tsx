@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useRef, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { useNavigate, useParams } from "react-router-dom";
 import {
   Typography,
@@ -16,6 +16,7 @@ import {
   Popconfirm,
   Modal,
   Input,
+  Pagination,
 } from "antd";
 import { RobotOutlined, CopyOutlined, CheckCircleOutlined, DeleteOutlined, LoadingOutlined, FormOutlined, ReloadOutlined, StopOutlined, PictureOutlined, CommentOutlined } from "@ant-design/icons";
 import {
@@ -45,6 +46,8 @@ interface PromptItem {
   scene: string;
   duration: number;
 }
+
+const PROMPT_INDEX_PAGE_SIZE = 60;
 
 // “生成规格”是下游构图/视频读取时长、画幅、镜头数的固定契约。用户编辑时按
 // End 键只会跳到当前行末，可能把补充要求插到标题和规格之间；保存时将规格行
@@ -77,6 +80,7 @@ export default function PromptGenerationPage() {
   const [isDirty, setIsDirty] = useState(false);
   const [copiedId, setCopiedId] = useState<string | null>(null);
   const [activePromptId, setActivePromptId] = useState<string | null>(null);
+  const [promptIndexPage, setPromptIndexPage] = useState(1);
   const [videoPromptSkills, setVideoPromptSkills] = useState<VideoPromptSkill[]>([]);
   const [videoPromptSkillId, setVideoPromptSkillId] = useState("animation");
   const [videoPromptSkillVersion, setVideoPromptSkillVersion] = useState(0);
@@ -233,6 +237,23 @@ export default function PromptGenerationPage() {
     );
     setIsDirty(true);
   };
+
+  const selectedPromptId = activePromptId || prompts[0]?.segment_id || "";
+  const selectedPromptIndex = useMemo(
+    () => prompts.findIndex((item) => item.segment_id === selectedPromptId),
+    [prompts, selectedPromptId],
+  );
+  const visiblePromptStart = (promptIndexPage - 1) * PROMPT_INDEX_PAGE_SIZE;
+  const visiblePrompts = useMemo(
+    () => prompts.slice(visiblePromptStart, visiblePromptStart + PROMPT_INDEX_PAGE_SIZE),
+    [prompts, visiblePromptStart],
+  );
+
+  useEffect(() => {
+    if (selectedPromptIndex < 0) return;
+    const selectedPage = Math.floor(selectedPromptIndex / PROMPT_INDEX_PAGE_SIZE) + 1;
+    setPromptIndexPage((current) => current === selectedPage ? current : selectedPage);
+  }, [selectedPromptIndex]);
 
   const handleDeletePrompt = async (segmentId: string) => {
     if (!pid) return;
@@ -500,7 +521,8 @@ export default function PromptGenerationPage() {
               <Tag>{prompts.length} 段</Tag>
             </div>
             <div className="prompt-segment-strip">
-              {prompts.map((item, idx) => {
+              {visiblePrompts.map((item, visibleIndex) => {
+                const idx = visiblePromptStart + visibleIndex;
                 const isCurrent = jobRunning && currentSeg === item.segment_id;
                 const wasJustDone = !jobRunning && trackedJob?.result?.progress && idx < trackedJob.result.progress;
                 const isSelected = (activePromptId || prompts[0]?.segment_id) === item.segment_id;
@@ -527,11 +549,27 @@ export default function PromptGenerationPage() {
                 );
               })}
             </div>
+            {prompts.length > PROMPT_INDEX_PAGE_SIZE && (
+              <div className="prompt-index-pagination">
+                <Typography.Text type="secondary">
+                  {visiblePromptStart + 1}-{Math.min(visiblePromptStart + PROMPT_INDEX_PAGE_SIZE, prompts.length)}
+                </Typography.Text>
+                <Pagination
+                  simple
+                  size="small"
+                  current={promptIndexPage}
+                  pageSize={PROMPT_INDEX_PAGE_SIZE}
+                  total={prompts.length}
+                  showSizeChanger={false}
+                  onChange={setPromptIndexPage}
+                />
+              </div>
+            )}
           </div>
 
           <div className="prompt-editor-column">
-            {prompts.filter((item) => item.segment_id === (activePromptId || prompts[0]?.segment_id)).map((item) => {
-              const idx = prompts.findIndex((prompt) => prompt.segment_id === item.segment_id);
+            {prompts.filter((item) => item.segment_id === selectedPromptId).map((item) => {
+              const idx = selectedPromptIndex;
               const isCurrent = jobRunning && currentSeg === item.segment_id;
               const wasJustDone = !jobRunning && trackedJob?.result?.progress && idx < trackedJob.result.progress;
               const isCopied = copiedId === item.segment_id;

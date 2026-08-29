@@ -183,6 +183,12 @@ interface CanvasViewport {
   zoom: number;
 }
 
+type CanvasNodeDetail = "full" | "compact" | "minimal";
+
+function canvasDetailForZoom(zoom: number): CanvasNodeDetail {
+  return zoom < 0.3 ? "minimal" : zoom < 0.7 ? "compact" : "full";
+}
+
 const viewportCache = new Map<string, CanvasViewport>();
 
 /**
@@ -956,7 +962,9 @@ function InnerCanvas({
   const [edges, setEdges, onEdgesChangeRaw] = useEdgesState(initialEdges);
   const { fitView, setCenter, zoomIn, zoomOut, getZoom, screenToFlowPosition } = useReactFlow();
   const [zoomLevel, setZoomLevel] = useState(100);
-  const [nodeDetail, setNodeDetail] = useState<"full" | "compact" | "minimal">("full");
+  const [nodeDetail, setNodeDetail] = useState<CanvasNodeDetail>(
+    () => canvasDetailForZoom(savedViewport?.zoom ?? 0.8),
+  );
   const [saveStatus, setSaveStatus] = useState<"saved" | "dirty" | "saving" | "failed" | "conflict">("saved");
   const [isNodeDragging, setIsNodeDragging] = useState(false);
   const [draggingNodeId, setDraggingNodeId] = useState<string | null>(null);
@@ -1166,7 +1174,7 @@ function InnerCanvas({
 
   // 高频缩放事件只在跨越 LOD 阈值时更新 React 状态；不会逐帧重渲染画布。
   const handleMove = useCallback((_: unknown, viewport: CanvasViewport) => {
-    const nextDetail = viewport.zoom < 0.3 ? "minimal" : viewport.zoom < 0.7 ? "compact" : "full";
+    const nextDetail = canvasDetailForZoom(viewport.zoom);
     setNodeDetail((current) => current === nextDetail ? current : nextDetail);
   }, []);
 

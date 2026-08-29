@@ -930,6 +930,26 @@ html, body, #root {
   font-weight: 650;
 }
 
+.prompt-index-pagination {
+  min-height: 44px;
+  padding: 6px 8px;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 4px;
+  border-top: 1px solid var(--border-default);
+  font-size: 11px;
+}
+
+.prompt-index-pagination .ant-pagination-simple {
+  margin: 0;
+  white-space: nowrap;
+}
+
+.prompt-index-pagination .ant-pagination-simple-pager input {
+  width: 32px;
+}
+
 .prompt-index-row:hover,
 .prompt-index-row.selected {
   background: rgba(183, 243, 74, 0.08) !important;

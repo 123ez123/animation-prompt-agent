@@ -34,6 +34,12 @@ import { useProjectStore } from "../../store/projectStore";
 
 const { Sider } = Layout;
 
+const ACTIVE_JOB_STATUSES = new Set([
+  "created", "submitting", "accepted", "polling", "provider_succeeded",
+  "downloading", "persisting", "pending", "running", "reconciling",
+  "cancel_requested", "recovering",
+]);
+
 interface SidebarProps {
   collapsed: boolean;
   setCollapsed: Dispatch<SetStateAction<boolean>>;
@@ -167,9 +173,14 @@ export default function Sidebar({ collapsed, setCollapsed }: SidebarProps) {
     queryKey: ["active-jobs-indicator"],
     queryFn: async () => {
       const allJobs = await listJobs({ limit: 80 });
-      return allJobs.filter((job) => job.status === "pending" || job.status === "running");
+      return allJobs.filter((job) => ACTIVE_JOB_STATUSES.has(job.status));
     },
-    refetchInterval: 2500,
+    // 活跃时保持及时反馈；空闲时降频，并继续依靠窗口聚焦自动刷新。
+    // 这样不会让每个已打开页面在没有任务时持续高频请求后台。
+    refetchInterval: (query) => {
+      const list = query.state.data as JobItem[] | undefined;
+      return list?.length ? 2500 : 15000;
+    },
   });
 
   const { data: operationLogs = [], isLoading: logsLoading } = useQuery<OperationLogItem[]>({
@@ -192,7 +203,7 @@ export default function Sidebar({ collapsed, setCollapsed }: SidebarProps) {
     enabled: centerOpen,
     refetchInterval: (query) => {
       const list = query.state.data as JobItem[] | undefined;
-      return list?.some((j) => ["pending", "running", "reconciling", "recovering"].includes(j.status)) ? 2000 : false;
+      return list?.some((j) => ACTIVE_JOB_STATUSES.has(j.status)) ? 2000 : false;
     },
   });
 
@@ -225,7 +236,7 @@ export default function Sidebar({ collapsed, setCollapsed }: SidebarProps) {
     }
   };
 
-  const runningCount = jobs.filter((j) => ["pending", "running", "reconciling", "recovering"].includes(j.status)).length;
+  const runningCount = jobs.filter((j) => ACTIVE_JOB_STATUSES.has(j.status)).length;
   const successCount = jobs.filter((j) => j.status === "success").length;
   const failedCount = jobs.filter((j) => j.status === "failed").length;
 

@@ -59,3 +59,12 @@ def test_director_page_opens_the_assistant_for_segment_statements_only() -> None
     assert "directingAssistantRequest" in store
     assert 'setActiveMode("directing")' in drawer
     assert "不会修改整集导演总阐述" in drawer
+
+
+def test_sidebar_uses_complete_durable_job_states_and_adaptive_polling() -> None:
+    sidebar = read("frontend/src/components/layout/Sidebar.tsx")
+    assert "const ACTIVE_JOB_STATUSES = new Set" in sidebar
+    for status in ("submitting", "accepted", "polling", "downloading", "persisting", "cancel_requested"):
+        assert f'"{status}"' in sidebar
+    assert "return list?.length ? 2500 : 15000" in sidebar
+    assert "ACTIVE_JOB_STATUSES.has(job.status)" in sidebar

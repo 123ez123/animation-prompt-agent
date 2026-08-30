@@ -618,7 +618,7 @@ export default function SettingsModal({ open, onClose, initialTab = "basic", pag
       <div className="page-enter workspace-page settings-page">
         <div className="settings-page-header">
           <div>
-            <Typography.Title level={2} style={{ margin: 0 }}><SettingOutlined /> 设置</Typography.Title>
+            <Typography.Title level={1} style={{ margin: 0 }}><SettingOutlined /> 设置</Typography.Title>
             <Text type="secondary">管理模型服务、生成能力与制作 Skill</Text>
           </div>
           <Space>

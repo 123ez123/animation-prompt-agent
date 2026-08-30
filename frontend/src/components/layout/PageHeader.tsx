@@ -34,6 +34,7 @@ export default function PageHeader({ icon, title, subtitle, breadcrumb, extra }:
             items={breadcrumb.map((seg) => ({
               title: seg.path ? (
                 <a
+                  href={seg.path}
                   onClick={(e) => {
                     e.preventDefault();
                     if (seg.path) navigate(seg.path);
@@ -53,7 +54,7 @@ export default function PageHeader({ icon, title, subtitle, breadcrumb, extra }:
         {/* Title with icon */}
         <div className="page-header-title">
           {icon}
-          <Typography.Title level={3}>{title}</Typography.Title>
+          <Typography.Title level={1}>{title}</Typography.Title>
         </div>
 
         {/* Subtitle */}

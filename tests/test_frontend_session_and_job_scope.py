@@ -120,3 +120,22 @@ def test_project_folder_filters_scroll_instead_of_crushing_labels() -> None:
     assert 'aria-label="用户管理"' in sidebar
     assert 'aria-label="系统管理"' in sidebar
     assert 'aria-label="退出登录"' in sidebar
+
+
+def test_phase_one_workspace_polish_preserves_readability_and_action_hierarchy() -> None:
+    styles = read("frontend/src/styles/global.css")
+    header = read("frontend/src/components/layout/PageHeader.tsx")
+    continuous = read("frontend/src/pages/ContinuousStoryboardPage.tsx")
+    music = read("frontend/src/pages/MusicGenerationPage.tsx")
+    art = read("frontend/src/pages/ArtDirectionPage.tsx")
+
+    assert "--text-muted: #8b95a3" in styles
+    assert '<Typography.Title level={1}>{title}</Typography.Title>' in header
+    assert ".page-header-left {\n    flex-basis: auto;" in styles
+    assert "grid-template-columns: 240px minmax(0, 1fr)" in styles
+    assert 'className="production-sequence-actions"' in continuous
+    assert 'type={promptsReady ? "primary" : "default"}' in continuous
+    assert 'aria-label="选择连续分镜剧情段"' in continuous
+    assert 'className="compact-success-alert"' in music
+    assert 'className="compact-success-alert"' in art
+    assert 'className="art-direction-skill-select"' in art

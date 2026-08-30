@@ -274,17 +274,17 @@ export default function ContinuousStoryboardPage() {
         title={`${project?.name || "项目"} · 连续分镜`}
         subtitle="为单集生成一张完整的 4/9/16 格连续分镜板和配套视频提示词；不在此页面生成视频。"
         breadcrumb={[{ label: "项目列表", path: "/" }, { label: project?.name || "项目" }]}
-        extra={<Space wrap>
+        extra={<Space wrap className="production-sequence-actions">
           <Button onClick={() => navigate(`/projects/${pid}/prompts`)}>返回提示词</Button>
-          <Button icon={<RobotOutlined />} loading={planning} onClick={createPlan}>① 自动规划本集</Button>
-          <Button type="primary" icon={<RobotOutlined />} loading={prompting} disabled={!state?.groups.length || !!job} onClick={compileImagePrompts}>② 生成全部宫格提示词</Button>
-          <Button icon={<PlayCircleOutlined />} disabled={!state?.groups.length || !promptsReady || !!job} onClick={renderAll}>③ 批量生成图片</Button>
+          <Button type={!state?.groups.length ? "primary" : "default"} icon={<RobotOutlined />} loading={planning} onClick={createPlan}>① 自动规划本集</Button>
+          <Button type={state?.groups.length && !promptsReady ? "primary" : "default"} icon={<RobotOutlined />} loading={prompting} disabled={!state?.groups.length || !!job} onClick={compileImagePrompts}>② 生成全部宫格提示词</Button>
+          <Button type={promptsReady ? "primary" : "default"} icon={<PlayCircleOutlined />} disabled={!state?.groups.length || !promptsReady || !!job} onClick={renderAll}>③ 批量生成图片</Button>
         </Space>}
       />
 
       {job && <Alert type="info" showIcon message={job.label} description={<Space direction="vertical" style={{ width: "100%" }}><span>{job.message || `任务 ${job.id} 正在后台运行；刷新页面后可继续从任务列表恢复状态。`}</span>{typeof job.referenceCount === "number" && <Typography.Text type="secondary">已装载 {job.referenceCount} 张有效参考图</Typography.Text>}<Progress percent={Math.max(8, Math.round((renderedGroups / Math.max(totalGroups, 1)) * 100))} status="active" /></Space>} style={{ marginBottom: 16 }} />}
       {state?.source_stale && <Alert type="warning" showIcon message="上游内容已变化" description={`${state.source_stale_reason}。建议重新规划；旧的分镜图片不会被删除。`} style={{ marginBottom: 16 }} />}
-      {state?.groups.length ? <Alert type={promptsReady || hasPartialPrompts ? "success" : "info"} showIcon message="先写提示词，再生成图片" description={promptsReady ? "本集宫格提示词已就绪：可在中间逐张查看；确认后选择黑白或彩色并生成图片。" : hasPartialPrompts ? "已完成的宫格提示词可先查看并逐张出图；其余宫格可稍后继续生成。" : "① 自动规划本集；② 点击“生成本集宫格提示词”，AI 会先通读本集再写完所有宫格提示词；③ 逐张查看后再出图。"} style={{ marginBottom: 16 }} /> : null}
+      {state?.groups.length ? <Alert className={promptsReady || hasPartialPrompts ? "compact-success-alert" : undefined} type={promptsReady || hasPartialPrompts ? "success" : "info"} showIcon message="先写提示词，再生成图片" description={promptsReady ? "本集宫格提示词已就绪：可在中间逐张查看；确认后选择黑白或彩色并生成图片。" : hasPartialPrompts ? "已完成的宫格提示词可先查看并逐张出图；其余宫格可稍后继续生成。" : "① 自动规划本集；② 点击“生成本集宫格提示词”，AI 会先通读本集再写完所有宫格提示词；③ 逐张查看后再出图。"} style={{ marginBottom: 16 }} /> : null}
 
       {!state?.groups.length ? (
         <Card style={{ textAlign: "center", padding: 48 }}>
@@ -296,7 +296,9 @@ export default function ContinuousStoryboardPage() {
         <div className="continuous-storyboard-workspace">
           <Card className="continuous-storyboard-nav" size="small" title={<Space><span>选择剧情段</span><Tag>{state.groups.length}</Tag></Space>}>
             <Typography.Paragraph type="secondary" style={{ fontSize: 12 }}>AI 已按剧情节奏逐段规划；先选一段生成即可。</Typography.Paragraph>
-            <Select value={activeGroupId} onChange={setActiveGroupId} style={{ width: "100%" }} optionLabelProp="label" options={state.groups.map((group) => ({ value: group.group_id, label: `${group.group_id} · ${group.title}`, title: `${group.density_mode === "action" ? "大戏" : group.density_mode === "dialogue" ? "文戏" : "常规"} · ${group.layout} · ${group.title}` }))} />
+            <Tooltip title={activeGroup ? `${activeGroup.group_id} · ${activeGroup.title}` : undefined}>
+              <Select aria-label="选择连续分镜剧情段" value={activeGroupId} onChange={setActiveGroupId} style={{ width: "100%" }} optionLabelProp="label" options={state.groups.map((group) => ({ value: group.group_id, label: `${group.group_id} · ${group.title}`, title: `${group.density_mode === "action" ? "大戏" : group.density_mode === "dialogue" ? "文戏" : "常规"} · ${group.layout} · ${group.title}` }))} />
+            </Tooltip>
             {activeGroup && <div style={{ marginTop: 12 }}><Tag color={activeGroup.density_mode === "action" ? "red" : activeGroup.density_mode === "dialogue" ? "blue" : "gold"}>{activeGroup.density_mode === "action" ? "大戏" : activeGroup.density_mode === "dialogue" ? "文戏" : "常规"}</Tag><Tag>{activeGroup.layout}</Tag><Tag color={activePromptReady ? "green" : "default"}>{activePromptReady ? "提示词可用" : "等待生成提示词"}</Tag><Typography.Paragraph type="secondary" style={{ fontSize: 12, marginTop: 8, marginBottom: 0 }}>AI 根据剧情节拍自动规划为 {activeGroup.panel_capacity} 格，其中包含 {activeGroup.performance_panel_count} 个表演节拍。</Typography.Paragraph></div>}
           </Card>
 
@@ -311,13 +313,13 @@ export default function ContinuousStoryboardPage() {
 
             <Card size="small" title="本张宫格的生成提示词">
               <Typography.Paragraph type="secondary" style={{ fontSize: 12 }}>这是点击“生成此宫格”时实际发送给图片模型的提示词。生成前可完整查看，但不能在此页直接出图。</Typography.Paragraph>
-              <TextArea value={imagePrompt} readOnly autoSize={{ minRows: 8, maxRows: 18 }} placeholder="请先点击“生成本集宫格提示词”…" style={{ fontFamily: "inherit", lineHeight: 1.65 }} />
+              <TextArea aria-label="本张宫格的生成提示词" value={imagePrompt} readOnly autoSize={{ minRows: 8, maxRows: 18 }} placeholder="请先点击“生成本集宫格提示词”…" style={{ fontFamily: "inherit", lineHeight: 1.65 }} />
             </Card>
 
-            <Collapse size="small" items={[{ key: "prompt-system", label: "宫格提示词写作系统规则", children: <TextArea value={state.image_prompt_system || ""} readOnly autoSize={{ minRows: 8, maxRows: 18 }} style={{ fontFamily: "inherit", lineHeight: 1.65 }} /> }]} />
+            <Collapse size="small" items={[{ key: "prompt-system", label: "宫格提示词写作系统规则", children: <TextArea aria-label="宫格提示词写作系统规则" value={state.image_prompt_system || ""} readOnly autoSize={{ minRows: 8, maxRows: 18 }} style={{ fontFamily: "inherit", lineHeight: 1.65 }} /> }]} />
 
             <Card size="small" title="本宫格配套视频提示词">
-              <TextArea value={groupPrompt(activeGroup, mode)} readOnly autoSize={{ minRows: 10, maxRows: 24 }} placeholder="生成该组图片后，系统会按镜头规划自动编译视频提示词。" style={{ fontFamily: "inherit", lineHeight: 1.65 }} />
+              <TextArea aria-label="本宫格配套视频提示词" value={groupPrompt(activeGroup, mode)} readOnly autoSize={{ minRows: 10, maxRows: 24 }} placeholder="生成该组图片后，系统会按镜头规划自动编译视频提示词。" style={{ fontFamily: "inherit", lineHeight: 1.65 }} />
             </Card>
           </Space>}
 
@@ -331,7 +333,7 @@ export default function ContinuousStoryboardPage() {
                 <Button onClick={() => navigate(`/projects/${pid}/assets`)} style={{ marginTop: 12 }}>前往资产库修改</Button>
               </Card>
               <Card size="small" title="图片模型">
-                <Select value={provider} onChange={setProvider} style={{ width: "100%" }} options={[{ value: "default", label: "跟随图片服务" }, { value: "gpt-image-2", label: "GPT Image 2" }, { value: "nano-banana", label: "Nano Banana" }]} />
+                <Select aria-label="连续分镜图片模型" value={provider} onChange={setProvider} style={{ width: "100%" }} options={[{ value: "default", label: "跟随图片服务" }, { value: "gpt-image-2", label: "GPT Image 2" }, { value: "nano-banana", label: "Nano Banana" }]} />
                 <Button icon={<SaveOutlined />} loading={saving} onClick={save} style={{ marginTop: 10 }}>保存模型设置</Button>
               </Card>
             </Space> }]} />

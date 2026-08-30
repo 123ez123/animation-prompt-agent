@@ -375,13 +375,14 @@ export default function ArtDirectionPage() {
         subtitle={`按场景确定光照/色彩/氛围母版参考 · ${scenes.length} 个场景 · ${segments.length} 个分段`}
         breadcrumb={[{ label: "项目列表", path: "/" }, { label: project?.name }]}
         extra={
-          <Space>
+          <Space wrap className="art-direction-header-actions">
             <Tooltip title={artDirectionSkills.find((s) => s.id === artDirectionSkillId)?.description || "选择如何执行具体场景光色与氛围；全片画风继承已发布的全局视觉定调"}>
               <Select
+                aria-label="美术指导 Skill"
                 value={artDirectionSkillId}
                 onChange={handleArtDirectionSkillChange}
                 loading={savingSkill}
-                style={{ width: 190 }}
+                className="art-direction-skill-select"
                 options={artDirectionSkills.map((s) => ({ value: s.id, label: s.name }))}
               />
             </Tooltip>
@@ -405,7 +406,7 @@ export default function ArtDirectionPage() {
       )}
 
       {!taskStatus.isRunning && taskStatus.latestJob?.status === "success" && (
-        <Alert type="success" showIcon style={{ marginBottom: 14 }} message="最近一次美术定调图生成已完成" description="结果已保存到对应场景卡片。" />
+        <Alert className="compact-success-alert" type="success" showIcon style={{ marginBottom: 14 }} message="最近一次美术定调图生成已完成" description="结果已保存到对应场景卡片。" />
       )}
 
       {!taskStatus.isRunning && taskStatus.latestJob?.status === "failed" && (

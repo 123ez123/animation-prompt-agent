@@ -595,6 +595,7 @@ export default function PromptGenerationPage() {
                     <Space size={4}>
                       <Tooltip title="给修改意见，让 AI 只调整当前分段">
                         <Button
+                          aria-label="重新生成本段提示词"
                           size="small"
                           icon={<CommentOutlined />}
                           onClick={() => openFeedbackRewrite(item)}
@@ -605,6 +606,7 @@ export default function PromptGenerationPage() {
                       </Tooltip>
                       <Tooltip title="重新生成本段提示词">
                         <Button
+                          aria-label={isCopied ? "提示词已复制" : "复制本段提示词"}
                           size="small"
                           icon={<ReloadOutlined />}
                           loading={regenerating[item.segment_id]}
@@ -629,7 +631,7 @@ export default function PromptGenerationPage() {
                         onConfirm={() => handleDeletePrompt(item.segment_id)}
                       >
                         <Tooltip title="删除提示词卡片">
-                          <Button size="small" danger icon={<DeleteOutlined />} disabled={jobRunning || !!regenerating[item.segment_id]} />
+                          <Button aria-label="删除本段提示词" size="small" danger icon={<DeleteOutlined />} disabled={jobRunning || !!regenerating[item.segment_id]} />
                         </Tooltip>
                       </Popconfirm>
                     </Space>

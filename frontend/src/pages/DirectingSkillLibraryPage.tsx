@@ -8,7 +8,7 @@ export default function DirectingSkillLibraryPage() {
   const navigate = useNavigate();
 
   return (
-    <div className="page-enter" style={{ maxWidth: 1080, margin: "0 auto" }}>
+    <div className="page-enter workspace-page" style={{ maxWidth: 1080, margin: "0 auto" }}>
       <PageHeader
         title="导演 Skill"
         subtitle="独立于主 Seedance Skill，仅控制摄影、构图、表演与节奏"

@@ -63,6 +63,21 @@ const KIND_LABELS: Record<string, string> = {
 };
 
 const kindLabel = (kind: string) => KIND_LABELS[kind] || kind;
+const formatTimestamp = (value: string) => {
+  const date = new Date(value);
+  if (Number.isNaN(date.getTime())) return "未知时间";
+  const parts = new Intl.DateTimeFormat("zh-CN", {
+    year: "numeric",
+    month: "2-digit",
+    day: "2-digit",
+    hour: "2-digit",
+    minute: "2-digit",
+    second: "2-digit",
+    hourCycle: "h23",
+  }).formatToParts(date);
+  const values = Object.fromEntries(parts.map((part) => [part.type, part.value]));
+  return `${values.year}-${values.month}-${values.day} ${values.hour}:${values.minute}:${values.second}`;
+};
 const jobResultPath = (job: JobItem): string | null => {
   if (!job.project_id) return null;
   const base = `/projects/${job.project_id}`;
@@ -343,6 +358,7 @@ export default function Sidebar({ collapsed, setCollapsed }: SidebarProps) {
           const active = ACTIVE_JOB_STATUSES.has(job.status);
           const ambiguous = job.status === "unknown";
           const resultPath = jobResultPath(job);
+          const projectLabel = projects.find((project) => project.id === job.project_id)?.name || job.project_id;
           const returnAction = resultPath ? (
             <Button
               key="result"
@@ -356,45 +372,42 @@ export default function Sidebar({ collapsed, setCollapsed }: SidebarProps) {
               {job.status === "success" ? "查看结果" : "返回入口"}
             </Button>
           ) : null;
+          const jobActions = ambiguous
+            ? [
+                ...(returnAction ? [returnAction] : []),
+                <Button key="reconcile" size="small" type="link" onClick={() => handleReconcile(job.id)}>使用原任务 ID 对账</Button>,
+                <Popconfirm
+                  key="resubmit"
+                  title="确认允许重新提交？"
+                  description="仅当原任务无法对账时使用；下一次生成可能产生重复费用。本确认本身不会调用供应商。"
+                  onConfirm={() => handleAllowResubmit(job.id)}
+                  okText="确认承担风险"
+                  cancelText="返回"
+                >
+                  <Button size="small" danger type="link">允许重新提交</Button>
+                </Popconfirm>,
+              ]
+            : active && job.status !== "cancel_requested"
+              ? [
+                  ...(returnAction ? [returnAction] : []),
+                  <Popconfirm
+                    key="cancel"
+                    title={job.provider_task_id ? "供应商已经接单，仍要记录停止意图？" : "取消这个任务？"}
+                    description={job.provider_task_id ? "任务可能已经计费，平台无法承诺供应商取消或退款；系统会保留任务号并继续对账。" : "尚未确认供应商接单，平台将停止本地任务。"}
+                    onConfirm={() => handleCancel(job.id)}
+                    okText="取消任务"
+                    cancelText="返回"
+                  >
+                    <Button size="small" danger type="text" icon={<StopOutlined />}>
+                      取消
+                    </Button>
+                  </Popconfirm>,
+                ]
+              : returnAction ? [returnAction] : [];
           return (
-            <List.Item
-              actions={
-                ambiguous
-                  ? [
-                      ...(returnAction ? [returnAction] : []),
-                      <Button key="reconcile" size="small" type="link" onClick={() => handleReconcile(job.id)}>使用原任务 ID 对账</Button>,
-                      <Popconfirm
-                        key="resubmit"
-                        title="确认允许重新提交？"
-                        description="仅当原任务无法对账时使用；下一次生成可能产生重复费用。本确认本身不会调用供应商。"
-                        onConfirm={() => handleAllowResubmit(job.id)}
-                        okText="确认承担风险"
-                        cancelText="返回"
-                      >
-                        <Button size="small" danger type="link">允许重新提交</Button>
-                      </Popconfirm>,
-                    ]
-                  : active && job.status !== "cancel_requested"
-                  ? [
-                      ...(returnAction ? [returnAction] : []),
-                      <Popconfirm
-                        key="cancel"
-                        title={job.provider_task_id ? "供应商已经接单，仍要记录停止意图？" : "取消这个任务？"}
-                        description={job.provider_task_id ? "任务可能已经计费，平台无法承诺供应商取消或退款；系统会保留任务号并继续对账。" : "尚未确认供应商接单，平台将停止本地任务。"}
-                        onConfirm={() => handleCancel(job.id)}
-                        okText="取消任务"
-                        cancelText="返回"
-                      >
-                        <Button size="small" danger type="text" icon={<StopOutlined />}>
-                          取消
-                        </Button>
-                      </Popconfirm>,
-                    ]
-                  : returnAction ? [returnAction] : []
-              }
-            >
-              <div style={{ width: "100%", minWidth: 0 }}>
-                <Space wrap size={6}>
+            <List.Item className="task-center-item">
+              <div className="task-center-item-main">
+                <Space wrap size={6} className="task-center-title-row">
                   {statusTag(job.status)}
                   <Typography.Text strong>{kindLabel(job.kind)}</Typography.Text>
                 </Space>
@@ -408,10 +421,10 @@ export default function Sidebar({ collapsed, setCollapsed }: SidebarProps) {
                     {job.error}
                   </Typography.Paragraph>
                 )}
-                <Typography.Text type="secondary" style={{ fontSize: 12 }}>
-                  {new Date(job.created_at).toLocaleString()}
-                  {job.project_id ? ` · ${job.project_id}` : ""}
-                </Typography.Text>
+                <div className="task-center-meta">
+                  <time className="task-center-time" dateTime={job.created_at}>{formatTimestamp(job.created_at)}</time>
+                  {projectLabel && <span className="task-center-project" title={projectLabel}>· {projectLabel}</span>}
+                </div>
                 {(job.provider || job.provider_task_id) && (
                   <Typography.Paragraph type="secondary" style={{ margin: "3px 0 0", fontSize: 11, wordBreak: "break-all" }}>
                     {job.provider ? `供应商 ${job.provider}` : ""}
@@ -419,6 +432,7 @@ export default function Sidebar({ collapsed, setCollapsed }: SidebarProps) {
                     {job.reconcile_attempts ? ` · 已对账 ${job.reconcile_attempts} 次` : ""}
                   </Typography.Paragraph>
                 )}
+                {jobActions.length > 0 && <div className="task-center-actions">{jobActions}</div>}
               </div>
             </List.Item>
           );
@@ -447,10 +461,12 @@ export default function Sidebar({ collapsed, setCollapsed }: SidebarProps) {
               }
               description={
                 <Space direction="vertical" size={4} style={{ width: "100%" }}>
-                  <Typography.Text type="secondary">
-                    {new Date(log.created_at).toLocaleString()} · {log.actor_name || "系统"} · {log.action}
-                    {log.project_id ? ` · ${log.project_id}` : ""}
-                  </Typography.Text>
+                  <div className="task-center-meta">
+                    <time className="task-center-time" dateTime={log.created_at}>{formatTimestamp(log.created_at)}</time>
+                    <Typography.Text type="secondary" className="task-center-meta-detail">
+                      · {log.actor_name || "系统"} · {log.action}{log.project_id ? ` · ${log.project_id}` : ""}
+                    </Typography.Text>
+                  </div>
                   {log.detail && Object.keys(log.detail).length > 0 && (
                     <Typography.Text
                       type="secondary"
@@ -531,6 +547,7 @@ export default function Sidebar({ collapsed, setCollapsed }: SidebarProps) {
                 <Button
                   type="text"
                   size="small"
+                  aria-label="收起侧栏"
                   icon={<MenuFoldOutlined />}
                   onClick={() => setCollapsed(true)}
                   style={{
@@ -638,12 +655,12 @@ export default function Sidebar({ collapsed, setCollapsed }: SidebarProps) {
             </Button>
           </Tooltip>
           {isAdmin && <Tooltip title="用户管理" placement="right">
-            <Button type="text" block icon={<TeamOutlined />} onClick={() => navigate("/users")} style={{ color: "var(--color-primary)", justifyContent: collapsed ? "center" : "flex-start" }}>
+            <Button type="text" block aria-label="用户管理" icon={<TeamOutlined />} onClick={() => navigate("/users")} style={{ color: "var(--color-primary)", justifyContent: collapsed ? "center" : "flex-start" }}>
               {collapsed ? null : "用户"}
             </Button>
           </Tooltip>}
           {isAdmin && <Tooltip title="系统管理" placement="right">
-            <Button type="text" block icon={<SafetyCertificateOutlined />} onClick={() => navigate("/admin/system")} style={{ color: "var(--color-primary)", justifyContent: collapsed ? "center" : "flex-start" }}>
+            <Button type="text" block aria-label="系统管理" icon={<SafetyCertificateOutlined />} onClick={() => navigate("/admin/system")} style={{ color: "var(--color-primary)", justifyContent: collapsed ? "center" : "flex-start" }}>
               {collapsed ? null : "系统"}
             </Button>
           </Tooltip>}
@@ -663,7 +680,7 @@ export default function Sidebar({ collapsed, setCollapsed }: SidebarProps) {
             </Button>
           </Tooltip>}
           <Tooltip title="退出登录" placement="right">
-            <Button type="text" block icon={<LogoutOutlined />} onClick={async () => { await logout(); window.location.assign("/"); }} style={{ color: "var(--text-secondary)", justifyContent: collapsed ? "center" : "flex-start" }}>
+            <Button type="text" block aria-label="退出登录" icon={<LogoutOutlined />} onClick={async () => { await logout(); window.location.assign("/"); }} style={{ color: "var(--text-secondary)", justifyContent: collapsed ? "center" : "flex-start" }}>
               {collapsed ? null : "退出"}
             </Button>
           </Tooltip>
@@ -680,7 +697,7 @@ export default function Sidebar({ collapsed, setCollapsed }: SidebarProps) {
         }
         open={centerOpen}
         onClose={() => setCenterOpen(false)}
-        width="min(480px, 92vw)"
+        width="min(560px, 96vw)"
         styles={{
           body: { padding: "0 18px 18px" },
         }}

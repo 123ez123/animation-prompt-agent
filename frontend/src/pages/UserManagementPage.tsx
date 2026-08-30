@@ -62,8 +62,8 @@ export default function UserManagementPage() {
   };
 
   return (
-    <div>
-      <Space style={{ width: "100%", justifyContent: "space-between", marginBottom: 18 }}>
+    <div className="page-enter workspace-page">
+      <Space wrap className="user-management-header">
         <h2 style={{ margin: 0 }}>用户管理</h2>
         <Space><Button onClick={() => navigate(-1)}>返回</Button><Button type="primary" onClick={openCreate}>新增用户</Button></Space>
       </Space>
@@ -72,6 +72,7 @@ export default function UserManagementPage() {
         loading={users.isLoading}
         dataSource={users.data}
         pagination={false}
+        scroll={{ x: 620 }}
         columns={[
           { title: "姓名", dataIndex: "name" },
           { title: "账号", dataIndex: "username" },

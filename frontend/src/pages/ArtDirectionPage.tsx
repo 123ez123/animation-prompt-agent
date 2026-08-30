@@ -526,9 +526,9 @@ export default function ArtDirectionPage() {
                     if (file && !isGen && uploadModeScene === group.scene) void handleUploadAnchor(group.scene, file);
                   }}
                 >
-                  <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 8, marginBottom: 8 }}>
+                  <div style={{ display: "flex", flexWrap: "wrap", alignItems: "center", justifyContent: "space-between", gap: 8, marginBottom: 8 }}>
                     <Typography.Text strong>定调图片</Typography.Text>
-                    <Space size={6}>
+                    <Space wrap size={6}>
                       <Button
                         size="small"
                         icon={<UploadOutlined />}

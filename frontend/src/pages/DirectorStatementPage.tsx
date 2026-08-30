@@ -261,7 +261,7 @@ export default function DirectorStatementPage() {
             key={segment.segment_id}
             size="small"
             title={
-              <Space size={8}>
+              <Space wrap size={8}>
                 <Tag color="blue">{segment.segment_id}</Tag>
                 <span style={{ color: "var(--text-secondary)", fontSize: 13 }}>
                   {segment.scene} · {segment.duration}s
@@ -270,7 +270,7 @@ export default function DirectorStatementPage() {
             }
             style={{ marginBottom: 8, border: "1px solid var(--border-default)", background: "var(--bg-card)" }}
           >
-            <div style={{ display: "grid", gridTemplateColumns: "1fr 1fr", gap: 16 }}>
+            <div className="director-segment-grid">
               <div>
                 <Typography.Text strong>剧本原文</Typography.Text>
                 <div style={{

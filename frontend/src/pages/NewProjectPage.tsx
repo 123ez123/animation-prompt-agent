@@ -37,7 +37,7 @@ export default function NewProjectPage() {
   }
 
   return (
-    <div className="page-enter" style={{ maxWidth: 800, margin: "0 auto" }}>
+    <div className="page-enter workspace-page" style={{ maxWidth: 800, margin: "0 auto" }}>
       <PageHeader
         icon={<PlusCircleOutlined />}
         title="新建项目"
@@ -47,7 +47,7 @@ export default function NewProjectPage() {
 
       <Card style={{ border: "1px solid var(--border-default)", background: "var(--bg-card)" }}>
         <Form layout="vertical" onFinish={onFinish}>
-          <div style={{ display: "grid", gridTemplateColumns: "1fr 1fr", gap: 16 }}>
+          <div className="new-project-basics-grid">
             <Form.Item
               label="项目名称"
               name="name"
@@ -89,7 +89,7 @@ export default function NewProjectPage() {
             />
           </Form.Item>
 
-          <div style={{ display: "flex", gap: 12, justifyContent: "flex-end" }}>
+          <div className="new-project-actions">
             <Button onClick={() => navigate("/")}>取消</Button>
             <Button type="primary" htmlType="submit" loading={loading} size="large">
               创建项目并开始分析

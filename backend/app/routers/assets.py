@@ -1778,10 +1778,14 @@ async def _generate_asset_image_now(pid: str, aid: str, body: dict, db: Session,
                 "香蕉皮必须挂在头盔外壳顶部，污损与水渍叠加在竞赛服和头盔表面。"
             )
 
+    submitted_task_id = ""
+
     def _record_runninghub_task(task_id: str) -> None:
         """任务一提交即落库；进程重启后仍可让用户核查外部任务。"""
+        nonlocal submitted_task_id
         if not task_id:
             return
+        submitted_task_id = task_id
 
         def _apply_submitted(asset_latest: dict) -> None:
             if not job_id or asset_latest.get("renderJobId") == job_id:
@@ -1804,26 +1808,37 @@ async def _generate_asset_image_now(pid: str, aid: str, body: dict, db: Session,
         db.commit()
 
     # 提交生图任务。状态资产走图生图，确保只从主资产演变，不重新设计。
-    try:
-        if reference_images:
-            result = await image_gen_client.generate_image_to_image(
-                prompt=image_prompt,
-                image_urls=reference_images,
-                aspect_ratio="16:9",
-                resolution="2k",
-                on_task_submitted=_record_runninghub_task,
-                existing_task_id=existing_task_id,
+    for submit_attempt in range(2):
+        try:
+            if reference_images:
+                result = await image_gen_client.generate_image_to_image(
+                    prompt=image_prompt,
+                    image_urls=reference_images,
+                    aspect_ratio="16:9",
+                    resolution="2k",
+                    on_task_submitted=_record_runninghub_task,
+                    existing_task_id=existing_task_id,
+                )
+            else:
+                result = await image_gen_client.generate_image(
+                    prompt=image_prompt,
+                    aspect_ratio="16:9",
+                    resolution="2k",
+                    on_task_submitted=_record_runninghub_task,
+                    existing_task_id=existing_task_id,
+                )
+            break
+        except Exception as e:
+            detail = str(e or "")
+            safe_to_retry = (
+                not existing_task_id
+                and not submitted_task_id
+                and any(token in detail.lower() for token in ("connecterror", "无法建立连接"))
             )
-        else:
-            result = await image_gen_client.generate_image(
-                prompt=image_prompt,
-                aspect_ratio="16:9",
-                resolution="2k",
-                on_task_submitted=_record_runninghub_task,
-                existing_task_id=existing_task_id,
-            )
-    except Exception as e:
-        raise HTTPException(500, f"图片生成失败: {e}")
+            if submit_attempt == 0 and safe_to_retry:
+                await asyncio.sleep(2)
+                continue
+            raise HTTPException(500, f"图片生成失败: {e}")
 
     if result.get("status") != "SUCCESS":
         reason = (

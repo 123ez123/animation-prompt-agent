@@ -90,11 +90,32 @@ def _parse_json_reply(text: str) -> dict:
     return data
 
 
+def _preserve_explicit_bpm(source_styles: str, generated_styles: str) -> str:
+    """Keep a cue's explicitly approved tempo when the LLM rewrites its Styles."""
+    source_matches = re.findall(r"\b(\d{2,3})\s*BPM\b", source_styles or "", flags=re.I)
+    if len(set(source_matches)) != 1:
+        return generated_styles
+    locked = f"{source_matches[0]} BPM"
+    if re.search(r"\b\d{2,3}\s*BPM\b", generated_styles or "", flags=re.I):
+        return re.sub(r"\b\d{2,3}\s*BPM\b", locked, generated_styles, flags=re.I)
+    return f"{generated_styles.rstrip(' ,')}, {locked}"
+
+
+def _director_overview_text(episode: dict) -> str:
+    """Read both legacy object and current plain-text director statements."""
+    value = episode.get("episode")
+    if isinstance(value, dict):
+        return str(value.get("director_overview") or value.get("overview") or "").strip()
+    if isinstance(value, str) and value.strip():
+        return value.strip()
+    return str(episode.get("director_overview") or episode.get("overview") or "").strip()
+
+
 def _analysis_prompt(project: Project, episode: dict) -> str:
     script = str(project.script_text or "").strip()
     if not script:
         script = "\n".join(str(s.get("original_script_text", "")) for s in episode.get("segments", []))
-    overview = str((episode.get("episode") or {}).get("director_overview") or episode.get("overview") or "")
+    overview = _director_overview_text(episode)
     segment_direction = "\n".join(
         f"{s.get('segment_id', '')} {s.get('scene', '')}: {s.get('director_description', '')}"
         for s in episode.get("segments", []) if s.get("director_description")
@@ -106,10 +127,10 @@ def _analysis_prompt(project: Project, episode: dict) -> str:
     return f"""项目：{project.name}
 视觉风格：{project.visual_style}
 
-完整剧本：
+完整剧本（只用于剧情、对白、场景和剧情内原声事件；不要从这里提取或推断 BPM、曲风和配器）：
 {script}
 
-整集导演总阐述：
+整集导演总阐述（配乐的 BPM、曲风、配器和节奏设计以此处为最高依据）：
 {overview or '（未填写）'}
 
 分段导演阐述：
@@ -134,6 +155,7 @@ async def _run_analysis(pid: str, job_id: str) -> None:
 3. lyrics 使用 [Intro]、[Verse]、[Chorus] 等结构标签，写原创歌词，不能照抄剧本。
 4. instrumental_styles 是纯音乐版 styles，必须有 instrumental / no vocals / no lyrics，并用乐器和编曲说明情绪。
 5. cues 必须按传入 segment_id 做逐段配乐；可合并连续且情绪相同的段落，但要覆盖全部段落。不要把有文戏、动作戏、危机戏的一集做成一首全程通用音乐。每个 cue 有 id、segment_ids、title、summary、dramatic_function、styles、instrumental_styles、lyrics、recommended_vocal_mode。
+6. BPM、曲风、配器和剪辑节奏属于导演阐述/音乐方案，不属于剧本正文；导演阐述已有明确值时必须原样保留。剧本正文只提供剧情、对白、场景和剧情内原声事件，不得用其中的附注覆盖导演阐述。
 JSON结构：{"analysis":{"audience":"","genre":"","theme":"","core_emotion":"","supporting_emotions":[],"emotion_arc":[],"highlight_moments":[{"moment":"","emotion":"","music_action":""}],"avoid_elements":[]},"title":"","styles":"","instrumental_styles":"","lyrics":"","recommended_vocal_mode":"instrumental|vocal|vocalise","cues":[{"id":"cue_01","segment_ids":["seg_001"],"title":"","summary":"","dramatic_function":"","styles":"","instrumental_styles":"","lyrics":"","recommended_vocal_mode":"instrumental"}]}"""
         raw = await llm_client.chat(
             [{"role": "system", "content": system}, {"role": "user", "content": _analysis_prompt(project, episode)}],
@@ -207,7 +229,7 @@ JSON结构：{"analysis":{"audience":"","genre":"","theme":"","core_emotion":"",
 def _collect_audio_urls(value: object) -> list[str]:
     urls: list[str] = []
     if isinstance(value, str):
-        if value.startswith(("http://", "https://")) and any(ext in value.lower() for ext in (".mp3", ".wav", ".m4a", ".aac", ".ogg")):
+        if value.startswith(("http://", "https://")) and any(ext in value.lower() for ext in (".mp3", ".wav", ".m4a", ".aac", ".ogg", ".mov")):
             urls.append(value)
     elif isinstance(value, list):
         for item in value:
@@ -220,6 +242,11 @@ def _collect_audio_urls(value: object) -> list[str]:
 
 async def _save_audio(pid: str, group_id: str, index: int, url: str) -> str:
     suffix = Path(urlparse(url).path).suffix.lower()
+    # RunningHub Suno currently returns audio-only QuickTime containers as
+    # `.mov`.  The bytes are ISO-BMFF/AAC and are more reliably served to an
+    # HTML <audio> element with the audio-oriented `.m4a` extension.
+    if suffix == ".mov":
+        suffix = ".m4a"
     if suffix not in {".mp3", ".wav", ".m4a", ".aac", ".ogg"}:
         suffix = ".mp3"
     relative = f"music/{group_id}-{index + 1}{suffix}"
@@ -483,7 +510,7 @@ async def _run_compose_all(pid: str, job_id: str) -> None:
 硬规则：
 1. 每段都必须保留 id，并返回 title、styles、lyrics、vocal_mode。
 2. styles 不是一句简短标签，而是 220-500 个英文字符的结构化音乐描述，使用英文逗号分隔；必须依次完整包含：Genre、Mood / dramatic arc、Tempo (BPM)、key or harmonic color、specific Instruments、Arrangement timeline（开场/推进/收束）、Production / mix、negative constraints。
-3. 内容必须贴合该段剧情和情绪功能；不同段的节奏、乐器和编曲推进必须明显不同。不得出现艺术家姓名、品牌名、剧情台词或泛泛的“cinematic”。
+3. 内容必须贴合该段剧情和情绪功能；不同段的乐器和编曲推进必须明显不同。若输入段落已有明确 BPM，必须原样保留，不得为了制造差异而修改速度。不得出现艺术家姓名、品牌名、剧情台词或泛泛的“cinematic”。
 4. 纯音乐必须明确 instrumental, no vocals, no lyrics；不要写 lyrics。有人声才写有 [Verse] [Chorus] 结构的原创歌词。
 JSON：{"cues":[{"id":"","title":"","styles":"","lyrics":"","vocal_mode":"instrumental"}]}"""
         raw = await llm_client.chat([
@@ -498,7 +525,9 @@ JSON：{"cues":[{"id":"","title":"","styles":"","lyrics":"","vocal_mode":"instru
             item = by_id.get(str(cue.get("id") or ""), {})
             mode = str(item.get("vocal_mode") or cue.get("vocal_mode") or "instrumental")
             mode = mode if mode in {"instrumental", "vocal", "vocalise"} else "instrumental"
-            styles = str(item.get("styles") or cue.get("styles") or "").strip()[:650]
+            source_styles = str(cue.get("styles") or "").strip()
+            styles = str(item.get("styles") or source_styles or "").strip()
+            styles = _preserve_explicit_bpm(source_styles, styles)[:650]
             if not styles:
                 raise RuntimeError(f"段落「{cue.get('title', '')}」没有生成有效提示词")
             completed.append({**cue, "title": str(item.get("title") or cue.get("title") or "未命名段落")[:100], "styles": styles, "lyrics": "" if mode == "instrumental" else str(item.get("lyrics") or cue.get("lyrics") or ""), "vocal_mode": mode})

@@ -1558,6 +1558,7 @@ export default function AssetManagementPage() {
 
       {/* ── 资产编辑器 Modal ── */}
       <Modal
+        className="asset-editor-modal"
         title={viewAsset ? `${viewAsset.id} ${viewAsset.name}` : ""}
         open={!!viewAsset}
         onCancel={() => {
@@ -1569,7 +1570,7 @@ export default function AssetManagementPage() {
         styles={{ body: { padding: "18px 24px" } }}
       >
         {viewAsset && (
-          <div style={{ display: "grid", gridTemplateColumns: "minmax(0, 2fr) minmax(360px, 1fr)", gap: 22 }}>
+          <div className="asset-editor-layout">
             {/* 左侧：大图 */}
             <div style={{ minWidth: 0, position: "relative" }}>
               {viewAsset.path ? (
@@ -1655,7 +1656,7 @@ export default function AssetManagementPage() {
                 placeholder="输入提示词，留空则 AI 自动生成..."
                 style={{ fontSize: 12, lineHeight: 1.7 }}
               />
-              <Space>
+              <Space wrap>
 	                <Tooltip title="保留当前资产身份和既有构图，只按已发布的全局视觉定调改写提示词；不会直接生成图片">
 	                  <Button
 	                    icon={<RobotOutlined />}

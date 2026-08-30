@@ -201,6 +201,31 @@ def _clean_analysis_json(raw: str) -> dict:
     return value
 
 
+def _numbered_scene_preamble_start(
+    source_text: str,
+    lower_bound: int,
+    anchor_position: int,
+    segment: dict,
+) -> int | None:
+    """Return the numbered scene heading that belongs to an action anchor.
+
+    Models often anchor a segment at its first action line and omit the scene
+    heading, cast and prop preamble from ``source_anchor``.  When a trustworthy
+    numbered heading matching the model's scene label exists immediately before
+    that anchor, the heading is the real segment boundary.
+    """
+    scene = re.sub(r"[^0-9A-Za-z\u4e00-\u9fff]+", "", str(segment.get("scene") or ""))
+    if not scene or anchor_position <= lower_bound:
+        return None
+
+    candidate: int | None = None
+    for match in re.finditer(r"(?m)^[ \t]*(?:\d{1,4}|第[一二三四五六七八九十百千]+[场幕段集])\s*[^\r\n]+", source_text[lower_bound:anchor_position]):
+        heading = re.sub(r"[^0-9A-Za-z\u4e00-\u9fff]+", "", match.group(0))
+        if scene in heading:
+            candidate = lower_bound + match.start()
+    return candidate
+
+
 def _restore_batch_original_text(parsed: dict, source_text: str) -> None:
     """用本地原文重新锚定模型分段，消除模型漏抄或轻微改写造成的字符损失。"""
     segments = list(parsed.get("segments", []))
@@ -231,8 +256,13 @@ def _restore_batch_original_text(parsed: dict, source_text: str) -> None:
             if position <= cursor:
                 exact_alignment = False
                 break
-            restored.append(source_text[cursor:position])
-            cursor = position
+            preamble_position = _numbered_scene_preamble_start(source_text, cursor, position, segment)
+            boundary = preamble_position if preamble_position is not None else position
+            if boundary <= cursor:
+                exact_alignment = False
+                break
+            restored.append(source_text[cursor:boundary])
+            cursor = boundary
             search_cursor = position + len(anchor)
         if exact_alignment:
             restored.append(source_text[cursor:])
@@ -1148,6 +1178,48 @@ def _is_usable_voice_asset(asset: dict | None) -> bool:
     )
 
 
+def _voice_tag_map_for_segments(
+    segments: list[dict], asset_map: dict[str, dict],
+) -> dict[str, str]:
+    """Return the exact @Audio numbering exposed to one prompt-generation batch."""
+    ordered_asset_ids: list[str] = []
+    seen: set[str] = set()
+    for segment in segments:
+        for asset_id in segment.get("asset_ids", []):
+            if asset_id not in seen:
+                seen.add(asset_id)
+                ordered_asset_ids.append(asset_id)
+
+    result: dict[str, str] = {}
+    for asset_id in ordered_asset_ids:
+        if _is_usable_voice_asset(asset_map.get(asset_id)):
+            result[asset_id] = f"@Audio{len(result) + 1}"
+    return result
+
+
+def _strip_unavailable_audio_refs(prompt: str, allowed_tags: set[str]) -> str:
+    """Remove hallucinated @AudioN tokens while retaining dialogue and role text."""
+    allowed = {tag.lower() for tag in allowed_tags}
+
+    def unavailable(match: re.Match[str]) -> bool:
+        tag = match.group(1) if match.lastindex else match.group(0)
+        return tag.lower() not in allowed
+
+    text = re.sub(
+        r"[（(]\s*(@Audio\d+)\s*[）)]",
+        lambda match: "" if unavailable(match) else match.group(0),
+        prompt,
+        flags=re.IGNORECASE,
+    )
+    text = re.sub(
+        r"@Audio\d+",
+        lambda match: "" if unavailable(match) else match.group(0),
+        text,
+        flags=re.IGNORECASE,
+    )
+    return re.sub(r"[ \t]{2,}", " ", text)
+
+
 def _asset_to_data_uri(pid: str, asset: dict, max_px: int = 1536) -> str | None:
     """将资产参考图转为 base64 data URI。失败返回 None。
 
@@ -1284,15 +1356,14 @@ def _build_batch_multimodal_prompt(
     # ── 预读取资产图并建立 @imageN 标签；角色音色建立 @AudioN 标签 ──
     image_refs: list[tuple[str, str, str, str]] = []  # (aid, tag, type_cn, data_uri)
     image_tag_by_aid: dict[str, str] = {}
-    voice_tag_by_aid: dict[str, str] = {}
+    voice_tag_by_aid = _voice_tag_map_for_segments(segments, asset_map)
     for aid in all_asset_ids:
         a = asset_map.get(aid)
         if not a:
             continue
         if str(a.get("status") or "") == "none":
             continue
-        if _is_usable_voice_asset(a):
-            voice_tag_by_aid[aid] = f"@Audio{len(voice_tag_by_aid) + 1}"
+        if aid in voice_tag_by_aid:
             continue
         if not a.get("path"):
             continue
@@ -1470,6 +1541,7 @@ def _build_batch_multimodal_prompt(
 - 每段必须包含“当前参考素材”区块，逐条写清本段使用的 @imageN 与 @资产名，例如“@image1 @资产林夏：红发、金黄色上衣，锁定脸型和体型比例”
 - 如果本段有角色对白，必须在“当前参考素材”区块写入该角色的 @AudioN 音色资产，例如“@Audio1 @资产林夏音色：清亮但克制的少女声线，锁定音色、语速和情绪尺度”
 - 只要存在 @AudioN，本段还必须写“对白 / 音色绑定”区块：按实际发生顺序逐轮列出`角色名（@AudioN）：“原文台词”`，每一句原文台词只能绑定一个角色音色；没有对白的角色必须明确“无台词，不发声”。禁止只写“使用对应音色”这类笼统描述。
+- 严禁引用当前分段“关联资产”中未声明的 @AudioN。无台词角色只写“角色名：无台词，不发声”，不得给该角色添加音色标签。
 - “声音”区块必须重申：对白期间只保留当前说话角色的音色，不得串音、换音、添加旁白或路人台词；环境声和音乐只能做低位衬底，不得覆盖对白。
 - 结合参考图的视觉特征，用 @imageN + @资产名 标注各资产的关键视觉描述；不要把多个角色共用同一个 @imageN
 - 已提供“全局角色体量设定”时，最终提示词必须原样保留每个角色的米制标准高度、身体落点参照和同框比例，并明确景别/透视不得改变真实体量；禁止根据图片画面占比重新猜测身高
@@ -2867,12 +2939,13 @@ async def reconcile_job(job_id: str, db: Session = Depends(get_db), user: User =
         raise HTTPException(404, "任务不存在")
     if job.status in {"success", "canceled"}:
         return {"ok": True, "job_id": job.id, "status": job.status, "reused": True}
-    provider_id = str(job.runninghub_task_id or "")
-    if job.kind == "render_video":
-        try:
-            provider_id = str((json.loads(job.result or "{}") or {}).get("ark_task_id") or "")
-        except (TypeError, json.JSONDecodeError):
-            provider_id = ""
+    try:
+        result = json.loads(job.result or "{}")
+    except (TypeError, json.JSONDecodeError):
+        result = {}
+    # Video jobs may run on Ark or RunningHub CN.  Never overwrite a persisted
+    # RunningHub receipt merely because the Ark-specific key is absent.
+    provider_id = _provider_task_id(job, result)
     if job.status == "failed" and not provider_id:
         return {"ok": True, "job_id": job.id, "status": job.status, "reused": True}
     if not provider_id and job.kind not in {"continuous_storyboard_batch", "music_generate_all"}:
@@ -3481,11 +3554,20 @@ async def _run_prompt_generation(pid: str, job_id: str, episode_data: dict):
                     return
 
             chunk_parsed = _parse_batch_output(cleaned, chunk)
+            chunk_voice_tags = _voice_tag_map_for_segments(chunk, asset_map)
             for segment in chunk:
                 sid = segment.get("segment_id", "")
                 if sid and chunk_parsed.get(sid):
-                    chunk_parsed[sid] = _ensure_shot_plan_contract(
+                    allowed_audio_tags = {
+                        chunk_voice_tags[asset_id]
+                        for asset_id in segment.get("asset_ids", [])
+                        if asset_id in chunk_voice_tags
+                    }
+                    normalized_prompt = _ensure_shot_plan_contract(
                         chunk_parsed[sid], sid, segment.get("duration"),
+                    )
+                    chunk_parsed[sid] = _strip_unavailable_audio_refs(
+                        normalized_prompt, allowed_audio_tags,
                     )
             parsed.update(chunk_parsed)
             logger.info("分批生成进度：已解析 %d/%d 段", len(parsed), total)

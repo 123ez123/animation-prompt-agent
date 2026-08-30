@@ -293,15 +293,15 @@ export default function ContinuousStoryboardPage() {
           </Empty>
         </Card>
       ) : (
-        <div style={{ display: "grid", gridTemplateColumns: "240px minmax(0, 1fr) 330px", gap: 16, alignItems: "start" }}>
-          <Card size="small" title={<Space><span>选择剧情段</span><Tag>{state.groups.length}</Tag></Space>}>
+        <div className="continuous-storyboard-workspace">
+          <Card className="continuous-storyboard-nav" size="small" title={<Space><span>选择剧情段</span><Tag>{state.groups.length}</Tag></Space>}>
             <Typography.Paragraph type="secondary" style={{ fontSize: 12 }}>AI 已按剧情节奏逐段规划；先选一段生成即可。</Typography.Paragraph>
             <Select value={activeGroupId} onChange={setActiveGroupId} style={{ width: "100%" }} optionLabelProp="label" options={state.groups.map((group) => ({ value: group.group_id, label: `${group.group_id} · ${group.title}`, title: `${group.density_mode === "action" ? "大戏" : group.density_mode === "dialogue" ? "文戏" : "常规"} · ${group.layout} · ${group.title}` }))} />
             {activeGroup && <div style={{ marginTop: 12 }}><Tag color={activeGroup.density_mode === "action" ? "red" : activeGroup.density_mode === "dialogue" ? "blue" : "gold"}>{activeGroup.density_mode === "action" ? "大戏" : activeGroup.density_mode === "dialogue" ? "文戏" : "常规"}</Tag><Tag>{activeGroup.layout}</Tag><Tag color={activePromptReady ? "green" : "default"}>{activePromptReady ? "提示词可用" : "等待生成提示词"}</Tag><Typography.Paragraph type="secondary" style={{ fontSize: 12, marginTop: 8, marginBottom: 0 }}>AI 根据剧情节拍自动规划为 {activeGroup.panel_capacity} 格，其中包含 {activeGroup.performance_panel_count} 个表演节拍。</Typography.Paragraph></div>}
           </Card>
 
-          {activeGroup && <Space direction="vertical" size={16} style={{ width: "100%" }}>
-            <Card size="small" title={<Space><Typography.Text strong>{activeGroup.group_id} · {activeGroup.title}</Typography.Text><Tag>{activeGroup.layout}</Tag></Space>} extra={<Space><Segmented size="small" value={mode} onChange={(value) => setMode(value as ContinuousStoryboardMode)} options={[{ label: "黑白", value: "bw" }, { label: "彩色", value: "color" }]} /><Button type="primary" icon={<ReloadOutlined />} disabled={!!job || !activePromptReady} onClick={() => renderGroup(activeGroup.group_id)}>生成此宫格</Button><Tooltip title="下载宫格、视频提示词和镜头 JSON"><Button icon={<DownloadOutlined />} onClick={exportGroup}>导出</Button></Tooltip></Space>}>
+          {activeGroup && <Space className="continuous-storyboard-main" direction="vertical" size={16} style={{ width: "100%" }}>
+            <Card className="continuous-storyboard-main-card" size="small" title={<Space wrap><Typography.Text strong>{activeGroup.group_id} · {activeGroup.title}</Typography.Text><Tag>{activeGroup.layout}</Tag></Space>} extra={<Space wrap><Segmented size="small" value={mode} onChange={(value) => setMode(value as ContinuousStoryboardMode)} options={[{ label: "黑白", value: "bw" }, { label: "彩色", value: "color" }]} /><Button type="primary" icon={<ReloadOutlined />} disabled={!!job || !activePromptReady} onClick={() => renderGroup(activeGroup.group_id)}>生成此宫格</Button><Tooltip title="下载宫格、视频提示词和镜头 JSON"><Button icon={<DownloadOutlined />} onClick={exportGroup}>导出</Button></Tooltip></Space>}>
               <Alert type="info" showIcon message="一组即一张宫格图" description="模型直接生成一张完整的 4/9/16 格分镜板；每一格均为 16:9。不会先生成散格再作为主要产物拼接。跨场景接续时，下一张板的首格会由上一张板末格强制回填。" style={{ marginBottom: 12 }} />
               <div className={`continuous-storyboard-sheet${activeGroupGenerating ? " continuous-storyboard-sheet--generating" : ""}`}>
                 {groupSheet(activeGroup, mode) ? <img src={resolveUrl(groupSheet(activeGroup, mode), pid || "")} alt={`${activeGroup.group_id} 连续多宫格分镜板`} /> : <div className="continuous-storyboard-sheet-placeholder">待生成一张 {activeGroup.panel_capacity} 格连续分镜板</div>}
@@ -321,7 +321,7 @@ export default function ContinuousStoryboardPage() {
             </Card>
           </Space>}
 
-          <Space direction="vertical" size={16} style={{ width: "100%" }}>
+          <Space className="continuous-storyboard-aside" direction="vertical" size={16} style={{ width: "100%" }}>
             <Collapse items={[{ key: "advanced", label: "高级设置（身高与模型）", children: <Space direction="vertical" size={16} style={{ width: "100%" }}>
               <Card size="small" title="角色体量（来自资产库）" extra={<Tag>{state.character_scale_specs.length}</Tag>}>
                 <Typography.Paragraph type="secondary" style={{ fontSize: 12 }}>连续分镜只读取项目全局资产数据，避免这里再维护另一份身高。</Typography.Paragraph>

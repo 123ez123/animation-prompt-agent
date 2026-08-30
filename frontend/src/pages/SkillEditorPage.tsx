@@ -55,7 +55,7 @@ export default function SkillEditorPage() {
   }
 
   return (
-    <div className="page-enter" style={{ maxWidth: 1000, margin: "0 auto" }}>
+    <div className="page-enter workspace-page" style={{ maxWidth: 1000, margin: "0 auto" }}>
       <PageHeader
         icon={<FileTextOutlined />}
         title="提示词 Skill 文档"

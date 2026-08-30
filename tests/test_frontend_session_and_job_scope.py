@@ -70,3 +70,53 @@ def test_sidebar_uses_complete_durable_job_states_and_adaptive_polling() -> None
     assert "return list?.length ? 2500 : 15000" in sidebar
     assert "ACTIVE_JOB_STATUSES.has(job.status)" in sidebar
     assert "const active = ACTIVE_JOB_STATUSES.has(job.status)" in sidebar
+
+
+def test_task_center_keeps_timestamp_on_one_line_and_moves_actions_below_content() -> None:
+    sidebar = read("frontend/src/components/layout/Sidebar.tsx")
+    styles = read("frontend/src/styles/global.css")
+    assert 'className="task-center-time"' in sidebar
+    assert 'className="task-center-actions"' in sidebar
+    assert 'width="min(560px, 96vw)"' in sidebar
+    assert 'actions={' not in sidebar
+    assert ".studio-drawer .task-center-time" in styles
+    assert "white-space: nowrap" in styles
+    assert ".studio-drawer .task-center-actions" in styles
+
+
+def test_workspace_layouts_wrap_long_text_and_reflow_on_narrow_screens() -> None:
+    styles = read("frontend/src/styles/global.css")
+    continuous = read("frontend/src/pages/ContinuousStoryboardPage.tsx")
+    assets = read("frontend/src/pages/AssetManagementPage.tsx")
+    director = read("frontend/src/pages/DirectorStatementPage.tsx")
+    new_project = read("frontend/src/pages/NewProjectPage.tsx")
+    canvas = read("frontend/src/pages/StoryboardCanvasPage.tsx")
+    admin = read("frontend/src/pages/AdminSystemPage.tsx")
+    users = read("frontend/src/pages/UserManagementPage.tsx")
+
+    assert 'className="continuous-storyboard-workspace"' in continuous
+    assert 'className="asset-editor-layout"' in assets
+    assert 'className="director-segment-grid"' in director
+    assert 'className="new-project-basics-grid"' in new_project
+    assert ".workspace-page .ant-card-head-title" in styles
+    assert "overflow-wrap: anywhere" in styles
+    assert "@media (max-width: 1200px)" in styles
+    assert ".continuous-storyboard-aside" in styles
+    assert ".asset-editor-layout" in styles
+    assert ".settings-tabs.ant-tabs-left" in styles
+    assert 'width: "min(440px, calc(100vw - 24px))"' in canvas
+    assert 'scroll={{ x: 620 }}' in admin
+    assert 'scroll={{ x: 620 }}' in users
+
+
+def test_project_folder_filters_scroll_instead_of_crushing_labels() -> None:
+    styles = read("frontend/src/styles/global.css")
+    sidebar = read("frontend/src/components/layout/Sidebar.tsx")
+
+    folder_rule = styles.split(".project-folder-item {", 1)[1].split("}", 1)[0]
+    assert "flex: 0 0 auto" in folder_rule
+    assert "width: auto" in folder_rule
+    assert 'aria-label="收起侧栏"' in sidebar
+    assert 'aria-label="用户管理"' in sidebar
+    assert 'aria-label="系统管理"' in sidebar
+    assert 'aria-label="退出登录"' in sidebar

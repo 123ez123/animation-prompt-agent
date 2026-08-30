@@ -3201,18 +3201,18 @@ function InnerCanvas({
         open={playlistOpen}
         onCancel={() => setPlaylistOpen(false)}
         footer={null}
-        width={980}
+        width="min(980px, 96vw)"
         destroyOnClose
-        title={<Space size={8}><PlayCircleOutlined style={{ color: "#93c5fd" }} /><span>连续观看</span><span style={{ color: "#7b8797", fontSize: 12, fontWeight: 400 }}>按剧本镜头顺序播放，自动跳过未完成视频</span></Space>}
+        title={<Space wrap size={8}><PlayCircleOutlined style={{ color: "#93c5fd" }} /><span>连续观看</span><span style={{ color: "#7b8797", fontSize: 12, fontWeight: 400 }}>按剧本镜头顺序播放，自动跳过未完成视频</span></Space>}
         styles={{ body: { paddingTop: 12 } }}
       >
         {currentPlaylistItem ? (
-          <div style={{ display: "grid", gridTemplateColumns: "minmax(0, 1fr) 190px", gap: 16 }}>
+          <div className="canvas-playlist-layout">
             <div>
               <div style={{ borderRadius: 10, overflow: "hidden", background: "#050712", border: "1px solid #27344a" }}>
                 <video key={currentPlaylistItem.id} ref={playlistVideoRef} src={currentPlaylistItem.url} controls autoPlay playsInline style={{ width: "100%", maxHeight: "68vh", display: "block", background: "#050712" }} onEnded={() => { if (playlistIndex < videoPlaylist.length - 1) selectPlaylistItem(playlistIndex + 1); }} />
               </div>
-              <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", marginTop: 10, gap: 12 }}>
+              <div className="canvas-playlist-footer">
                 <div style={{ minWidth: 0 }}>
                   <div style={{ color: "#e2e8f0", fontWeight: 600 }}>{currentPlaylistItem.segmentId} · {currentPlaylistItem.scene || "未命名镜头"}</div>
                   <div style={{ color: "#7b8797", fontSize: 12, marginTop: 3 }}>第 {playlistIndex + 1} / {videoPlaylist.length} 个已完成视频{currentPlaylistItem.duration ? ` · ${currentPlaylistItem.duration} 秒` : ""}</div>
@@ -3223,7 +3223,7 @@ function InnerCanvas({
                 </Space>
               </div>
             </div>
-            <div style={{ maxHeight: "calc(68vh + 62px)", overflowY: "auto", paddingRight: 2 }}>
+            <div className="canvas-playlist-items">
               {videoPlaylist.map((item, index) => {
                 const active = index === playlistIndex;
                 return <button key={item.id} onClick={() => selectPlaylistItem(index)} style={{ width: "100%", textAlign: "left", borderRadius: 8, padding: "9px 10px", marginBottom: 6, cursor: "pointer", border: active ? "1px solid #60a5fa" : "1px solid #27344a", background: active ? "rgba(59,130,246,0.16)" : "rgba(15,23,42,0.58)", color: "#dbeafe" }}><div style={{ fontSize: 12, fontWeight: 700 }}>{String(index + 1).padStart(2, "0")} · {item.segmentId}</div><div style={{ fontSize: 11, color: "#94a3b8", marginTop: 3, overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }}>{item.scene || "未命名镜头"}</div></button>;
@@ -3370,7 +3370,7 @@ function InnerCanvas({
               zIndex: 10001, background: "rgba(15,19,25,0.97)", backdropFilter: "blur(24px)",
               border: "1px solid rgba(30,41,59,0.8)", borderRadius: 12,
               padding: "24px 28px", boxShadow: "0 16px 48px rgba(0,0,0,0.6)",
-              minWidth: 380, maxWidth: 440,
+              width: "min(440px, calc(100vw - 24px))", maxHeight: "calc(100vh - 24px)", overflowY: "auto",
             }}
           >
             <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", marginBottom: 16 }}>
@@ -3910,7 +3910,8 @@ export default function StoryboardCanvasPage() {
             }
           }
         }
-        // Add missing segment→video and asset→video edges
+        // Add missing asset→video edges.  Storyboard results are review-only and
+        // must never be auto-connected or uploaded as video-generation inputs.
         const existingEdgeKeys = new Set(edgesToSet.map((e: any) => `${e.source}->${e.target}`));
         const videoNodes = nodesToSet.filter((n: any) => n.type === "videoNode");
         for (const vn of videoNodes) {
@@ -3920,7 +3921,6 @@ export default function StoryboardCanvasPage() {
             n.type === "storyboardNode" && ((n.data as any)?.segmentId === segId || n.id === segId || (n.data as any)?.segmentId === rawSeg),
           );
           if (!segNode) continue;
-          // segment → video
           // asset → video
           const segAssetsList = segAssets.get(segNode.id) || segAssets.get(segId) || [];
           const frame = frameList.find((item) => item.segmentId === segId);

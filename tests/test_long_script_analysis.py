@@ -206,6 +206,32 @@ def test_source_anchors_define_the_start_of_each_segment() -> None:
     assert "".join(restored) == source
 
 
+def test_source_anchor_keeps_numbered_scene_preamble_with_its_segment() -> None:
+    source = (
+        "01 城市天台 外 黄昏（约5秒）\n\n人物：阿澈、豆豆\n\n△夕阳照着花盆。\n\n"
+        "02 城市天台 外 入夜（约6秒）\n\n人物：阿澈、豆豆\n道具：银色口琴\n\n△阿澈吹出三音符。\n\n"
+        "03 城市天台 外 星空（约5秒）\n\n人物：阿澈、豆豆\n\n△两人望向星空。"
+    )
+    parsed = {
+        "segments": [
+            {"scene": "城市天台 外 黄昏", "source_anchor": "夕阳照着花盆"},
+            {"scene": "城市天台 外 入夜", "source_anchor": "阿澈吹出三音符"},
+            {"scene": "城市天台 外 星空", "source_anchor": "两人望向星空"},
+        ]
+    }
+
+    _restore_batch_original_text(parsed, source)
+
+    restored = [segment["original_script_text"] for segment in parsed["segments"]]
+    assert restored[0].startswith("01 城市天台 外 黄昏")
+    assert restored[0].rstrip().endswith("△夕阳照着花盆。")
+    assert restored[1].startswith("02 城市天台 外 入夜")
+    assert "道具：银色口琴" in restored[1]
+    assert restored[1].rstrip().endswith("△阿澈吹出三音符。")
+    assert restored[2].startswith("03 城市天台 外 星空")
+    assert "".join(restored) == source
+
+
 def test_analysis_validation_separates_workflow_warnings_from_blocking_errors() -> None:
     blocking, warnings = partition_analysis_validation_errors([
         "C01 主角 尚未提供参考图或明确标记为「无资产」",

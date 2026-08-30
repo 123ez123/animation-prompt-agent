@@ -907,7 +907,12 @@ def _segment_dialogue_cues(segment: dict | None) -> list[dict]:
             continue
         speaker = re.sub(r"[（(].*?[）)]", "", match.group(1)).strip()
         dialogue = match.group(2).strip()
-        if not speaker or speaker in {"人", "人物", "角色", "场景", "地点"} or not dialogue:
+        metadata_labels = {
+            "人", "人物", "角色", "出场人物", "道具", "场景", "地点", "时间", "时长",
+            "镜头", "镜头规划", "动作", "画面", "景别", "机位", "摄影机", "运镜",
+            "灯光", "光线", "环境", "音效", "音乐", "声音", "服装", "备注", "说明",
+        }
+        if not speaker or speaker in metadata_labels or not dialogue:
             continue
         cues.append({"speaker": speaker, "text": dialogue})
     return cues
@@ -2322,14 +2327,17 @@ Style: {project_visual_style}; 16:9 cinematic keyframe, coherent lighting and pr
         try:
             job = db.query(Job).filter_by(id=job_id).first()
             if job:
-                job.status = "reconciling" if existing_task_id else "failed"
-                job.error = "" if existing_task_id else err_text
+                persisted_task_id = str(existing_task_id or job.runninghub_task_id or "")
+                submitted_to_provider = bool(persisted_task_id)
+                job.status = "reconciling" if submitted_to_provider else "failed"
+                job.error = "" if submitted_to_provider else err_text
                 job.result = json.dumps({
                     **_batch_tracking_fields(job),
-                    "stage": "reconcile_retry" if existing_task_id else "error", "segment_id": segment_id,
+                    "stage": "reconcile_retry" if submitted_to_provider else "error", "segment_id": segment_id,
                     "error": err_text,
+                    "provider_task_id": persisted_task_id,
                 }, ensure_ascii=False)
-            if not existing_task_id:
+            if not (job and str(job.runninghub_task_id or "")) and not existing_task_id:
                 _persist_storyboard_node_job(db, pid, segment_id, None, "failed", error=err_text, expected_job_id=job_id)
             add_operation_log(
                 db,

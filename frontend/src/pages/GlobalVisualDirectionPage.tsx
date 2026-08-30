@@ -300,7 +300,7 @@ export default function GlobalVisualDirectionPage() {
       const requestedPreview = versions.find((version) => version.id === previewVersionIds[card.id]);
       const previewVersion = requestedPreview || finalVersion || versions[versions.length - 1];
       const previewIsFinal = !!previewVersion && previewVersion.id === card.final_version_id;
-      return <Card key={card.id} title={<Space><Tag color={card.id === "master" ? "purple" : "blue"}>{card.title}</Tag><Typography.Text type="secondary">{card.purpose}</Typography.Text></Space>} style={{ marginBottom: 16 }}>
+      return <Card key={card.id} title={<Space wrap><Tag color={card.id === "master" ? "purple" : "blue"}>{card.title}</Tag><Typography.Text type="secondary">{card.purpose}</Typography.Text></Space>} style={{ marginBottom: 16 }}>
         <Row gutter={[18, 18]}>
           <Col xs={24} xl={12}>
             <Typography.Text strong>当前提示词（可直接修改）</Typography.Text>
@@ -383,7 +383,7 @@ export default function GlobalVisualDirectionPage() {
                   width="100%"
                   style={{ display: "block", width: "100%", height: "auto" }}
                 />
-                <div style={{ padding: "8px 10px", display: "flex", justifyContent: "space-between", gap: 8, alignItems: "center" }}>
+                <div style={{ padding: "8px 10px", display: "flex", flexWrap: "wrap", justifyContent: "space-between", gap: 8, alignItems: "center" }}>
                   <Typography.Text type="secondary" style={{ fontSize: 12 }}>
                     {previewVersion.source === "upload" ? "客户上传" : "AI 生成"} · {previewVersion.created_at || ""}
                   </Typography.Text>

@@ -12,8 +12,8 @@ from pathlib import Path
 from PIL import Image
 
 from backend.app.config import settings
-from backend.app.routers.ai import _build_batch_multimodal_prompt, _build_video_prompt_feedback_messages, _is_usable_voice_asset, _messages_without_images, _prompt_declares_wrong_duration, _sync_storyboard_prompt_nodes, _video_prompt_feedback_violations
-from backend.app.routers.storyboard import _annotate_storyboard_input_changes, _build_video_content, _compress_video_prompt, _is_input_image_privacy_rejection, _is_storyboard_confirmation_media, _privacy_fallback_media, _should_retry_without_visuals, _video_reference_manifest, _render_video
+from backend.app.routers.ai import _build_batch_multimodal_prompt, _build_video_prompt_feedback_messages, _is_usable_voice_asset, _messages_without_images, _prompt_declares_wrong_duration, _provider_task_id, _strip_unavailable_audio_refs, _sync_storyboard_prompt_nodes, _video_prompt_feedback_violations, _voice_tag_map_for_segments
+from backend.app.routers.storyboard import _annotate_storyboard_input_changes, _build_video_content, _compress_video_prompt, _is_input_image_privacy_rejection, _is_storyboard_confirmation_media, _privacy_fallback_media, _render_image, _segment_dialogue_cues, _should_retry_without_visuals, _video_reference_manifest, _render_video
 from backend.app.services.provenance import stable_fingerprint
 from backend.app.services.character_scale import canonical_height_m, character_scale_entries, scale_contract_text
 
@@ -22,6 +22,50 @@ def test_prompt_duration_check_detects_model_retiming() -> None:
     assert _prompt_declares_wrong_duration("生成规格\n总时长：8 秒", 13)
     assert not _prompt_declares_wrong_duration("生成规格\n总时长：13 秒", 13)
     assert not _prompt_declares_wrong_duration("没有总时长声明", 13)
+
+
+def test_dialogue_parser_ignores_screenplay_metadata_labels() -> None:
+    segment = {"original_script_text": "人物：阿澈、豆豆\n道具：银色口琴\n场景：城市天台\n阿澈：别怕，我们再试一次。"}
+    assert _segment_dialogue_cues(segment) == [{"speaker": "阿澈", "text": "别怕，我们再试一次。"}]
+
+
+def test_storyboard_poll_failure_keeps_submitted_provider_task_reconcilable() -> None:
+    source = inspect.getsource(_render_image)
+    assert 'persisted_task_id = str(existing_task_id or job.runninghub_task_id or "")' in source
+    assert 'job.status = "reconciling" if submitted_to_provider else "failed"' in source
+
+
+def test_provider_receipt_falls_back_to_runninghub_video_result() -> None:
+    job = type("JobStub", (), {"runninghub_task_id": ""})()
+    assert _provider_task_id(job, {"provider_task_id": "rh-video-123"}) == "rh-video-123"
+
+
+def test_prompt_audio_refs_are_limited_to_current_segment_assets() -> None:
+    segments = [
+        {"segment_id": "S01", "asset_ids": ["V01"]},
+        {"segment_id": "S02", "asset_ids": []},
+        {"segment_id": "S03", "asset_ids": ["V02"]},
+    ]
+    assets = {
+        "V01": {"type": "sound", "sound_kind": "voice", "status": "ready", "path": "/files/V01.mp3"},
+        "V02": {"type": "sound", "sound_kind": "voice", "status": "ready", "path": "/files/V02.mp3"},
+    }
+    tags = _voice_tag_map_for_segments(segments, assets)
+    assert tags == {"V01": "@Audio1", "V02": "@Audio2"}
+
+    prompt = "阿澈（@Audio1）：\"出发！\"\n豆豆（@Audio2）：无台词，不发声。"
+    cleaned = _strip_unavailable_audio_refs(prompt, {tags["V01"]})
+    assert "@Audio1" in cleaned
+    assert "@Audio2" not in cleaned
+    assert "豆豆：无台词，不发声" in cleaned
+
+
+def test_prompt_audio_refs_are_removed_when_segment_has_no_voice_asset() -> None:
+    prompt = "对白 / 音色绑定\n阿澈（@Audio1）：无台词，不发声。\n@Audio2 @资产豆豆音色"
+    cleaned = _strip_unavailable_audio_refs(prompt, set())
+    assert "@Audio" not in cleaned
+    assert "阿澈：无台词，不发声" in cleaned
+    assert "@资产豆豆音色" in cleaned
 
 
 def test_video_prompt_feedback_request_is_scoped_to_current_segment() -> None:

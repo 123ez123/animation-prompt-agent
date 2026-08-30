@@ -20,16 +20,28 @@ def test_density_distinguishes_dialogue_and_action() -> None:
     assert _density("追逐、冲刺、跳跃、撞击、爆炸、变身", "镜头数：9")[0] == "action"
 
 
-def test_full_scene_dialogue_defaults_to_nine_panels_not_four() -> None:
+def test_declared_two_shots_use_four_cell_board_with_blanks() -> None:
     mode, suggested, _score = _density("两个人安静对话，互相看见对方的反应", "镜头数：2", duration_sec=8)
     assert mode == "normal"
-    assert suggested == 9
+    assert suggested == 2
+    episode = _episode()
+    episode["segments"] = [{**episode["segments"][0], "scene": "独立场景"}]
+    state = build_plan("p", episode, {"prompts": [{"segment_id": "S01", "prompt": "镜头数：2"}]}, {}, {"anchors": {}})
+    group = state["groups"][0]
+    assert group["panel_capacity"] == 4
+    assert group["performance_panel_count"] == 2
+    assert [item["bridge_type"] for item in group["panels"]] == ["none", "none", "blank", "blank"]
+    prompt = _sheet_prompt(state, episode, group, "bw", [])
+    assert "纯白留白格" in prompt
+    assert "每个单元格的内部画幅均严格为 16:9" in prompt
+    assert "同一角色在同一格内只能出现一次" in prompt
+    assert "音符图标" in prompt
 
 
 def test_four_panels_are_reserved_for_a_short_single_beat() -> None:
     mode, suggested, _score = _density("阿呜沉默看向窗外", "镜头数：1", duration_sec=4)
     assert mode == "dialogue"
-    assert suggested == 4
+    assert suggested == 1
 
 
 def test_ai_planning_never_selects_six_panels() -> None:
@@ -40,11 +52,14 @@ def test_ai_planning_never_selects_six_panels() -> None:
 
 
 def test_same_scene_groups_share_a_real_bridge_frame() -> None:
-    state = build_plan("p", _episode(), {"prompts": []}, {}, {"anchors": {}})
+    state = build_plan("p", _episode(), {"prompts": [
+        {"segment_id": "S01", "prompt": "镜头数：2"},
+        {"segment_id": "S02", "prompt": "镜头数：2"},
+    ]}, {}, {"anchors": {}})
     first, second = state["groups"]
-    assert first["panels"][-1]["bridge_type"] == "out"
+    outgoing = next(item for item in first["panels"] if item["bridge_type"] == "out")
     assert second["panels"][0]["bridge_type"] == "in"
-    assert second["panels"][0]["bridge_source_panel_id"] == first["panels"][-1]["panel_id"]
+    assert second["panels"][0]["bridge_source_panel_id"] == outgoing["panel_id"]
     assert second["panels"][0]["performance"] is False
     assert second["panels"][0]["duration_sec"] == 0
 
@@ -69,7 +84,10 @@ def test_sound_assets_never_become_image_blocking_or_references() -> None:
 
 
 def test_video_prompt_excludes_bridge_from_effective_duration() -> None:
-    state = build_plan("p", _episode(), {"prompts": []}, {}, {"anchors": {}})
+    state = build_plan("p", _episode(), {"prompts": [
+        {"segment_id": "S01", "prompt": "镜头数：2"},
+        {"segment_id": "S02", "prompt": "镜头数：2"},
+    ]}, {}, {"anchors": {}})
     group = state["groups"][1]
     version = _compile_video_prompt(state, _episode(), group, "bw")
     assert "参考定位格" in version["prompt"]
@@ -84,6 +102,7 @@ def test_sheet_prompt_requests_one_complete_multiframe_board() -> None:
     assert "一张且仅一张横向 16:9 动画故事分镜板" in prompt
     assert "3x3（共 9 格）" in prompt
     assert "不得输出单张镜头" in prompt
+    assert "每个单元格的内部画幅均严格为 16:9" in prompt
 
 
 def test_sheet_and_video_prompt_use_shared_physical_scale_contract() -> None:

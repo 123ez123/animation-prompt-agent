@@ -36,7 +36,7 @@ export default function AdminSystemPage() {
   const launcherInfo = current?.launcher?.status || {};
   const hasRunningJobs = Number(current?.running_jobs || 0) > 0;
 
-  return <div className="page-enter admin-system-page" style={{ width: "100%", padding: "8px 0 40px" }}>
+  return <div className="page-enter workspace-page admin-system-page" style={{ width: "100%", padding: "8px 0 40px" }}>
     <div className="page-header" style={{ marginBottom: 18 }}>
       <div><Typography.Title level={2} style={{ margin: 0 }}>系统管理</Typography.Title><Typography.Text type="secondary">仅管理员可见 · 安全、备份、重启与运行反馈</Typography.Text></div>
       <Space><Button onClick={() => navigate(-1)}>返回</Button><Button icon={<ReloadOutlined />} onClick={refresh}>刷新状态</Button></Space>
@@ -69,11 +69,11 @@ export default function AdminSystemPage() {
     </Row>
 
     <Card title="备份记录" style={{ marginTop: 16 }}>
-      <Table<SystemBackup> rowKey="id" loading={backups.isLoading} dataSource={backups.data?.items || []} locale={{ emptyText: <Empty description="还没有平台备份" /> }} pagination={{ pageSize: 8 }} columns={[
-        { title: "创建时间", dataIndex: "created_at", render: (v) => v ? new Date(v).toLocaleString() : "—" },
+      <Table<SystemBackup> rowKey="id" loading={backups.isLoading} dataSource={backups.data?.items || []} locale={{ emptyText: <Empty description="还没有平台备份" /> }} pagination={{ pageSize: 8 }} scroll={{ x: 620 }} columns={[
+        { title: "创建时间", dataIndex: "created_at", width: 190, render: (v) => <span className="nowrap-meta">{v ? new Date(v).toLocaleString() : "—"}</span> },
         { title: "类型", dataIndex: "mode", render: (v) => <Tag color={v === "full" ? "purple" : "blue"}>{v === "full" ? "完整" : "核心"}</Tag> },
         { title: "大小", dataIndex: "size", render: formatSize },
-        { title: "操作", render: (_, item) => <Space><Button icon={<CloudDownloadOutlined />} href={`/api/admin/system/backups/${encodeURIComponent(item.id)}/download`}>下载</Button><Popconfirm title="恢复这个备份？" description="当前数据会被替换，平台会自动重启。建议先创建最新备份。" okText="确认恢复" okButtonProps={{ danger: true }} onConfirm={() => restoreMutation.mutate(item.id)}><Button danger disabled={!current?.launcher.online || hasRunningJobs}>恢复</Button></Popconfirm></Space> },
+        { title: "操作", width: 190, render: (_, item) => <Space><Button icon={<CloudDownloadOutlined />} href={`/api/admin/system/backups/${encodeURIComponent(item.id)}/download`}>下载</Button><Popconfirm title="恢复这个备份？" description="当前数据会被替换，平台会自动重启。建议先创建最新备份。" okText="确认恢复" okButtonProps={{ danger: true }} onConfirm={() => restoreMutation.mutate(item.id)}><Button danger disabled={!current?.launcher.online || hasRunningJobs}>恢复</Button></Popconfirm></Space> },
       ]} />
     </Card>
   </div>;

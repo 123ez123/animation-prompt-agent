@@ -158,7 +158,7 @@ def _source_is_stale(db: Session, pid: str, state: dict) -> bool:
     return str(state.get("episode_source_fingerprint") or "") != _episode_source_fingerprint(episode, prompts, global_visual, art_direction)
 
 
-def _extract_shot_count(prompt: str) -> int:
+def _declared_shot_count(prompt: str) -> int | None:
     text = str(prompt or "")
     for pattern in (r"镜头数\s*[：:]\s*(\d+)", r"(\d+)\s*个镜头", r"镜头数量\s*[：:]\s*(\d+)"):
         match = re.search(pattern, text)
@@ -169,6 +169,14 @@ def _extract_shot_count(prompt: str) -> int:
         return min(max(numbered), 16)
     if re.search(r"单一无内部剪辑|单一连续镜头|单镜头", text):
         return 1
+    return None
+
+
+def _extract_shot_count(prompt: str) -> int:
+    declared = _declared_shot_count(prompt)
+    if declared is not None:
+        return declared
+    text = str(prompt or "")
     transitions = len(re.findall(r"(?:硬切|切至|切换至|转至|→)", text))
     return min(max(1, transitions + 1), 16)
 
@@ -181,7 +189,16 @@ def _density(text: str, prompt: str, duration_sec: float | int = 0) -> tuple[str
     emotion_terms = len(re.findall(r"惊|怒|哭|笑|沉默|犹豫|震惊|决绝|紧张", merged))
     dialogue_turns = len(re.findall(r"[“\"].+?[”\"]", merged))
     score = action_terms * 2 + transition_terms * 2 + math.ceil(emotion_terms * 1.5) + math.ceil(dialogue_turns * .5)
-    explicit = _extract_shot_count(prompt)
+    declared = _declared_shot_count(prompt)
+    explicit = declared if declared is not None else _extract_shot_count(prompt)
+    # A machine-readable shot count is the editorial contract.  Narrative
+    # density may label the board, but it must not inflate one shot into nine.
+    if declared is not None:
+        if score >= 12:
+            return "action", explicit, score
+        if score <= 2 and explicit <= 1 and float(duration_sec or 0) <= 5:
+            return "dialogue", explicit, score
+        return "normal", explicit, score
     # 16 格只留给真正持续升级的动作/多人调度；否则它会稀释单个动作的可读性。
     if score >= 18 or explicit >= 12:
         return "action", max(12, explicit), score
@@ -195,11 +212,12 @@ def _density(text: str, prompt: str, duration_sec: float | int = 0) -> tuple[str
 
 
 def _capacity_for(density_mode: str, suggested: int) -> int:
-    if density_mode == "dialogue":
+    del density_mode
+    if suggested <= 4:
         return 4
-    if density_mode == "action":
-        return 16 if suggested >= 12 else 9
-    return 9
+    if suggested <= 9:
+        return 9
+    return 16
 
 
 def _asset_specs(episode: dict) -> list[dict]:
@@ -303,12 +321,12 @@ def _panel(group_id: str, order: int, *, performance: bool, bridge_type: str, be
     }
 
 
-def _build_group(index: int, segment: dict, prompt: str, scene_state_id: str, density_mode: str, capacity: int, source_fingerprint: str, *, bridge_in: dict | None = None, bridge_out: bool = False, renderable_asset_ids: list[str] | None = None) -> dict:
+def _build_group(index: int, segment: dict, prompt: str, scene_state_id: str, density_mode: str, capacity: int, source_fingerprint: str, *, performance_count: int | None = None, bridge_in: dict | None = None, bridge_out: bool = False, renderable_asset_ids: list[str] | None = None) -> dict:
     group_id = f"G{index:03d}"
     segment_id = str(segment.get("segment_id") or group_id)
     duration = float(segment.get("duration") or 8)
-    panel_count = capacity - (1 if bridge_in else 0) - (1 if bridge_out else 0)
-    panel_count = max(1, panel_count)
+    available = capacity - (1 if bridge_in else 0)
+    panel_count = max(1, min(int(performance_count or available), available))
     beat = str(segment.get("director_description") or segment.get("beat_goal") or segment.get("original_script_text") or prompt or "推进当前剧情")
     per_panel = round(max(1.0, duration / panel_count), 2)
     panels: list[dict] = []
@@ -340,10 +358,15 @@ def _build_group(index: int, segment: dict, prompt: str, scene_state_id: str, de
             duration=per_panel, shot_type=shot_cycle[local % len(shot_cycle)], character_blocking=json.loads(json.dumps(blocking)),
         ))
     if bridge_out:
+        # Reuse the final editorial shot as the outgoing continuity anchor.  A
+        # bridge must not invent an extra shot or consume a cell of its own.
+        panels[-1]["bridge_type"] = "out"
+        panels[-1]["narrative_beat"] += "；结尾同时清楚锁定人物站位、空间地标、道具位置与主光方向，供下一板承接。"
+    while len(panels) < capacity:
         panels.append(_panel(
-            group_id, len(panels) + 1, performance=False, bridge_type="out",
-            beat="全景定位格：重建人物站位、空间地标、道具位置与主光方向，供下一宫格首格复用。",
-            duration=0, shot_type="wide", character_blocking=json.loads(json.dumps(blocking)),
+            group_id, len(panels) + 1, performance=False, bridge_type="blank",
+            beat="留白格：保持纯白，不绘制人物、场景、道具、文字或符号。",
+            duration=0, shot_type="blank", character_blocking=[],
         ))
     for i, panel in enumerate(panels):
         if i and not panel.get("continuity_from_panel_id"):
@@ -379,13 +402,24 @@ def build_plan(pid: str, episode: dict, prompts: dict, global_visual: dict, art_
         sid = str(segment.get("segment_id") or "")
         prompt = prompt_map.get(sid, "")
         mode, suggested, _score = _density(str(segment.get("original_script_text") or "") + "\n" + str(segment.get("director_description") or ""), prompt, float(segment.get("duration") or 0))
-        capacity = _capacity_for(mode, suggested)
         scene = str(segment.get("scene") or "未命名场景")
         continuation = scene == previous_scene and previous_group is not None
+        bridge_out = idx < len(source_segments) and str(source_segments[idx].get("scene") or "未命名场景") == scene
+        capacity = _capacity_for(mode, suggested)
+        # A duplicated incoming locator may use an otherwise blank cell, but it
+        # must never promote a full 4/9-cell board to the next, mostly empty size.
+        continuation = continuation and suggested < capacity
+        previous_anchor = None
+        if continuation and previous_group:
+            previous_anchor = next(
+                (panel for panel in reversed(previous_group["panels"]) if panel.get("bridge_type") != "blank"),
+                None,
+            )
         group = _build_group(
             idx, segment, prompt, _scene_state_id(state["scene_continuity_specs"], scene), mode, capacity, fingerprint,
-            bridge_in=previous_group["panels"][-1] if continuation else None,
-            bridge_out=idx < len(source_segments) and str(source_segments[idx].get("scene") or "未命名场景") == scene,
+            performance_count=suggested,
+            bridge_in=previous_anchor,
+            bridge_out=bridge_out,
             renderable_asset_ids=_renderable_asset_ids(episode, segment),
         )
         groups.append(group)
@@ -669,6 +703,10 @@ def _sheet_prompt(state: dict, episode: dict, group: dict, mode: str, reference_
     beats: list[str] = []
     blocking_rules: list[str] = []
     for index, panel in enumerate(group.get("panels", []), start=1):
+        if panel.get("bridge_type") == "blank":
+            beats.append(f"格 {index}：纯白留白格。不得绘制人物、场景、道具、文字、编号、阴影或装饰。")
+            blocking_rules.append(f"格 {index}：纯白留白，不执行角色站位。")
+            continue
         bridge = "这是承接上一板末格的定位格，不推进表演。" if panel.get("bridge_type") == "in" else ""
         bridge += "这是供下一板复用的大全景定位格。" if panel.get("bridge_type") == "out" else ""
         beat = str(panel.get("narrative_beat") or "")[:650]
@@ -682,6 +720,7 @@ def _sheet_prompt(state: dict, episode: dict, group: dict, mode: str, reference_
 场景：{scene.get('scene_name') or '当前场景'}；光影签名：{json.dumps(scene.get('light_signature') or {}, ensure_ascii=False)}。
 角色比例和站位约束：{scale}
 整张板必须在角色脸型、服装、载具设计、人物相对体量、左右站位、地标和主光方向上保持连续，不能因为不同格而更换角色或风格。
+每一格只允许呈现一个明确的代表性瞬间；同一角色在同一格内只能出现一次。禁止用角色克隆、连续动作分解、多重曝光、幽灵残影、圈号、数字、音符图标、箭头或示意线表达时间过程。
 
 本板镜头顺序：
 {'\n'.join(beats)}
@@ -691,7 +730,7 @@ def _sheet_prompt(state: dict, episode: dict, group: dict, mode: str, reference_
 
 参考素材会作为图像输入按连续性优先顺序附带：场景光影锚图、上一板定位格、同组黑白板（如有）、当前出场资产。严格继承这些参考图的角色身份、比例、站位和光影；没有有效图片时仍须遵循上述文字约束。
 
-专业影视分镜板构图，所有 {capacity} 格均为清楚可读的独立镜头，画面边缘不裁切任何格。""".strip()
+专业影视分镜板构图；只有上述表演格/定位格承载画面，其余明确标记的留白格必须保持纯白。每个单元格的内部画幅均严格为 16:9，画面边缘不裁切任何格。""".strip()
 
 
 def _current_image_prompt(group: dict, mode: str) -> dict | None:
@@ -717,7 +756,7 @@ async def _preserve_bridge_on_sheet(pid: str, state: dict, group: dict, mode: st
     source_id = str(first.get("bridge_source_panel_id") or "")
     if not source_id:
         return path
-    source_group, _source_panel = _find_panel(state, source_id)
+    source_group, source_panel = _find_panel(state, source_id)
     source_sheet = _current_sheet(source_group, mode)
     if not source_sheet:
         raise RuntimeError("接续分镜板缺少上一组已确认的宫格图，请先生成上一组")
@@ -726,7 +765,10 @@ async def _preserve_bridge_on_sheet(pid: str, state: dict, group: dict, mode: st
     with Image.open(BytesIO(source_raw)) as source_image, Image.open(BytesIO(target_raw)) as target_image:
         source_image = source_image.convert("RGB")
         target_image = target_image.convert("RGB")
-        source_index = len(source_group.get("panels", [])) - 1
+        source_index = next(
+            index for index, item in enumerate(source_group.get("panels", []))
+            if item.get("panel_id") == source_panel.get("panel_id")
+        )
         crop = source_image.crop(_cell_box(source_image, str(source_group.get("layout") or "3x3"), source_index))
         target_box = _cell_box(target_image, str(group.get("layout") or "3x3"), 0)
         crop.thumbnail((target_box[2] - target_box[0], target_box[3] - target_box[1]), Image.Resampling.LANCZOS)
@@ -959,6 +1001,9 @@ async def _compose_sheet(pid: str, state: dict, group: dict, mode: str) -> dict:
     panels = group.get("panels", [])
     images: list[Image.Image] = []
     for panel in panels:
+        if panel.get("bridge_type") == "blank":
+            images.append(Image.new("RGB", (640, 360), "#ffffff"))
+            continue
         path = _approved_path(panel, mode)
         if not path:
             raise RuntimeError(f"{panel.get('panel_id')} 缺少已确认的 {mode} 图片")
@@ -1039,6 +1084,8 @@ def _compile_video_prompt(state: dict, episode: dict, group: dict, mode: str) ->
             parts.append("角色比例：" + "；".join(f"{specs[aid].get('display_name')}={specs[aid].get('scale_unit', 1.0)}" for aid in active_assets if aid in specs) + "。")
     start = 0.0
     for index, panel in enumerate(group.get("panels", []), start=1):
+        if panel.get("bridge_type") == "blank":
+            continue
         if not panel.get("performance"):
             parts.append(f"参考定位格 {index}：{panel.get('narrative_beat')} 此格只用于保持下一镜首帧空间连续，不单独占用表演时长。")
             continue

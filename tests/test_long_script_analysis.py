@@ -232,6 +232,26 @@ def test_source_anchor_keeps_numbered_scene_preamble_with_its_segment() -> None:
     assert "".join(restored) == source
 
 
+def test_explicit_group_voice_is_global_but_unknown_individual_still_blocks() -> None:
+    assets = [
+        {"id": "V11", "type": "sound", "name": "伙伴群声 音色", "notes": "全局多角色齐声加油欢呼音色", "voice_scope": "entity", "character_asset_id": ""},
+        {"id": "V12", "type": "sound", "name": "陌生人 音色", "notes": "听到伙伴群声后回答", "character_asset_id": ""},
+        {"id": "C01", "type": "character", "name": "伙伴"},
+        {"id": "V13", "type": "sound", "name": "伙伴群声 音色", "character_asset_id": "C01"},
+    ]
+    before = []
+    validate_assets({"assets": assets}, before)
+    assert any("V11 角色音色资产缺少" in e for e in before)
+    ai._repair_analysis_voice_scopes(assets)
+    after = []
+    validate_assets({"assets": assets}, after)
+    assert assets[0]["voice_scope"] == "global"
+    assert not any("V11 角色音色资产缺少" in e for e in after)
+    assert any("V12 角色音色资产缺少" in e for e in after)
+    assert assets[3]["voice_scope"] == "entity"
+    assert assets[3]["character_asset_id"] == "C01"
+
+
 def test_analysis_validation_separates_workflow_warnings_from_blocking_errors() -> None:
     blocking, warnings = partition_analysis_validation_errors([
         "C01 主角 尚未提供参考图或明确标记为「无资产」",
@@ -313,4 +333,6 @@ def test_blocking_analysis_validation_preserves_previous_episode(tmp_path, monke
         assert saved_job.status == "failed"
         assert result["stage"] == "validation_failed"
         assert result["preserved_previous_result"] is True
+        assert result["candidate"]["segments"]
+        assert result["candidate"]["segments"][0]["segment_id"] != "OLD-S01"
         assert any("超出 Seedance 2.0" in item for item in result["blocking_errors"])

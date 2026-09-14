@@ -336,6 +336,41 @@ _GLOBAL_VOICE_NAME_RE = re.compile(
     re.I,
 )
 
+_GROUP_VOICE_NAME_RE = re.compile(r"群声|合声|合唱|齐声|众人音色|集体音色|group\s+voice|chorus", re.I)
+
+
+def _repair_analysis_variant_types(assets: list[dict]) -> None:
+    """显式状态链继承身份类型；形态差异仍由状态字段表达，不猜测新关联。"""
+    by_id: dict[str, dict] = {}
+    duplicates: set[str] = set()
+    for asset in assets:
+        aid = str(asset.get("id") or "").strip()
+        if aid in by_id:
+            duplicates.add(aid)
+        by_id[aid] = asset
+    identity_types = {"character", "vehicle", "prop"}
+    for asset in assets:
+        node = asset
+        visited: set[str] = set()
+        while True:
+            aid = str(node.get("id") or "").strip()
+            if not aid or aid in visited or aid in duplicates or node.get("type") not in identity_types:
+                break
+            visited.add(aid)
+            parent_id = str(node.get("base_asset_id") or "").strip()
+            if not parent_id:
+                if node is not asset and asset.get("type") != node["type"]:
+                    asset["type_repair"] = {
+                        "reason": "explicit_variant_identity_type",
+                        "previous_type": asset.get("type"),
+                        "root_asset_id": aid,
+                    }
+                    asset["type"] = node["type"]
+                break
+            if parent_id not in by_id:
+                break
+            node = by_id[parent_id]
+
 
 def _repair_analysis_voice_scopes(assets: list[dict]) -> None:
     """Normalize entity-bound and global voices without guessing unknown owners."""
@@ -357,7 +392,8 @@ def _repair_analysis_voice_scopes(assets: list[dict]) -> None:
 
         scope = str(asset.get("voice_scope") or "").strip().lower()
         name = str(asset.get("name") or "")
-        if scope == "global" or _GLOBAL_VOICE_NAME_RE.search(name):
+        # 明确命名的多人合声没有单一主体；已有有效角色绑定仍优先保留。
+        if scope == "global" or _GLOBAL_VOICE_NAME_RE.search(name) or _GROUP_VOICE_NAME_RE.search(name):
             asset["voice_scope"] = "global"
             asset["character_asset_id"] = ""
             asset["schema_repair"] = "global_voice_scope_normalized"
@@ -3207,6 +3243,7 @@ async def _run_analysis(pid: str, job_id: str, script_text: str):
         )
         _repair_analysis_voice_scopes(merged_assets)
         _repair_analysis_variant_lineage(merged_assets)
+        _repair_analysis_variant_types(merged_assets)
         _classify_analysis_state_scales({"assets": merged_assets, "segments": parsed.get("segments", [])})
         _repair_segment_character_and_voice_refs(merged_assets, parsed.get("segments", []))
         _normalize_segment_state_asset_refs(merged_assets, parsed.get("segments", []))
@@ -3263,6 +3300,7 @@ async def _run_analysis(pid: str, job_id: str, script_text: str):
                     "warnings": validation_warnings,
                     "candidate_segment_count": len(parsed.get("segments", [])),
                     "candidate_asset_count": len(merged_assets),
+                    "candidate": validation_payload,
                     "preserved_previous_result": True,
                 }, ensure_ascii=False)
             add_operation_log(

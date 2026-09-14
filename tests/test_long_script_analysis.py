@@ -238,6 +238,7 @@ def test_explicit_group_voice_is_global_but_unknown_individual_still_blocks() ->
         {"id": "V12", "type": "sound", "name": "陌生人 音色", "notes": "听到伙伴群声后回答", "character_asset_id": ""},
         {"id": "C01", "type": "character", "name": "伙伴"},
         {"id": "V13", "type": "sound", "name": "伙伴群声 音色", "character_asset_id": "C01"},
+        {"id": "V06", "type": "sound", "name": "路人群杂 音色", "notes": "全局路人群体音色资产，用于街头围观呼喊", "voice_scope": "entity", "character_asset_id": ""},
     ]
     before = []
     validate_assets({"assets": assets}, before)
@@ -250,6 +251,8 @@ def test_explicit_group_voice_is_global_but_unknown_individual_still_blocks() ->
     assert any("V12 角色音色资产缺少" in e for e in after)
     assert assets[3]["voice_scope"] == "entity"
     assert assets[3]["character_asset_id"] == "C01"
+    assert assets[4]["voice_scope"] == "global"
+    assert not any("V06 角色音色资产缺少" in e for e in after)
 
 
 def test_analysis_validation_separates_workflow_warnings_from_blocking_errors() -> None:

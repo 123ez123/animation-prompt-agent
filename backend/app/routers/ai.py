@@ -336,7 +336,7 @@ _GLOBAL_VOICE_NAME_RE = re.compile(
     re.I,
 )
 
-_GROUP_VOICE_NAME_RE = re.compile(r"群声|合声|合唱|齐声|众人音色|集体音色|group\s+voice|chorus", re.I)
+_GROUP_VOICE_NAME_RE = re.compile(r"群声|群杂|合声|合唱|齐声|众人音色|集体音色|group\s+voice|chorus", re.I)
 
 
 def _repair_analysis_variant_types(assets: list[dict]) -> None:

@@ -46,6 +46,7 @@ export default function ScriptAnalysisPage() {
   const analysisStageText: Record<string, string> = {
     analyzing: "正在读取剧本、估算节拍、拆分镜头段落",
     parsing: "正在解析 AI 返回结果，整理资产和分段",
+    repairing: "正在自动修正资产关系并重新校验",
     directing_overview: "正在综合全剧，起草专业总导演阐述",
     done: "分析完成",
     validation_failed: "分析结果未通过制作校验",

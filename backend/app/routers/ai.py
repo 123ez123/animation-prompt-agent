@@ -392,14 +392,25 @@ def _repair_analysis_voice_scopes(assets: list[dict]) -> None:
 
         scope = str(asset.get("voice_scope") or "").strip().lower()
         name = str(asset.get("name") or "")
+        # Explicit global declaration also covers names not in the example vocabulary.
+        notes = str(asset.get("notes") or "").strip()
+        explicit_global = bool(re.match(r"^(?:本资产[是为：:]?\s*)?全局[^。\n]{0,30}(?:音色|声音|合声)", notes))
         # 明确命名的多人合声没有单一主体；已有有效角色绑定仍优先保留。
-        if scope == "global" or _GLOBAL_VOICE_NAME_RE.search(name) or _GROUP_VOICE_NAME_RE.search(name):
+        if scope == "global" or _GLOBAL_VOICE_NAME_RE.search(name) or _GROUP_VOICE_NAME_RE.search(name) or explicit_global:
             asset["voice_scope"] = "global"
             asset["character_asset_id"] = ""
             asset["schema_repair"] = "global_voice_scope_normalized"
         elif not scope:
             # Keep invalid/missing non-global owners blocking in validation.
             asset["voice_scope"] = "entity"
+        if asset.get("voice_scope") != "global" and not owner_id:
+            voice_name = normalize_asset_name(re.sub(r"\s*音色\s*$", "", name))
+            matches = [a for a in assets if a.get("type") in entity_types and not a.get("base_asset_id")
+                       and voice_name and normalize_asset_name(str(a.get("name") or "")) == voice_name]
+            if len(matches) == 1:
+                asset["character_asset_id"] = matches[0]["id"]
+                asset["voice_scope"] = "entity"
+                asset["schema_repair"] = "unique_entity_name_binding"
 
 
 _TRANSFORMATION_STATE_RE = re.compile(
@@ -3130,7 +3141,7 @@ async def _run_analysis(pid: str, job_id: str, script_text: str):
 - 角色资产的 notes 必须从剧本提炼「身份 / 职业 / 性格 / 爱好 / 习惯」，并给出 1 个故事驱动的可见记忆点锚点（如房东→腰间一串钥匙、游戏宅→随身耳机/掌机、急性子粗心→两只袜子颜色不一样）；禁止写「默认状态描述」式的大众脸概括
 - 场景资产的 notes 必须写明「谁住在这里 / 谁在这里活动」，并给出至少 1 处符合其身份与爱好的生活痕迹（如游戏宅房间→主机手柄/手办/游戏海报、房东→玄关挂满钥匙）；禁止通用漂亮场景
 - 人物、会说话的载具或具备角色性的道具，只要有对白、哭笑、喊叫、呼吸声或其他可听表演，就必须新增实体音色资产：type=sound、sound_kind=voice、voice_scope=entity、character_asset_id=对应发声主体ID（允许 character、vehicle、prop）、voice_profile=年龄感/音色质地/语速/情绪尺度/口音或语言特征、sample_text=可用于试音的一句短对白；同一主体的所有形态共用同一个音色资产；id 建议 V01、V02
-- 赛事解说、旁白、画外音、系统倒计时、系统提示、广播等不对应画面实体的声音，新增全局音色资产：type=sound、sound_kind=voice、voice_scope=global、character_asset_id=""；禁止把它绑定到 location、sound 或其他非发声主体资产
+- 赛事解说、旁白、画外音、系统倒计时、系统提示、广播、路人群杂、伙伴群声、多人齐声/合声等不对应单一主体的声音，新增全局音色资产：type=sound、sound_kind=voice、voice_scope=global、character_asset_id=""；禁止把它绑定到 location、sound 或其他非发声主体资产
 - 含对白的分段 asset_ids 必须同时引用可见角色资产和对应角色音色资产，例如 C01 与 V01；没有对白但有明显呼吸/哭笑/喊叫时也引用音色资产
 - 同一角色、地点、道具或载具出现任何会影响画面的可见状态变化时，必须新增状态资产，而不是把多个状态混在同一个资产 notes 里；角色状态包括湿身、服装破损、轻微擦痕、换装、病号服、泳衣、校服、睡衣、制服、战斗服、礼服、防护服、职业装、囚服、妆容/发型变化、年龄阶段变化、表面磨损；场景/道具状态包括修复、破损、发光、雨夜场景、火灾场景、被破坏道具。涉及受伤/划伤时，资产 notes 和 state_changes 必须写成“服装破损、轻微擦痕、疲惫姿态”，禁止写血迹、伤口、流血或暴力过程细节
 - 状态识别必须根据剧本文字里的可见结果推导：如果剧本写住院/手术/病房且角色会入镜，需拆“病号服/住院状态”；写游泳/泳池/泳馆/海边下水/潜水，需拆“泳衣/湿身状态”；“地下水、积水、水位、水雾、雨水、洪水”只能作为环境状态，不得误判为角色游泳/下水状态；写上学/训练/比赛/婚礼/执行任务等，需判断校服、训练服、比赛服、礼服、制服或防护服是否成为当前可见状态
@@ -3280,6 +3291,28 @@ async def _run_analysis(pid: str, job_id: str, script_text: str):
 
         # 用完整 episode 结构校验，避免扁平 AI 返回导致模型版本/总阐述读取错误。
         from ..validators import partition_analysis_validation_errors, preproduction_errors
+        from ..services.analysis_validation import repair_analysis_validation
+
+        def normalize_candidate(payload):
+            _repair_analysis_asset_schema(payload)
+            _repair_analysis_voice_scopes(payload.get("assets", []))
+            _repair_analysis_variant_types(payload.get("assets", []))
+
+        def repair_progress(payload, history, attempt, errors):
+            pending_job = db.query(Job).filter_by(id=job_id).first()
+            if pending_job and pending_job.status != "canceled":
+                pending_job.result = json.dumps({
+                    "stage": "repairing", "message": f"正在修正资产关系并复核（第 {attempt}/2 轮）",
+                    "candidate": payload, "repair_history": history, "blocking_errors": errors,
+                }, ensure_ascii=False)
+                db.commit()
+
+        validation_payload, repair_history = await repair_analysis_validation(
+            validation_payload, script_text, llm_client, normalize_candidate,
+            repair_progress, lambda: _is_job_canceled(db, job_id),
+        )
+        merged_assets = validation_payload["assets"]
+        validation_payload.setdefault("analysis", {})["validation_repair_history"] = repair_history
         errors = preproduction_errors(validation_payload, script_text)
         blocking_errors, validation_warnings = partition_analysis_validation_errors(errors)
         if _is_job_canceled(db, job_id):
@@ -3301,6 +3334,7 @@ async def _run_analysis(pid: str, job_id: str, script_text: str):
                     "candidate_segment_count": len(parsed.get("segments", [])),
                     "candidate_asset_count": len(merged_assets),
                     "candidate": validation_payload,
+                    "repair_history": repair_history,
                     "preserved_previous_result": True,
                 }, ensure_ascii=False)
             add_operation_log(
@@ -3336,7 +3370,8 @@ async def _run_analysis(pid: str, job_id: str, script_text: str):
                                       "segment_count": len(parsed.get("segments", [])),
                                       "errors": validation_warnings,
                                       "warnings": validation_warnings,
-                                      "blocking_errors": []}, ensure_ascii=False)
+                                      "blocking_errors": [],
+                                      "repair_history": repair_history}, ensure_ascii=False)
         add_operation_log(
             db,
             project_id=pid,

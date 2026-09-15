@@ -869,6 +869,8 @@ export function createNode(
             valueType: "string",
             value: "",
           }],
+          parameterCatalog: [],
+          workflowSourceName: "",
           outputs: [],
           status: "none",
         },

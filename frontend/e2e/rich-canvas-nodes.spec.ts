@@ -3,6 +3,11 @@ import { expect, Page, test } from "@playwright/test";
 const auth = { user: { id: "u1", username: "tester", name: "测试用户", role: "producer", active: true } };
 const project = { id: "p-rich", name: "富节点交互验证", created_at: "" };
 const svg = '<svg xmlns="http://www.w3.org/2000/svg" width="640" height="360"><rect width="640" height="360" fill="#243b55"/><circle cx="320" cy="180" r="90" fill="#c5f955"/></svg>';
+const workflowApiJson = JSON.stringify({
+  "4": { class_type: "CheckpointLoaderSimple", inputs: { ckpt_name: "animation.safetensors" }, _meta: { title: "基础模型" } },
+  "6": { class_type: "CLIPTextEncode", inputs: { text: "默认提示词", clip: ["4", 1] }, _meta: { title: "正向提示词" } },
+  "9": { class_type: "LoadImage", inputs: { image: "reference.png", upload: "image" }, _meta: { title: "参考图片" } },
+});
 
 async function richCanvasFixture(page: Page, rejectUpload = false) {
   let workflowRequest: any = null;
@@ -168,6 +173,105 @@ test("RunningHub workflow node persists dynamic parameters and renders returned 
   expect(pageErrors).toEqual([]);
 });
 
+test("RunningHub workflow imports an API JSON catalog and reuses a personal template", async ({ page }) => {
+  test.setTimeout(60_000);
+  await page.setViewportSize({ width: 1440, height: 1100 });
+  const pageErrors: string[] = [];
+  page.on("pageerror", error => pageErrors.push(error.message));
+  const { readStoryboard } = await richCanvasFixture(page);
+  await page.goto("/projects/p-rich/storyboard");
+
+  await page.getByRole("button", { name: "添加 RunningHub 工作流节点" }).click();
+  const firstNode = page.locator(".react-flow__node-runninghubWorkflowNode").first();
+  await firstNode.getByLabel("选择工作流 API JSON 文件").setInputFiles({ name: "portrait-api.json", mimeType: "application/json", buffer: Buffer.from(workflowApiJson) });
+  await expect(firstNode.getByRole("status").filter({ hasText: "portrait-api.json" })).toContainText("3 个字段");
+  await expect(firstNode.getByText("已识别 3 个节点、3 个可配置字段。")).toBeVisible();
+  const importedRows = firstNode.getByTestId("workflow-parameter-row");
+  await expect(importedRows).toHaveCount(2);
+  await expect(importedRows.nth(0).locator(".ant-select-selection-item").nth(0)).toContainText("6");
+  await expect(importedRows.nth(0).locator(".ant-select-selection-item").nth(1)).toContainText("text");
+  await expect(importedRows.nth(1).locator(".ant-select-selection-item").nth(0)).toContainText("9");
+  await expect(importedRows.nth(1).locator(".ant-select-selection-item").nth(1)).toContainText("image");
+  await firstNode.getByRole("button", { name: "添加工作流参数" }).click();
+  await expect(firstNode.getByTestId("workflow-parameter-row")).toHaveCount(3);
+  await expect(firstNode.getByTestId("workflow-parameter-row").nth(2).locator(".ant-select-selection-item").nth(0)).toContainText("4");
+
+  await firstNode.getByRole("textbox", { name: "Workflow ID" }).fill("1980468315921559554");
+  await firstNode.getByRole("textbox", { name: "工作流提示词" }).fill("角色肖像，电影光效");
+  await expect(firstNode.getByRole("button", { name: "运行 RunningHub 工作流" })).toBeDisabled();
+  await expect(firstNode.getByText("请选择上游素材")).toBeVisible();
+  await firstNode.getByRole("button", { name: /访问密码/ }).click();
+  await firstNode.getByLabel("工作流访问密码").fill("do-not-store-this-secret");
+  await firstNode.getByRole("button", { name: "保存个人工作流模板" }).click();
+  const saveDialog = page.getByRole("dialog", { name: "保存个人工作流模板" });
+  await saveDialog.getByRole("textbox", { name: "个人工作流模板名称" }).fill("人物肖像工作流");
+  await saveDialog.getByRole("button", { name: "保存模板" }).click();
+  await expect(saveDialog).toBeHidden();
+  await expect(firstNode.getByText("个人模板“人物肖像工作流”已保存在当前浏览器。")).toBeVisible();
+  const savedTemplateJson = await page.evaluate(() => localStorage.getItem("animation-prompt-agent:runninghub-workflow-templates:v1"));
+  expect(savedTemplateJson).toContain("人物肖像工作流");
+  expect(savedTemplateJson).not.toContain("do-not-store-this-secret");
+
+  await page.getByRole("button", { name: "添加 RunningHub 工作流节点" }).click();
+  const secondNode = page.locator(".react-flow__node-runninghubWorkflowNode").last();
+  await secondNode.getByRole("button", { name: /访问密码/ }).click();
+  await secondNode.getByLabel("工作流访问密码").fill("old-node-secret");
+  await secondNode.getByRole("combobox", { name: "个人工作流模板" }).click();
+  await page.locator(".ant-select-item-option").filter({ hasText: "人物肖像工作流" }).click();
+  await expect(secondNode.getByRole("textbox", { name: "Workflow ID" })).toHaveValue("1980468315921559554");
+  await expect(secondNode.getByRole("textbox", { name: "工作流提示词" })).toHaveValue("角色肖像，电影光效");
+  await expect(secondNode.getByRole("status").filter({ hasText: "portrait-api.json" })).toBeVisible();
+  await expect(secondNode.getByLabel("工作流访问密码")).toHaveCount(0);
+  await secondNode.getByRole("button", { name: /访问密码/ }).click();
+  await expect(secondNode.getByLabel("工作流访问密码")).toHaveValue("");
+  await secondNode.getByRole("button", { name: /访问密码/ }).click();
+  await expect(page.locator(".ant-select-dropdown:visible")).toHaveCount(0);
+  await secondNode.getByTestId("runninghub-workflow-card").screenshot({ path: "../test-results/runninghub-workflow-template.png" });
+
+  await expect.poll(() => {
+    const importedNodes = readStoryboard().nodes.filter((node: any) => node.type === "runninghubWorkflowNode");
+    return importedNodes.at(-1)?.data;
+  }).toMatchObject({
+    name: "人物肖像工作流",
+    resourceId: "1980468315921559554",
+    workflowSourceName: "portrait-api.json",
+    parameterCatalog: [
+      { nodeId: "4", fieldName: "ckpt_name" },
+      { nodeId: "6", fieldName: "text" },
+      { nodeId: "9", fieldName: "image" },
+    ],
+  });
+  await secondNode.getByRole("button", { name: "删除个人工作流模板" }).click();
+  const deleteDialog = page.getByRole("dialog", { name: /删除模板“人物肖像工作流”/ });
+  await deleteDialog.getByRole("button", { name: /取\s*消/ }).click();
+  await expect(deleteDialog).toBeHidden();
+  expect(await page.evaluate(() => localStorage.getItem("animation-prompt-agent:runninghub-workflow-templates:v1"))).toContain("人物肖像工作流");
+  await secondNode.getByRole("button", { name: "删除个人工作流模板" }).click();
+  await page.getByRole("dialog", { name: /删除模板“人物肖像工作流”/ }).getByRole("button", { name: /删\s*除/ }).click();
+  await expect(page.getByRole("dialog", { name: /删除模板“人物肖像工作流”/ })).toBeHidden();
+  expect(await page.evaluate(() => localStorage.getItem("animation-prompt-agent:runninghub-workflow-templates:v1"))).not.toContain("人物肖像工作流");
+  expect(pageErrors).toEqual([]);
+});
+
+test("RunningHub workflow import rejects broken and non-API JSON without losing the node", async ({ page }) => {
+  await page.setViewportSize({ width: 1200, height: 900 });
+  const pageErrors: string[] = [];
+  page.on("pageerror", error => pageErrors.push(error.message));
+  await richCanvasFixture(page);
+  await page.goto("/projects/p-rich/storyboard");
+  await page.getByRole("button", { name: "添加 RunningHub 工作流节点" }).click();
+  const workflowNode = page.locator(".react-flow__node-runninghubWorkflowNode").first();
+  const fileInput = workflowNode.getByLabel("选择工作流 API JSON 文件");
+
+  await fileInput.setInputFiles({ name: "broken.json", mimeType: "application/json", buffer: Buffer.from("{broken") });
+  await expect(workflowNode.getByRole("alert")).toContainText("JSON 文件无法解析");
+  await fileInput.setInputFiles({ name: "ui-workflow.json", mimeType: "application/json", buffer: Buffer.from(JSON.stringify({ nodes: [] })) });
+  await expect(workflowNode.getByRole("alert")).toContainText("API Format");
+  await expect(workflowNode.getByRole("textbox", { name: "Workflow ID" })).toBeVisible();
+  await workflowNode.getByTestId("runninghub-workflow-card").screenshot({ path: "../test-results/runninghub-workflow-import-error.png" });
+  expect(pageErrors).toEqual([]);
+});
+
 test("RunningHub workflow node exposes a recoverable failed state", async ({ page }) => {
   test.setTimeout(60_000);
   await page.setViewportSize({ width: 1440, height: 1000 });
@@ -179,6 +283,7 @@ test("RunningHub workflow node exposes a recoverable failed state", async ({ pag
   const workflowNode = page.locator(".react-flow__node-runninghubWorkflowNode").first();
   await workflowNode.getByRole("textbox", { name: "Workflow ID" }).fill("1980468315921559554");
   await workflowNode.getByRole("textbox", { name: "参数 1 Node ID" }).fill("6");
+  await workflowNode.getByRole("textbox", { name: "工作流提示词" }).fill("失败状态验证");
   await workflowNode.getByRole("button", { name: "运行 RunningHub 工作流" }).click();
   await page.getByRole("button", { name: "确认运行" }).click();
   await expect(page.getByRole("dialog", { name: /确认运行 RunningHub 工作流/ })).toBeHidden();

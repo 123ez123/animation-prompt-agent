@@ -2128,6 +2128,53 @@ html, body, #root {
 .runninghub-workflow-section-title > span { color: #cde2e8; font-size: 10px; font-weight: 700; }
 .runninghub-workflow-section-title small { color: #587481; font-size: 9px; }
 
+.runninghub-workflow-config-tools { display: grid; grid-template-columns: minmax(0, 1fr) repeat(3, 30px); gap: 5px; }
+.runninghub-workflow-config-tools .ant-select { min-width: 0; width: 100%; }
+.runninghub-workflow-config-tools .ant-select-selector {
+  height: 30px !important;
+  border-color: rgba(91, 121, 132, .35) !important;
+  border-radius: 7px !important;
+  color: #bdd2d8 !important;
+  background: #0d161d !important;
+  box-shadow: none !important;
+  font-size: 10px !important;
+}
+.runninghub-workflow-config-tools .ant-select-selection-item,
+.runninghub-workflow-config-tools .ant-select-selection-placeholder { line-height: 28px !important; }
+.runninghub-workflow-config-tools > button {
+  width: 30px;
+  height: 30px;
+  display: grid;
+  place-items: center;
+  padding: 0;
+  border: 1px solid rgba(91, 121, 132, .3);
+  border-radius: 7px;
+  color: #77aab5;
+  background: rgba(15, 27, 35, .86);
+  cursor: pointer;
+  font-size: 13px;
+  transition: color .14s ease, border-color .14s ease, background .14s ease;
+}
+.runninghub-workflow-config-tools > button:hover:not(:disabled) { color: #d6fbff; border-color: rgba(53, 213, 229, .48); background: rgba(34, 211, 238, .1); }
+.runninghub-workflow-config-tools > button:disabled { opacity: .32; cursor: not-allowed; }
+.runninghub-workflow-imported {
+  min-width: 0;
+  display: grid;
+  grid-template-columns: 14px minmax(0, 1fr) auto;
+  align-items: center;
+  gap: 5px;
+  padding: 6px 7px;
+  border: 1px solid rgba(74, 222, 128, .14);
+  border-radius: 7px;
+  color: #78dbaa;
+  background: rgba(22, 101, 52, .08);
+  font-size: 9px;
+}
+.runninghub-workflow-imported span { overflow: hidden; white-space: nowrap; text-overflow: ellipsis; }
+.runninghub-workflow-imported small { color: #658c79; font-size: 8px; }
+.runninghub-workflow-config-notice { padding: 6px 7px; border-radius: 7px; color: #7ebbc5; background: rgba(34, 211, 238, .07); font-size: 9px; line-height: 1.4; }
+.runninghub-workflow-config-notice.is-error { color: #f6a0a8; background: rgba(127, 29, 29, .14); box-shadow: inset 0 0 0 1px rgba(248, 113, 113, .18); }
+
 .runninghub-workflow-resource-row { display: grid; grid-template-columns: 116px minmax(0, 1fr); align-items: end; gap: 8px; }
 .runninghub-workflow-mode {
   height: 32px;
@@ -2204,7 +2251,8 @@ html, body, #root {
 
 .runninghub-workflow-parameter-heading { min-height: 38px; display: flex; align-items: center; justify-content: space-between; gap: 8px; padding: 5px 6px 5px 10px; }
 .runninghub-workflow-section-toggle { min-height: 28px; display: inline-flex; align-items: center; gap: 6px; padding: 0; color: #c7dde3; font-size: 10px; font-weight: 700; }
-.runninghub-workflow-section-toggle > span:last-child { min-width: 18px; padding: 2px 5px; border-radius: 999px; color: #75b8c2; background: rgba(34, 211, 238, .09); font-size: 9px; text-align: center; }
+.runninghub-workflow-section-toggle > span:not(.anticon) { min-width: 18px; padding: 2px 5px; border-radius: 999px; color: #75b8c2; background: rgba(34, 211, 238, .09); font-size: 9px; text-align: center; }
+.runninghub-workflow-section-toggle > small { color: #54717b; font-size: 8px; font-weight: 550; }
 .runninghub-workflow-add { min-height: 28px; display: inline-flex; align-items: center; gap: 5px; padding: 0 7px; border-radius: 6px; color: #74dce6; font-size: 10px; font-weight: 650; }
 .runninghub-workflow-add:hover { color: #d9fbff; background: rgba(34, 211, 238, .1); }
 
@@ -2240,6 +2288,7 @@ html, body, #root {
 
 .runninghub-workflow-name:focus-visible,
 .runninghub-workflow-run:focus-visible,
+.runninghub-workflow-config-tools > button:focus-visible,
 .runninghub-workflow-mode button:focus-visible,
 .runninghub-workflow-disclosure:focus-visible,
 .runninghub-workflow-section-toggle:focus-visible,
@@ -2249,6 +2298,9 @@ html, body, #root {
   outline: 2px solid #8aeaf1;
   outline-offset: 2px;
 }
+
+.runninghub-workflow-template-name { display: grid; gap: 6px; color: #94a3b8; font-size: 12px; }
+.runninghub-workflow-template-hint { margin: 10px 0 0; color: #64748b; font-size: 11px; line-height: 1.5; }
 
 .runninghub-workflow-handle.react-flow__handle {
   width: 10px;

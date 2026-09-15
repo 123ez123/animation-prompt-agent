@@ -5,23 +5,36 @@ import {
   useMemo,
   useRef,
   useState,
+  type ChangeEvent,
   type KeyboardEvent,
   type MouseEvent,
 } from "react";
 import { Handle, Position, useReactFlow, type NodeProps } from "@xyflow/react";
-import { Input, Select, Tooltip, type InputRef } from "antd";
+import { Input, Modal, Select, Tooltip, message, type InputRef } from "antd";
 import {
   ApiOutlined,
   CaretDownOutlined,
   CaretRightOutlined,
+  CheckCircleOutlined,
   DeleteOutlined,
+  FileAddOutlined,
   LoadingOutlined,
   LockOutlined,
   PlusOutlined,
   PlayCircleFilled,
+  SaveOutlined,
 } from "@ant-design/icons";
 import { collectInputMedia, type InputMedia } from "../../utils/canvasUtils";
 import type { RunningHubWorkflowParameter, RunningHubWorkflowRunOptions } from "../../api/client";
+import {
+  parameterFromCatalog,
+  parseComfyApiWorkflow,
+  readWorkflowTemplates,
+  removeWorkflowTemplate,
+  upsertWorkflowTemplate,
+  type RunningHubWorkflowTemplate,
+  type WorkflowParameterCatalogItem,
+} from "../../utils/runningHubWorkflowTemplates";
 
 type WorkflowOutput = {
   url: string;
@@ -37,6 +50,8 @@ interface WorkflowNodeData {
   accessPassword?: string;
   prompt?: string;
   parameters?: RunningHubWorkflowParameter[];
+  parameterCatalog?: WorkflowParameterCatalogItem[];
+  workflowSourceName?: string;
   outputs?: WorkflowOutput[];
   primaryUrl?: string;
   primaryMediaType?: WorkflowOutput["mediaType"];
@@ -65,6 +80,8 @@ function RunningHubWorkflowNode({ id, data, selected }: NodeProps) {
     accessPassword = "",
     prompt = "",
     parameters = [],
+    parameterCatalog = [],
+    workflowSourceName = "",
     outputs = [],
     primaryUrl = "",
     primaryMediaType = "file",
@@ -79,7 +96,13 @@ function RunningHubWorkflowNode({ id, data, selected }: NodeProps) {
   const [draftName, setDraftName] = useState(name);
   const [connectionOpen, setConnectionOpen] = useState(Boolean(accessPassword));
   const [parametersOpen, setParametersOpen] = useState(true);
+  const [templates, setTemplates] = useState<RunningHubWorkflowTemplate[]>(() => readWorkflowTemplates());
+  const [selectedTemplateId, setSelectedTemplateId] = useState<string>();
+  const [templateModalOpen, setTemplateModalOpen] = useState(false);
+  const [templateName, setTemplateName] = useState(name);
+  const [configurationNotice, setConfigurationNotice] = useState<{ type: "success" | "error"; text: string }>();
   const nameInputRef = useRef<InputRef>(null);
+  const workflowFileRef = useRef<HTMLInputElement>(null);
   const upstreamMedia: InputMedia[] = useMemo(
     () => collectInputMedia(id, getNodes(), getEdges()),
     // React Flow returns fresh state through these stable accessors when the node re-renders.
@@ -90,11 +113,41 @@ function RunningHubWorkflowNode({ id, data, selected }: NodeProps) {
   const minimal = canvasDetail === "minimal";
   const compact = canvasDetail === "compact";
   const invalidParameters = parameters.some((item) => !item.nodeId || !item.fieldName);
-  const runDisabled = !resourceId || invalidParameters || busy;
+  const missingPrompt = parameters.some((item) => item.valueSource === "prompt") && !prompt.trim();
+  const missingMediaBinding = parameters.some((item) => ["upstream_file", "upstream_url"].includes(item.valueSource) && !item.inputNodeId);
+  const runBlockedReason = !resourceId
+    ? "请先填写 ID"
+    : invalidParameters
+      ? "请补全参数映射"
+      : missingPrompt
+        ? "请填写主提示词"
+        : missingMediaBinding
+          ? "请选择上游素材"
+          : busy
+            ? "工作流正在运行"
+            : "";
+  const runDisabled = Boolean(runBlockedReason);
+  const catalogNodeOptions = useMemo(() => {
+    const nodes = new Map<string, WorkflowParameterCatalogItem>();
+    parameterCatalog.forEach((item) => { if (!nodes.has(item.nodeId)) nodes.set(item.nodeId, item); });
+    return [...nodes.values()].map((item) => ({ value: item.nodeId, label: `${item.nodeId} · ${item.nodeTitle}` }));
+  }, [parameterCatalog]);
 
   const patchNode = useCallback((patch: Record<string, unknown>) => {
     window.dispatchEvent(new CustomEvent("canvas-node-data-change", { detail: { nodeId: id, patch } }));
   }, [id]);
+
+  const refreshTemplates = useCallback(() => setTemplates(readWorkflowTemplates()), []);
+
+  useEffect(() => {
+    const refresh = () => refreshTemplates();
+    window.addEventListener("storage", refresh);
+    window.addEventListener("canvas-workflow-templates-change", refresh);
+    return () => {
+      window.removeEventListener("storage", refresh);
+      window.removeEventListener("canvas-workflow-templates-change", refresh);
+    };
+  }, [refreshTemplates]);
 
   useEffect(() => {
     if (!editingName) setDraftName(name);
@@ -133,6 +186,109 @@ function RunningHubWorkflowNode({ id, data, selected }: NodeProps) {
       ),
     });
   }, [parameters, patchNode]);
+
+  const addParameter = useCallback(() => {
+    const used = new Set(parameters.map((item) => `${item.nodeId}:${item.fieldName}`));
+    const discovered = parameterCatalog.find((item) => !used.has(`${item.nodeId}:${item.fieldName}`));
+    setParametersOpen(true);
+    patchNode({ parameters: [...parameters, discovered ? parameterFromCatalog(discovered) : makeParameter()] });
+  }, [parameterCatalog, parameters, patchNode]);
+
+  const importWorkflowFile = useCallback(async (event: ChangeEvent<HTMLInputElement>) => {
+    const file = event.target.files?.[0];
+    event.target.value = "";
+    if (!file) return;
+    try {
+      if (file.size > 4 * 1024 * 1024) throw new Error("工作流 JSON 不能超过 4 MB。");
+      const parsed = parseComfyApiWorkflow(JSON.parse(await file.text()));
+      patchNode({
+        parameterCatalog: parsed.catalog,
+        parameters: parsed.suggestedParameters,
+        workflowSourceName: file.name,
+        accessPassword: "",
+        outputs: [],
+        primaryUrl: "",
+        primaryMediaType: "file",
+        status: "none",
+        generationError: "",
+      });
+      setParametersOpen(true);
+      setConnectionOpen(false);
+      setConfigurationNotice({ type: "success", text: `已识别 ${parsed.nodeCount} 个节点、${parsed.catalog.length} 个可配置字段。` });
+      message.success("工作流参数目录已导入");
+    } catch (error) {
+      const reason = error instanceof SyntaxError
+        ? "JSON 文件无法解析，请检查文件是否完整。"
+        : error instanceof Error ? error.message : "工作流导入失败。";
+      setConfigurationNotice({ type: "error", text: reason });
+      message.error(reason);
+    }
+  }, [patchNode]);
+
+  const applyTemplate = useCallback((templateId: string) => {
+    const template = templates.find((item) => item.id === templateId);
+    if (!template) return;
+    setSelectedTemplateId(template.id);
+    setTemplateName(template.name);
+    setParametersOpen(true);
+    setConnectionOpen(false);
+    setConfigurationNotice({ type: "success", text: `已应用个人模板“${template.name}”；访问密码和上游素材需单独设置。` });
+    patchNode({
+      name: template.name,
+      workflowMode: template.workflowMode,
+      resourceId: template.resourceId,
+      accessPassword: "",
+      prompt: template.prompt,
+      parameters: template.parameters.map((item) => ({ ...item, id: `${item.id || "param"}-${Date.now()}-${Math.random().toString(16).slice(2, 6)}` })),
+      parameterCatalog: template.parameterCatalog.map((item) => ({ ...item })),
+      workflowSourceName: template.workflowSourceName || "",
+      outputs: [],
+      primaryUrl: "",
+      primaryMediaType: "file",
+      status: "none",
+      generationError: "",
+    });
+  }, [patchNode, templates]);
+
+  const saveTemplate = useCallback(() => {
+    const normalizedName = templateName.trim();
+    if (!normalizedName) return;
+    const saved = upsertWorkflowTemplate({
+      id: selectedTemplateId,
+      name: normalizedName,
+      workflowMode,
+      resourceId,
+      prompt,
+      parameters: parameters.map((item) => ({ ...item, inputNodeId: undefined })),
+      parameterCatalog: parameterCatalog.map((item) => ({ ...item })),
+      workflowSourceName: workflowSourceName || undefined,
+    });
+    setSelectedTemplateId(saved.id);
+    setTemplateModalOpen(false);
+    setConfigurationNotice({ type: "success", text: `个人模板“${saved.name}”已保存在当前浏览器。` });
+    refreshTemplates();
+    window.dispatchEvent(new CustomEvent("canvas-workflow-templates-change"));
+    message.success("个人工作流模板已保存");
+  }, [parameterCatalog, parameters, prompt, refreshTemplates, resourceId, selectedTemplateId, templateName, workflowMode, workflowSourceName]);
+
+  const deleteSelectedTemplate = useCallback(() => {
+    const template = templates.find((item) => item.id === selectedTemplateId);
+    if (!template) return;
+    Modal.confirm({
+      title: `删除模板“${template.name}”？`,
+      content: "只会删除当前浏览器中的个人模板，不会删除画布节点或 RunningHub 工作流。",
+      okText: "删除",
+      cancelText: "取消",
+      okButtonProps: { danger: true },
+      onOk: () => {
+        removeWorkflowTemplate(template.id);
+        setSelectedTemplateId(undefined);
+        refreshTemplates();
+        window.dispatchEvent(new CustomEvent("canvas-workflow-templates-change"));
+        message.success("个人模板已删除");
+      },
+    });
+  }, [refreshTemplates, selectedTemplateId, templates]);
 
   const submit = useCallback((event: MouseEvent) => {
     event.stopPropagation();
@@ -204,7 +360,7 @@ function RunningHubWorkflowNode({ id, data, selected }: NodeProps) {
         <span className={`runninghub-workflow-status is-${busy ? "running" : status}`} role="status" aria-live="polite">
           <i aria-hidden="true" />{statusLabel}
         </span>
-        <Tooltip title={runDisabled ? (!resourceId ? "请先填写 ID" : invalidParameters ? "请补全参数映射" : "工作流正在运行") : "运行工作流"}>
+        <Tooltip title={runBlockedReason || "运行工作流"}>
           <button
             type="button"
             aria-label="运行 RunningHub 工作流"
@@ -230,6 +386,35 @@ function RunningHubWorkflowNode({ id, data, selected }: NodeProps) {
       ) : (
         <div className="nodrag nowheel runninghub-workflow-body">
           <section className="runninghub-workflow-section">
+            <div className="runninghub-workflow-config-tools">
+              <Select
+                aria-label="个人工作流模板"
+                value={selectedTemplateId}
+                placeholder="个人模板"
+                allowClear
+                showSearch
+                optionFilterProp="label"
+                onClear={() => setSelectedTemplateId(undefined)}
+                onChange={applyTemplate}
+                options={templates.map((item) => ({ value: item.id, label: item.name }))}
+              />
+              <Tooltip title="导入 ComfyUI API Format JSON">
+                <button type="button" aria-label="导入工作流 API JSON" onClick={() => workflowFileRef.current?.click()}><FileAddOutlined /></button>
+              </Tooltip>
+              <Tooltip title="将当前配置保存为个人模板（不含访问密码）">
+                <button type="button" aria-label="保存个人工作流模板" onClick={() => { setTemplateName(templates.find((item) => item.id === selectedTemplateId)?.name || name); setTemplateModalOpen(true); }}><SaveOutlined /></button>
+              </Tooltip>
+              <Tooltip title={selectedTemplateId ? "删除所选个人模板" : "先选择个人模板"}>
+                <button type="button" aria-label="删除个人工作流模板" disabled={!selectedTemplateId} onClick={deleteSelectedTemplate}><DeleteOutlined /></button>
+              </Tooltip>
+              <input ref={workflowFileRef} aria-label="选择工作流 API JSON 文件" type="file" accept=".json,application/json" hidden onChange={importWorkflowFile} />
+            </div>
+            {workflowSourceName && (
+              <div className="runninghub-workflow-imported" role="status">
+                <CheckCircleOutlined /><span>{workflowSourceName}</span><small>{parameterCatalog.length} 个字段</small>
+              </div>
+            )}
+            {configurationNotice && <div className={`runninghub-workflow-config-notice is-${configurationNotice.type}`} role={configurationNotice.type === "error" ? "alert" : "status"}>{configurationNotice.text}</div>}
             <div className="runninghub-workflow-section-title">
               <span>运行入口</span><small>选择 RunningHub 资源</small>
             </div>
@@ -268,9 +453,9 @@ function RunningHubWorkflowNode({ id, data, selected }: NodeProps) {
           <section className="runninghub-workflow-section is-parameters">
             <div className="runninghub-workflow-parameter-heading">
               <button type="button" className="runninghub-workflow-section-toggle" aria-expanded={parametersOpen} aria-controls={`${id}-workflow-parameters`} onClick={() => setParametersOpen((open) => !open)}>
-                {parametersOpen ? <CaretDownOutlined /> : <CaretRightOutlined />}参数映射 <span>{parameters.length}</span>
+                {parametersOpen ? <CaretDownOutlined /> : <CaretRightOutlined />}参数映射 <span>{parameters.length}</span>{parameterCatalog.length > 0 && <small>目录 {parameterCatalog.length}</small>}
               </button>
-              <button type="button" className="runninghub-workflow-add" aria-label="添加工作流参数" onClick={() => { setParametersOpen(true); patchNode({ parameters: [...parameters, makeParameter()] }); }}><PlusOutlined />添加</button>
+              <button type="button" className="runninghub-workflow-add" aria-label="添加工作流参数" onClick={addParameter}><PlusOutlined />添加</button>
             </div>
 
             {parametersOpen && (
@@ -279,6 +464,7 @@ function RunningHubWorkflowNode({ id, data, selected }: NodeProps) {
                 {parameters.map((parameter, index) => {
                   const key = parameter.id || String(index);
                   const mediaSource = parameter.valueSource === "upstream_file" || parameter.valueSource === "upstream_url";
+                  const nodeCatalog = parameterCatalog.filter((item) => item.nodeId === parameter.nodeId);
                   return (
                     <div key={key} data-testid="workflow-parameter-row" className="runninghub-workflow-parameter">
                       <div className="runninghub-workflow-parameter-index">
@@ -287,8 +473,45 @@ function RunningHubWorkflowNode({ id, data, selected }: NodeProps) {
                         <Tooltip title="删除参数"><button type="button" aria-label={`删除参数 ${index + 1}`} className="runninghub-workflow-delete" onClick={() => patchNode({ parameters: parameters.filter((_, itemIndex) => itemIndex !== index) })}><DeleteOutlined /></button></Tooltip>
                       </div>
                       <div className="runninghub-workflow-parameter-grid is-binding">
-                        <label className="runninghub-workflow-field"><span>Node ID</span><Input aria-label={`参数 ${index + 1} Node ID`} value={parameter.nodeId} placeholder="例如 6" onChange={(event) => updateParameter(key, { nodeId: event.target.value })} /></label>
-                        <label className="runninghub-workflow-field"><span>Field Name</span><Input aria-label={`参数 ${index + 1} Field Name`} value={parameter.fieldName} placeholder="例如 text" onChange={(event) => updateParameter(key, { fieldName: event.target.value })} /></label>
+                        <label className="runninghub-workflow-field">
+                          <span>Node ID</span>
+                          {parameterCatalog.length > 0 ? (
+                            <Select
+                              aria-label={`参数 ${index + 1} Node ID`}
+                              value={parameter.nodeId || undefined}
+                              placeholder="选择节点"
+                              showSearch
+                              optionFilterProp="label"
+                              options={catalogNodeOptions}
+                              onChange={(nodeId) => {
+                                const discovered = parameterCatalog.find((item) => item.nodeId === nodeId);
+                                updateParameter(key, discovered ? parameterFromCatalog(discovered, parameter.id || key) : { nodeId, fieldName: "" });
+                              }}
+                            />
+                          ) : (
+                            <Input aria-label={`参数 ${index + 1} Node ID`} value={parameter.nodeId} placeholder="例如 6" onChange={(event) => updateParameter(key, { nodeId: event.target.value })} />
+                          )}
+                        </label>
+                        <label className="runninghub-workflow-field">
+                          <span>Field Name</span>
+                          {parameterCatalog.length > 0 ? (
+                            <Select
+                              aria-label={`参数 ${index + 1} Field Name`}
+                              value={parameter.fieldName || undefined}
+                              placeholder={parameter.nodeId ? "选择字段" : "先选择节点"}
+                              disabled={!parameter.nodeId}
+                              showSearch
+                              optionFilterProp="label"
+                              options={nodeCatalog.map((item) => ({ value: item.fieldName, label: `${item.fieldName} · ${item.kind === "prompt" ? "提示词" : item.kind === "media" ? "素材" : item.valueType}` }))}
+                              onChange={(fieldName) => {
+                                const discovered = nodeCatalog.find((item) => item.fieldName === fieldName);
+                                updateParameter(key, discovered ? parameterFromCatalog(discovered, parameter.id || key) : { fieldName });
+                              }}
+                            />
+                          ) : (
+                            <Input aria-label={`参数 ${index + 1} Field Name`} value={parameter.fieldName} placeholder="例如 text" onChange={(event) => updateParameter(key, { fieldName: event.target.value })} />
+                          )}
+                        </label>
                       </div>
                       <div className="runninghub-workflow-parameter-grid is-value">
                         <label className="runninghub-workflow-field"><span>来源</span><Select aria-label={`参数 ${index + 1} 来源`} value={parameter.valueSource} onChange={(value) => updateParameter(key, { valueSource: value })} options={[{ value: "literal", label: "固定值" }, { value: "prompt", label: "主提示词" }, { value: "upstream_file", label: "上游文件" }, { value: "upstream_url", label: "上游链接" }]} /></label>
@@ -323,10 +546,26 @@ function RunningHubWorkflowNode({ id, data, selected }: NodeProps) {
           {generationError && <div role="alert" className="runninghub-workflow-error">{generationError}</div>}
           <footer className="runninghub-workflow-footer">
             <span className={upstreamMedia.length ? "has-input" : ""}>{upstreamMedia.length} 输入</span><span>{parameters.length} 参数</span><span>{outputs.length} 输出</span>
-            <small>{!resourceId ? "填写资源 ID 后运行" : invalidParameters ? "补全参数映射后运行" : "已就绪"}</small>
+            <small>{runBlockedReason || "已就绪"}</small>
           </footer>
         </div>
       )}
+      <Modal
+        title="保存个人工作流模板"
+        open={templateModalOpen}
+        okText="保存模板"
+        cancelText="取消"
+        okButtonProps={{ disabled: !templateName.trim() }}
+        onOk={saveTemplate}
+        onCancel={() => setTemplateModalOpen(false)}
+        destroyOnClose
+      >
+        <label className="runninghub-workflow-template-name">
+          <span>模板名称</span>
+          <Input aria-label="个人工作流模板名称" value={templateName} maxLength={40} autoFocus onChange={(event) => setTemplateName(event.target.value)} onPressEnter={saveTemplate} />
+        </label>
+        <p className="runninghub-workflow-template-hint">保存资源 ID、提示词、参数映射和导入目录；访问密码与画布上游节点不会写入模板。</p>
+      </Modal>
     </div>
   );
 }

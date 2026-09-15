@@ -52,6 +52,9 @@ class Settings:
     # with AUTH_DEV_BYPASS=true, but a missing environment variable must never
     # turn a production deployment into an anonymous write-enabled service.
     auth_dev_bypass: bool = _env("AUTH_DEV_BYPASS", "false").strip().lower() in {"1", "true", "yes", "on"}
+    # Explicit opt-in for trusted LAN demos. Keep false by default because
+    # bypass mode grants every visitor administrator-equivalent access.
+    allow_lan_dev_bypass: bool = _env("ALLOW_LAN_DEV_BYPASS", "false").strip().lower() in {"1", "true", "yes", "on"}
     bootstrap_admin_password: str = _env("BOOTSTRAP_ADMIN_PASSWORD", "")
     # The fixed-credential account exists only for deliberate local test runs.
     # It is disabled (and its sessions revoked) in every normal deployment.

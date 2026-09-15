@@ -26,7 +26,7 @@ def test_directing_skill_is_optional_and_main_skill_stays_first(monkeypatch, tmp
     assert "一律以主 Seedance Skill 和剧情事实为准" in combined
 
 
-def test_builtin_directing_skills_include_racing_and_mecha(monkeypatch, tmp_path) -> None:
+def test_builtin_directing_skills_include_live_action_racing_and_mecha(monkeypatch, tmp_path) -> None:
     monkeypatch.setattr(settings_router, "DIRECTING_SKILLS_FILE", tmp_path / "directing_skills.json")
 
     skills = settings_router.list_directing_skills()
@@ -34,9 +34,13 @@ def test_builtin_directing_skills_include_racing_and_mecha(monkeypatch, tmp_path
 
     assert set(by_id) == {
         "kids-3d-animation-director",
+        "cinematic-live-action-director",
         "kids-motorcycle-racing-director",
         "kids-mecha-action-director",
     }
+    assert "真实演员" in by_id["cinematic-live-action-director"].content
+    assert "调度先由演员关系产生" in by_id["cinematic-live-action-director"].content
+    assert "禁止无动机漂移" in by_id["cinematic-live-action-director"].content
     assert "FPV" in by_id["kids-motorcycle-racing-director"].content
     assert "FOV" in by_id["kids-motorcycle-racing-director"].content
     assert "前景" in by_id["kids-motorcycle-racing-director"].content
@@ -55,6 +59,7 @@ def test_existing_directing_skill_file_is_migrated_with_new_builtins(monkeypatch
 
     assert [item.id for item in skills] == [
         "kids-3d-animation-director",
+        "cinematic-live-action-director",
         "kids-motorcycle-racing-director",
         "kids-mecha-action-director",
     ]

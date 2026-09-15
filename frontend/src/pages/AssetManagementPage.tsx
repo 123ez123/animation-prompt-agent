@@ -48,6 +48,7 @@ import {
   downloadFinalAssetVersions,
   getGlobalVisualDirection,
   listAssetStyleSkills,
+  selectGlobalVisualSkill,
   type AssetStyleSkill,
 } from "../api/client";
 import { canvasPreviewUrl, resolveUrl } from "../api/utils";
@@ -408,6 +409,21 @@ export default function AssetManagementPage() {
     editRevisionRef.current += 1;
     setAssets((previous) => previous.map((asset) => asset.id === aid ? { ...asset, ...patch } : asset));
     setIsDirty(true);
+  };
+
+  const handleAssetStyleChange = async (skillId: string) => {
+    if (!pid) return;
+    try {
+      const result = await selectGlobalVisualSkill(pid, skillId);
+      setGlobalVisual(result.data || null);
+      if (result.data?.published_snapshot) {
+        message.warning("已保存为待发布风格；重新起草并发布全局视觉定调后，才会替换当前发布版");
+      } else {
+        message.success("基础风格已更新，后续资产生成会立即使用；定调图片仍需发布后才会传给资产");
+      }
+    } catch (error: any) {
+      message.error(error?.response?.data?.detail || "更新资产基础风格失败");
+    }
   };
 
   const handleRewritePromptByStyle = async () => {
@@ -904,7 +920,9 @@ export default function AssetManagementPage() {
   const noneCount = assets.filter((a) => a.status === "none").length;
   const reusedCount = assets.filter((a) => a.reuse_status === "reused" || a.reused_from_project_id).length;
   const publishedVisual = globalVisual?.published_snapshot;
-  const selectedAssetStyleId = publishedVisual?.visual_skill_id || episodeData?.asset_style_skill_id || "cinematic-stylized-3d";
+  // 发布快照控制已确认的视觉圣经和参考图；首次发布前仅继承草稿选中的
+  // 基础媒介 Skill，避免真人项目静默回退到旧少儿三维默认值。
+  const selectedAssetStyleId = publishedVisual?.visual_skill_id || globalVisual?.visual_skill_id || episodeData?.asset_style_skill_id || "cinematic-stylized-3d";
   const inheritedStyleName = assetStyleSkills.find((skill) => skill.id === selectedAssetStyleId)?.name || selectedAssetStyleId;
   const draftAssetStyleId = globalVisual?.visual_skill_id || selectedAssetStyleId;
   const characterScaleAssets = assets.filter((asset) =>
@@ -1338,12 +1356,19 @@ export default function AssetManagementPage() {
         breadcrumb={[{ label: "项目列表", path: "/" }, { label: project?.name }]}
         extra={
           <Space>
-            <Tooltip title={publishedVisual ? "资产只读继承已发布的全局视觉模板；草稿 Skill 重新起草并发布后才会影响资产" : "尚未发布全局视觉定调，暂时沿用旧项目资产风格作为兼容模式"}>
+            <Tooltip title={publishedVisual ? "当前生成读取已发布版本；这里修改后会成为待发布风格" : "首次发布前只继承基础风格，不会读取尚未确认的定调图和视觉圣经"}>
               <Space size={6} wrap>
-                <Tag color={publishedVisual ? "purple" : "orange"}>{publishedVisual ? `继承全局定调 v${publishedVisual.revision}` : "兼容模式"}</Tag>
+                <Tag color="purple">{publishedVisual ? `继承全局定调 v${publishedVisual.revision}` : "基础风格"}</Tag>
                 <Typography.Text type="secondary">当前生效风格：</Typography.Text>
                 <Typography.Text strong>{inheritedStyleName}</Typography.Text>
                 {hasPendingAssetStyleChange && <><Tag color="gold">待发布风格</Tag><Typography.Text>{draftAssetStyleName}</Typography.Text></>}
+                <Select
+                  aria-label="修改资产基础风格"
+                  value={draftAssetStyleId}
+                  onChange={(value) => void handleAssetStyleChange(value)}
+                  style={{ width: 210 }}
+                  options={assetStyleSkills.map((skill) => ({ value: skill.id, label: skill.name }))}
+                />
               </Space>
             </Tooltip>
             <Button icon={<DownloadOutlined />} onClick={handleDownloadFinalAssets} loading={downloadingFinalAssets}>

@@ -19,7 +19,7 @@ from ..models import Document, Job, Project
 from ..services.ai_clients import image_gen_client, llm_client
 from ..services.operation_logs import add_operation_log
 from ..services.job_submission import find_active_duplicate, find_active_target, request_fingerprint, stamp_submission
-from ..services.project_context import get_project_visual_style
+from ..services.project_context import get_project_visual_style, resolve_asset_style_skill_id
 from ..services.provenance import stable_fingerprint
 from ..routers.settings import load_asset_style_skill
 
@@ -281,6 +281,22 @@ def published_visual_direction(db: Session, pid: str) -> dict | None:
     # 发布后继续修改草稿时 status 会回到 draft，但旧发布快照仍应持续服务下游，
     # 直至用户明确发布下一版。
     return snapshot if isinstance(snapshot, dict) else None
+
+
+def effective_asset_style_skill_id(db: Session, pid: str, legacy_skill_id: str = "") -> str:
+    """Resolve the asset medium without exposing unapproved visual cards downstream.
+
+    A published snapshot remains authoritative. Before the first publication, the
+    selected draft *Skill id only* may drive asset rendering; draft images, prompts,
+    and the visual bible remain isolated until publication.
+    """
+    project_style = get_project_visual_style(db, pid)
+    snapshot = published_visual_direction(db, pid)
+    if snapshot:
+        return resolve_asset_style_skill_id(project_style, str(snapshot.get("visual_skill_id") or ""))
+    doc, state = _read(db, pid)
+    draft_skill_id = str(state.get("visual_skill_id") or "") if doc else ""
+    return resolve_asset_style_skill_id(project_style, draft_skill_id or legacy_skill_id)
 
 
 def _source_stale_reasons(db: Session, pid: str, data: dict) -> list[str]:

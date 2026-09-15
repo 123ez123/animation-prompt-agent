@@ -56,7 +56,7 @@ export default function ArtDirectionSkillManager({ compact = false }: Props) {
         <div className="skill-manager-grid" style={{ display: "grid", gridTemplateColumns: compact ? "190px minmax(0, 1fr)" : "230px minmax(0, 1fr)", gap: compact ? 14 : 18 }}>
           <div style={{ borderRight: "1px solid var(--border-default)", paddingRight: 14 }}>
             <Space style={{ display: "flex", justifyContent: "space-between" }}>
-              <Typography.Text type="secondary">美术指导 Skill（2 套）</Typography.Text>
+              <Typography.Text type="secondary">美术指导 Skill（{skills.length} 套）</Typography.Text>
             </Space>
             <div style={{ display: "flex", flexDirection: "column", gap: 6, marginTop: 10 }}>
               {skills.map((item) => (

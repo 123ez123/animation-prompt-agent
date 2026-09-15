@@ -1,11 +1,14 @@
 from pathlib import Path
 
 from backend.app.routers.assets import (
+    _adapt_layout_render_language,
     _asset_identity_lock,
     _is_mechanical_or_nonhuman_character,
     _is_vehicle_character,
     _visual_style_prefers_2d,
+    _visual_style_prefers_live_action,
 )
+from backend.app.services.project_context import resolve_asset_style_skill_id
 
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -18,6 +21,34 @@ def test_asset_identity_lock_keeps_human_identity_and_explicit_2d_style_first() 
     assert "young human engineer" in block
     assert "不得改变物种" in block
     assert "二维动画制作资产" in block
+
+
+def test_live_action_style_removes_3d_media_conflicts_without_changing_layout() -> None:
+    project_style = "真人实拍风格"
+    original = (
+        "16:9 固定人类角色资产板，左侧约 38% 是头肩特写，右侧约 62% 是正侧背三视图。"
+        "统一柔和棚拍灯光、PBR 布料材质、真实皮肤次表面散射、清晰三维体积、电影动画角色质感。"
+        "必须是高端 3D 动画电影质感。"
+    )
+
+    adapted = _adapt_layout_render_language(original, project_style)
+    identity = _asset_identity_lock(
+        {"id": "C01", "type": "character", "name": "Lin", "notes": "young human actor"},
+        project_style,
+    )
+
+    assert _visual_style_prefers_live_action(project_style)
+    assert "16:9 固定人类角色资产板" in adapted
+    assert "左侧约 38%" in adapted and "右侧约 62%" in adapted
+    assert "电影级真人实拍" in adapted
+    assert "3D 动画" not in adapted
+    assert "真人实拍制作资产" in identity
+
+
+def test_live_action_project_replaces_only_legacy_animation_fallback() -> None:
+    assert resolve_asset_style_skill_id("真人实拍风格", "cinematic-stylized-3d") == "cinematic-live-action"
+    assert resolve_asset_style_skill_id("live-action drama", "") == "cinematic-live-action"
+    assert resolve_asset_style_skill_id("真人实拍风格", "custom-live-action-look") == "custom-live-action-look"
 
 
 def test_generation_keeps_source_notes_separate_from_visual_observation() -> None:

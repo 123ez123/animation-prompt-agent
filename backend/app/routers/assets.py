@@ -27,7 +27,7 @@ from ..models import Document, Job, Project
 from ..services.storage import asset_disk_path, project_data_dir, safe_file_path
 from ..services.asset_library import project_series_id, save_assets_to_series_library
 from ..services.operation_logs import add_operation_log
-from ..services.project_context import get_project_visual_style
+from ..services.project_context import get_project_visual_style, project_style_prefers_live_action
 from ..services.provenance import stable_fingerprint
 from ..services.storage_backend import get_storage
 from ..services.job_submission import ACTIVE_STATUSES, durable_sync_receipt, find_active_duplicate, find_active_target, request_fingerprint, stamp_submission
@@ -115,10 +115,19 @@ def _visual_style_prefers_2d(visual_style: str) -> bool:
     return any(token in value for token in ("二维", "2d", "cel animation", "cel-shaded", "vector animation"))
 
 
+def _visual_style_prefers_live_action(visual_style: str) -> bool:
+    return project_style_prefers_live_action(visual_style)
+
+
 def _asset_identity_lock(asset: dict, project_visual_style: str) -> str:
     """Build the highest-priority identity/style block placed first in image prompts."""
     source_notes = str(asset.get("source_notes") or asset.get("notes") or "").strip()
-    style_mode = "二维动画制作资产" if _visual_style_prefers_2d(project_visual_style) else "项目指定风格的动画制作资产"
+    if _visual_style_prefers_live_action(project_visual_style):
+        style_mode = "真人实拍制作资产"
+    elif _visual_style_prefers_2d(project_visual_style):
+        style_mode = "二维动画制作资产"
+    else:
+        style_mode = "项目指定风格的动画制作资产"
     return (
         "【最高优先级：资产身份与项目风格硬约束】\n"
         f"资产名称：{asset.get('name') or asset.get('id') or ''}\n"
@@ -438,6 +447,24 @@ def _default_asset_prompt_system() -> str:
 
 def _adapt_layout_render_language(type_layout: str, project_visual_style: str) -> str:
     """只替换媒介执行语言，绝不改变资产板构图、视图数量和位置。"""
+    if _visual_style_prefers_live_action(project_visual_style):
+        replacements = {
+            "高端 3D 动画电影": "电影级真人实拍",
+            "高端 3D 动画": "电影级真人实拍",
+            "3D 动画电影": "真人电影",
+            "电影动画角色质感": "真人影视角色定妆照质感",
+            "PBR 布料材质、真实皮肤次表面散射、清晰三维体积": "真实服装布料、自然皮肤纹理与毛发、可信实体体积",
+            "PBR 金属、玻璃、橡胶材质，真实倒角、接触阴影、电影级棚拍光，清晰三维体积": "真实金属、玻璃与橡胶实体材质，可信倒角、接触阴影和电影级棚拍光",
+            "PBR 金属、混凝土、水面材质": "真实金属、混凝土与水面材质",
+            "PBR 玻璃/金属/塑料材质": "真实玻璃、金属与塑料实体材质",
+            "PBR 金属/玻璃/橡胶材质": "真实金属、玻璃与橡胶实体材质",
+            "真实三维体积": "可信实体体积",
+            "清晰三维体积": "可信实体体积",
+        }
+        result = type_layout
+        for old, new in replacements.items():
+            result = result.replace(old, new)
+        return result
     if not _visual_style_prefers_2d(project_visual_style):
         return type_layout
     replacements = {
@@ -533,11 +560,11 @@ def _normalize_voice_preview_text(text: str) -> str:
 @router.get("/api/projects/{pid}/assets")
 def list_assets(pid: str, db: Session = Depends(get_db)):
     data, _ = _get_episode_data(pid, db)
-    from ..routers.global_visual_direction import published_visual_direction
+    from ..routers.global_visual_direction import effective_asset_style_skill_id, published_visual_direction
     from ..routers.settings import load_asset_style_skill
     global_visual = published_visual_direction(db, pid)
     project_visual_style = get_project_visual_style(db, pid)
-    style_id = str((global_visual or {}).get("visual_skill_id") or data.get("asset_style_skill_id") or "cinematic-stylized-3d")
+    style_id = effective_asset_style_skill_id(db, pid, str(data.get("asset_style_skill_id") or ""))
     style_skill = load_asset_style_skill(style_id)
     result = []
     for source in data.get("assets", []):
@@ -1237,10 +1264,10 @@ async def rewrite_asset_prompt_by_style(pid: str, aid: str, body: dict | None = 
     from ..routers.settings import load_asset_style_skill
     from ..services.ai_clients import llm_client
 
-    from ..routers.global_visual_direction import published_visual_direction
+    from ..routers.global_visual_direction import effective_asset_style_skill_id, published_visual_direction
     global_visual = published_visual_direction(db, pid)
     project_visual_style = get_project_visual_style(db, pid)
-    style_id = str((global_visual or {}).get("visual_skill_id") or data.get("asset_style_skill_id") or "cinematic-stylized-3d")
+    style_id = effective_asset_style_skill_id(db, pid, str(data.get("asset_style_skill_id") or ""))
     style_skill = load_asset_style_skill(style_id)
     global_prompt = "\n".join(
         str(item.get("prompt") or "").strip()
@@ -1317,7 +1344,7 @@ async def rewrite_asset_prompt_by_feedback(pid: str, aid: str, body: dict, db: S
         raise HTTPException(400, "声音资产没有图片提示词")
 
     from ..services.ai_clients import llm_client
-    from ..routers.global_visual_direction import published_visual_direction
+    from ..routers.global_visual_direction import effective_asset_style_skill_id, published_visual_direction
 
     global_visual = published_visual_direction(db, pid)
     project_visual_style = get_project_visual_style(db, pid)
@@ -1426,10 +1453,10 @@ async def _generate_asset_image_now(pid: str, aid: str, body: dict, db: Session,
     print(f"[资产生成] {aid} body.prompt={custom_prompt[:60]!r}", flush=True)
     # 每个项目可选择一套资产风格 Skill；旧项目没有保存选择时回退截图反推的默认风格。
     from ..routers.settings import load_asset_style_skill
-    from ..routers.global_visual_direction import published_visual_direction
+    from ..routers.global_visual_direction import effective_asset_style_skill_id, published_visual_direction
     published_global_visual = published_visual_direction(db, pid)
     project_visual_style = get_project_visual_style(db, pid)
-    asset_style_skill_id = str((published_global_visual or {}).get("visual_skill_id") or data.get("asset_style_skill_id") or "cinematic-stylized-3d")
+    asset_style_skill_id = effective_asset_style_skill_id(db, pid, str(data.get("asset_style_skill_id") or ""))
     asset_style_skill = load_asset_style_skill(asset_style_skill_id)
     confirmed_director_overview, _director_overview_hash = _confirmed_director_overview(data)
     director_overview = _asset_director_constraints(confirmed_director_overview)
@@ -1656,6 +1683,13 @@ async def _generate_asset_image_now(pid: str, aid: str, body: dict, db: Session,
             "保持资产参考板版式稳定，构图干净，主体完整清晰，背景不抢戏。"
             "视觉必须服从项目指定的二维动画风格：清晰轮廓、稳定色块、统一造型语言与可制作的细节层级；"
             "禁止照片写实、真人摄影感、默认PBR三维写实、塑料玩具感以及擅自改成机器人或机甲。"
+        )
+    elif _visual_style_prefers_live_action(project_visual_style):
+        fixed_negative_rules = (
+            "\n\n固定硬约束：画面绝对无文字、无标签、无标题、无编号、无水印、无签名、无UI、无标尺、无箭头、无说明线、无注释框。"
+            "保持资产参考板版式、画幅、镜位、视图数量、排列顺序和主体位置稳定，构图干净，主体完整清晰，背景不抢戏。"
+            "视觉必须是电影级真人实拍或真实实体摄影质感：自然皮肤与毛发、真实服装和道具材质、有动机的摄影棚光、可信曝光与阴影；"
+            "禁止三维动画、CG 渲染感、卡通、二次元、赛璐璐、漫画、黏土、公仔、低多边形、塑料玩具感和过度磨皮。"
         )
     if asset_type == "character":
         if character_uses_robot_layout and "机器人角色版式硬约束" not in image_prompt:

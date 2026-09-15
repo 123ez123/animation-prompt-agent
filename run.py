@@ -28,9 +28,9 @@ def _lan_ip() -> str:
         return "127.0.0.1"
 
 
-def effective_bind_host(configured_host: str, auth_dev_bypass: bool) -> str:
-    """Never expose administrator bypass mode to another machine."""
-    if auth_dev_bypass and configured_host.strip().lower() not in {"127.0.0.1", "localhost", "::1"}:
+def effective_bind_host(configured_host: str, auth_dev_bypass: bool, allow_lan_dev_bypass: bool = False) -> str:
+    """Keep bypass local unless a trusted-LAN deployment opts in explicitly."""
+    if auth_dev_bypass and not allow_lan_dev_bypass and configured_host.strip().lower() not in {"127.0.0.1", "localhost", "::1"}:
         return "127.0.0.1"
     return configured_host
 
@@ -41,9 +41,12 @@ if __name__ == "__main__":
     args = parser.parse_args()
 
     ip = _lan_ip()
-    bind_host = effective_bind_host(settings.host, settings.auth_dev_bypass)
+    bind_host = effective_bind_host(settings.host, settings.auth_dev_bypass, settings.allow_lan_dev_bypass)
     reload_note = "⚠️ reload=ON（开发模式，后台任务可能被中断）" if args.reload else "reload=OFF（生产模式）"
-    security_note = "免登录模式已限制为仅本机访问" if bind_host != settings.host else "访问边界按当前配置启用"
+    if settings.auth_dev_bypass and settings.allow_lan_dev_bypass:
+        security_note = "免登录开发模式已对可信局域网开放"
+    else:
+        security_note = "免登录模式已限制为仅本机访问" if bind_host != settings.host else "访问边界按当前配置启用"
     print(f"""
 ╔══════════════════════════════════════════════╗
 ║     动画制作准备 Agent Web 版                ║

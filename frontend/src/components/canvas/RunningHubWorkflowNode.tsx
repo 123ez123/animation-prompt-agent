@@ -1,7 +1,25 @@
-import { memo, useCallback, useMemo, type MouseEvent } from "react";
+import {
+  memo,
+  useCallback,
+  useEffect,
+  useMemo,
+  useRef,
+  useState,
+  type KeyboardEvent,
+  type MouseEvent,
+} from "react";
 import { Handle, Position, useReactFlow, type NodeProps } from "@xyflow/react";
-import { Button, Input, Select, Space, Tooltip } from "antd";
-import { ApiOutlined, DeleteOutlined, PlusOutlined, PlayCircleOutlined } from "@ant-design/icons";
+import { Input, Select, Tooltip, type InputRef } from "antd";
+import {
+  ApiOutlined,
+  CaretDownOutlined,
+  CaretRightOutlined,
+  DeleteOutlined,
+  LoadingOutlined,
+  LockOutlined,
+  PlusOutlined,
+  PlayCircleFilled,
+} from "@ant-design/icons";
 import { collectInputMedia, type InputMedia } from "../../utils/canvasUtils";
 import type { RunningHubWorkflowParameter, RunningHubWorkflowRunOptions } from "../../api/client";
 
@@ -57,6 +75,11 @@ function RunningHubWorkflowNode({ id, data, selected }: NodeProps) {
     onRunWorkflow,
   } = nodeData;
   const { getNodes, getEdges } = useReactFlow();
+  const [editingName, setEditingName] = useState(false);
+  const [draftName, setDraftName] = useState(name);
+  const [connectionOpen, setConnectionOpen] = useState(Boolean(accessPassword));
+  const [parametersOpen, setParametersOpen] = useState(true);
+  const nameInputRef = useRef<InputRef>(null);
   const upstreamMedia: InputMedia[] = useMemo(
     () => collectInputMedia(id, getNodes(), getEdges()),
     // React Flow returns fresh state through these stable accessors when the node re-renders.
@@ -66,10 +89,42 @@ function RunningHubWorkflowNode({ id, data, selected }: NodeProps) {
   const busy = isGenerating || status === "generating";
   const minimal = canvasDetail === "minimal";
   const compact = canvasDetail === "compact";
+  const invalidParameters = parameters.some((item) => !item.nodeId || !item.fieldName);
+  const runDisabled = !resourceId || invalidParameters || busy;
 
   const patchNode = useCallback((patch: Record<string, unknown>) => {
     window.dispatchEvent(new CustomEvent("canvas-node-data-change", { detail: { nodeId: id, patch } }));
   }, [id]);
+
+  useEffect(() => {
+    if (!editingName) setDraftName(name);
+  }, [editingName, name]);
+
+  useEffect(() => {
+    if (!editingName) return;
+    nameInputRef.current?.focus();
+    nameInputRef.current?.input?.select();
+  }, [editingName]);
+
+  const commitName = useCallback(() => {
+    const nextName = draftName.trim();
+    setEditingName(false);
+    if (nextName && nextName !== name) patchNode({ name: nextName });
+    else setDraftName(name);
+  }, [draftName, name, patchNode]);
+
+  const handleNameKeyDown = useCallback((event: KeyboardEvent<HTMLInputElement>) => {
+    event.stopPropagation();
+    if (event.nativeEvent.isComposing) return;
+    if (event.key === "Enter") {
+      event.preventDefault();
+      commitName();
+    } else if (event.key === "Escape") {
+      event.preventDefault();
+      setDraftName(name);
+      setEditingName(false);
+    }
+  }, [commitName, name]);
 
   const updateParameter = useCallback((parameterId: string | undefined, patch: Partial<RunningHubWorkflowParameter>) => {
     patchNode({
@@ -81,6 +136,7 @@ function RunningHubWorkflowNode({ id, data, selected }: NodeProps) {
 
   const submit = useCallback((event: MouseEvent) => {
     event.stopPropagation();
+    if (runDisabled) return;
     onRunWorkflow?.(id, {
       mode: workflowMode,
       resourceId,
@@ -97,175 +153,178 @@ function RunningHubWorkflowNode({ id, data, selected }: NodeProps) {
         media_usage: item.mediaUsage,
       })),
     });
-  }, [accessPassword, id, onRunWorkflow, parameters, prompt, resourceId, upstreamMedia, workflowMode]);
+  }, [accessPassword, id, onRunWorkflow, parameters, prompt, resourceId, runDisabled, upstreamMedia, workflowMode]);
 
   const preview = primaryUrl || outputs[0]?.url || "";
   const previewType = primaryMediaType || outputs[0]?.mediaType || "file";
+  const statusLabel = busy ? "运行中" : status === "ready" ? "已完成" : status === "failed" ? "失败" : "待配置";
+  const modeLabel = workflowMode === "workflow" ? "工作流" : "AI 应用";
 
   return (
     <div
-      className={`runninghub-workflow-node${busy ? " canvas-node--running" : status === "failed" ? " canvas-node--failed" : ""}`}
+      className={`runninghub-workflow-node${selected ? " is-selected" : ""}${busy ? " canvas-node--running" : status === "failed" ? " canvas-node--failed" : ""}`}
       aria-busy={busy || undefined}
-      style={{
-        width: 370,
-        borderRadius: 12,
-        overflow: "hidden",
-        color: "#dbeafe",
-        background: selected
-          ? "linear-gradient(145deg, rgba(18,46,58,.98), rgba(11,25,34,.98))"
-          : "linear-gradient(145deg, rgba(14,35,45,.95), rgba(9,22,30,.96))",
-        border: selected ? "1.5px solid #22d3ee" : "1.5px solid rgba(34,211,238,.35)",
-        boxShadow: selected ? "0 0 0 1px rgba(34,211,238,.18), 0 10px 32px rgba(0,0,0,.5)" : "0 5px 18px rgba(0,0,0,.38)",
-      }}
+      data-testid="runninghub-workflow-card"
     >
-      <Handle type="target" position={Position.Left} style={{ width: 10, height: 10, background: "#22d3ee", border: "2px solid #0b1820" }} />
-      <Handle type="source" position={Position.Right} style={{ width: 10, height: 10, background: "#22d3ee", border: "2px solid #0b1820" }} />
+      <Handle type="target" position={Position.Left} className="runninghub-workflow-handle" />
+      <Handle type="source" position={Position.Right} className="runninghub-workflow-handle" />
 
-      <div style={{ display: "flex", alignItems: "center", gap: 8, padding: "10px 12px", borderBottom: "1px solid rgba(34,211,238,.14)" }}>
-        <ApiOutlined style={{ color: "#22d3ee" }} />
-        <Input
-          className="nodrag nowheel"
-          aria-label="工作流节点名称"
-          value={name}
-          variant="borderless"
-          onChange={(event) => patchNode({ name: event.target.value })}
-          style={{ flex: 1, minWidth: 0, padding: 0, color: "#ecfeff", fontWeight: 700 }}
-        />
-        <span style={{ fontSize: 10, color: busy ? "#67e8f9" : status === "ready" ? "#86efac" : status === "failed" ? "#fca5a5" : "#64748b" }}>
-          {busy ? "运行中" : status === "ready" ? "已完成" : status === "failed" ? "失败" : "未运行"}
+      <header className="runninghub-workflow-header">
+        <span className="runninghub-workflow-mark" aria-hidden="true"><ApiOutlined /></span>
+        <div className="runninghub-workflow-heading">
+          <span className="runninghub-workflow-kicker">RUNNINGHUB · {workflowMode === "workflow" ? "WORKFLOW" : "AI APP"}</span>
+          {editingName ? (
+            <Input
+              ref={nameInputRef}
+              className="nodrag nowheel runninghub-workflow-name-input"
+              aria-label="工作流节点名称"
+              value={draftName}
+              variant="borderless"
+              onChange={(event) => setDraftName(event.target.value)}
+              onBlur={commitName}
+              onKeyDown={handleNameKeyDown}
+            />
+          ) : (
+            <button
+              type="button"
+              className="nodrag runninghub-workflow-name"
+              aria-label={`重命名 ${name}`}
+              title="双击重命名"
+              onDoubleClick={(event) => { event.stopPropagation(); setEditingName(true); }}
+              onKeyDown={(event) => {
+                if (event.key === "Enter" || event.key === "F2") {
+                  event.preventDefault();
+                  event.stopPropagation();
+                  setEditingName(true);
+                }
+              }}
+            >{name}</button>
+          )}
+        </div>
+        <span className={`runninghub-workflow-status is-${busy ? "running" : status}`} role="status" aria-live="polite">
+          <i aria-hidden="true" />{statusLabel}
         </span>
-        <Tooltip title="运行工作流">
-          <Button
+        <Tooltip title={runDisabled ? (!resourceId ? "请先填写 ID" : invalidParameters ? "请补全参数映射" : "工作流正在运行") : "运行工作流"}>
+          <button
+            type="button"
             aria-label="运行 RunningHub 工作流"
-            type="primary"
-            size="small"
-            shape="circle"
-            icon={<PlayCircleOutlined />}
-            loading={busy}
-            disabled={!resourceId || parameters.some((item) => !item.nodeId || !item.fieldName)}
+            className="nodrag runninghub-workflow-run"
+            disabled={runDisabled}
             onClick={submit}
-          />
+          >
+            {busy ? <LoadingOutlined spin /> : <PlayCircleFilled />}
+          </button>
         </Tooltip>
-      </div>
+      </header>
 
       {minimal ? (
-        <div style={{ padding: 12, fontSize: 11, color: "#8ca3b2" }}>
-          {resourceId ? `${workflowMode === "workflow" ? "Workflow" : "AI App"} · ${resourceId}` : "尚未配置 ID"}
+        <div className="runninghub-workflow-summary is-minimal">
+          <span>{resourceId ? `${modeLabel} · ${resourceId}` : "尚未配置 ID"}</span>
+          <b>{parameters.length} 参数</b>
+        </div>
+      ) : compact ? (
+        <div className="runninghub-workflow-summary">
+          <span>{resourceId ? `${modeLabel} · ${resourceId}` : "尚未配置 ID"}</span>
+          <b>{upstreamMedia.length} 输入 · {parameters.length} 参数 · {outputs.length} 输出</b>
         </div>
       ) : (
-        <div className="nodrag nowheel" style={{ padding: compact ? 10 : 12, display: "flex", flexDirection: "column", gap: 10 }}>
-          <div style={{ display: "grid", gridTemplateColumns: "112px 1fr", gap: 8 }}>
-            <Select
-              aria-label="RunningHub 任务类型"
-              size="small"
-              value={workflowMode}
-              onChange={(value) => patchNode({ workflowMode: value })}
-              options={[{ value: "workflow", label: "工作流" }, { value: "ai_app", label: "AI 应用" }]}
-            />
-            <Input
-              aria-label={workflowMode === "workflow" ? "Workflow ID" : "WebApp ID"}
-              size="small"
-              value={resourceId}
-              placeholder={workflowMode === "workflow" ? "Workflow ID" : "WebApp ID"}
-              onChange={(event) => patchNode({ resourceId: event.target.value.trim() })}
-            />
-          </div>
-          {workflowMode === "workflow" && (
-            <Input.Password
-              aria-label="工作流访问密码"
-              size="small"
-              value={accessPassword}
-              placeholder="访问密码（没有可留空）"
-              onChange={(event) => patchNode({ accessPassword: event.target.value })}
-            />
-          )}
-          {!compact && (
-            <Input.TextArea
-              aria-label="工作流提示词"
-              value={prompt}
-              placeholder="主提示词；参数来源选“主提示词”时会自动注入"
-              autoSize={{ minRows: 2, maxRows: 6 }}
-              onChange={(event) => patchNode({ prompt: event.target.value })}
-            />
-          )}
-
-          <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center" }}>
-            <span style={{ fontSize: 11, color: "#91a9b8" }}>节点参数 · {parameters.length}</span>
-            <Button
-              aria-label="添加工作流参数"
-              size="small"
-              type="text"
-              icon={<PlusOutlined />}
-              onClick={() => patchNode({ parameters: [...parameters, makeParameter()] })}
-            >添加
-            </Button>
-          </div>
-
-          {!compact && parameters.map((parameter, index) => {
-            const key = parameter.id || String(index);
-            const mediaSource = parameter.valueSource === "upstream_file" || parameter.valueSource === "upstream_url";
-            return (
-              <div key={key} data-testid="workflow-parameter-row" style={{ border: "1px solid rgba(34,211,238,.12)", borderRadius: 8, padding: 8, display: "flex", flexDirection: "column", gap: 6 }}>
-                <div style={{ display: "grid", gridTemplateColumns: "82px 1fr 28px", gap: 6 }}>
-                  <Input aria-label={`参数 ${index + 1} Node ID`} size="small" value={parameter.nodeId} placeholder="Node ID" onChange={(event) => updateParameter(key, { nodeId: event.target.value })} />
-                  <Input aria-label={`参数 ${index + 1} Field Name`} size="small" value={parameter.fieldName} placeholder="Field Name" onChange={(event) => updateParameter(key, { fieldName: event.target.value })} />
-                  <Tooltip title="删除参数">
-                    <Button aria-label={`删除参数 ${index + 1}`} size="small" danger type="text" icon={<DeleteOutlined />} onClick={() => patchNode({ parameters: parameters.filter((_, itemIndex) => itemIndex !== index) })} />
-                  </Tooltip>
-                </div>
-                <div style={{ display: "grid", gridTemplateColumns: "132px 92px 1fr", gap: 6 }}>
-                  <Select
-                    aria-label={`参数 ${index + 1} 来源`}
-                    size="small"
-                    value={parameter.valueSource}
-                    onChange={(value) => updateParameter(key, { valueSource: value })}
-                    options={[
-                      { value: "literal", label: "固定值" },
-                      { value: "prompt", label: "主提示词" },
-                      { value: "upstream_file", label: "上游文件" },
-                      { value: "upstream_url", label: "上游链接" },
-                    ]}
-                  />
-                  <Select
-                    aria-label={`参数 ${index + 1} 类型`}
-                    size="small"
-                    value={parameter.valueType}
-                    disabled={mediaSource}
-                    onChange={(value) => updateParameter(key, { valueType: value })}
-                    options={["string", "integer", "number", "boolean", "json"].map((value) => ({ value, label: value }))}
-                  />
-                  {mediaSource ? (
-                    <Select
-                      aria-label={`参数 ${index + 1} 上游素材`}
-                      size="small"
-                      value={parameter.inputNodeId || undefined}
-                      placeholder={upstreamMedia.length ? "选择上游素材" : "请先连接素材"}
-                      onChange={(value) => updateParameter(key, { inputNodeId: value, valueType: "string" })}
-                      options={upstreamMedia.map((item) => ({ value: item.nodeId, label: `${item.name || item.nodeId} · ${item.mediaType}` }))}
-                    />
-                  ) : parameter.valueSource === "prompt" ? (
-                    <Input size="small" value="使用主提示词" disabled />
-                  ) : (
-                    <Input aria-label={`参数 ${index + 1} 值`} size="small" value={String(parameter.value ?? "")} placeholder="Field Value" onChange={(event) => updateParameter(key, { value: event.target.value })} />
-                  )}
-                </div>
+        <div className="nodrag nowheel runninghub-workflow-body">
+          <section className="runninghub-workflow-section">
+            <div className="runninghub-workflow-section-title">
+              <span>运行入口</span><small>选择 RunningHub 资源</small>
+            </div>
+            <div className="runninghub-workflow-resource-row">
+              <div className="runninghub-workflow-mode" role="group" aria-label="RunningHub 任务类型">
+                <button type="button" aria-pressed={workflowMode === "workflow"} onClick={() => patchNode({ workflowMode: "workflow" })}>工作流</button>
+                <button type="button" aria-pressed={workflowMode === "ai_app"} onClick={() => patchNode({ workflowMode: "ai_app" })}>AI 应用</button>
               </div>
-            );
-          })}
+              <label className="runninghub-workflow-field is-resource-id">
+                <span>{workflowMode === "workflow" ? "Workflow ID" : "WebApp ID"}</span>
+                <Input aria-label={workflowMode === "workflow" ? "Workflow ID" : "WebApp ID"} value={resourceId} placeholder="粘贴资源 ID" onChange={(event) => patchNode({ resourceId: event.target.value.trim() })} />
+              </label>
+            </div>
+            {workflowMode === "workflow" && (
+              <>
+                <button type="button" className="runninghub-workflow-disclosure" aria-expanded={connectionOpen} aria-controls={`${id}-workflow-access`} onClick={() => setConnectionOpen((open) => !open)}>
+                  {connectionOpen ? <CaretDownOutlined /> : <CaretRightOutlined />}<LockOutlined />访问密码 <span>{accessPassword ? "已配置" : "可选"}</span>
+                </button>
+                {connectionOpen && (
+                  <label id={`${id}-workflow-access`} className="runninghub-workflow-field">
+                    <span>访问密码</span>
+                    <Input.Password aria-label="工作流访问密码" value={accessPassword} placeholder="公开工作流可留空" onChange={(event) => patchNode({ accessPassword: event.target.value })} />
+                  </label>
+                )}
+              </>
+            )}
+          </section>
+
+          <section className="runninghub-workflow-section">
+            <label className="runninghub-workflow-field is-prompt">
+              <span>主提示词 <small>映射为“主提示词”的参数会自动使用这里的内容</small></span>
+              <Input.TextArea aria-label="工作流提示词" value={prompt} placeholder="描述你希望工作流生成的内容…" autoSize={{ minRows: 3, maxRows: 6 }} onChange={(event) => patchNode({ prompt: event.target.value })} />
+            </label>
+          </section>
+
+          <section className="runninghub-workflow-section is-parameters">
+            <div className="runninghub-workflow-parameter-heading">
+              <button type="button" className="runninghub-workflow-section-toggle" aria-expanded={parametersOpen} aria-controls={`${id}-workflow-parameters`} onClick={() => setParametersOpen((open) => !open)}>
+                {parametersOpen ? <CaretDownOutlined /> : <CaretRightOutlined />}参数映射 <span>{parameters.length}</span>
+              </button>
+              <button type="button" className="runninghub-workflow-add" aria-label="添加工作流参数" onClick={() => { setParametersOpen(true); patchNode({ parameters: [...parameters, makeParameter()] }); }}><PlusOutlined />添加</button>
+            </div>
+
+            {parametersOpen && (
+              <div id={`${id}-workflow-parameters`} className="runninghub-workflow-parameter-list">
+                {parameters.length === 0 && <div className="runninghub-workflow-empty">暂无参数；无入参工作流可直接运行。</div>}
+                {parameters.map((parameter, index) => {
+                  const key = parameter.id || String(index);
+                  const mediaSource = parameter.valueSource === "upstream_file" || parameter.valueSource === "upstream_url";
+                  return (
+                    <div key={key} data-testid="workflow-parameter-row" className="runninghub-workflow-parameter">
+                      <div className="runninghub-workflow-parameter-index">
+                        <span>#{String(index + 1).padStart(2, "0")}</span>
+                        <small>{parameter.nodeId && parameter.fieldName ? `${parameter.nodeId} / ${parameter.fieldName}` : "待补全映射"}</small>
+                        <Tooltip title="删除参数"><button type="button" aria-label={`删除参数 ${index + 1}`} className="runninghub-workflow-delete" onClick={() => patchNode({ parameters: parameters.filter((_, itemIndex) => itemIndex !== index) })}><DeleteOutlined /></button></Tooltip>
+                      </div>
+                      <div className="runninghub-workflow-parameter-grid is-binding">
+                        <label className="runninghub-workflow-field"><span>Node ID</span><Input aria-label={`参数 ${index + 1} Node ID`} value={parameter.nodeId} placeholder="例如 6" onChange={(event) => updateParameter(key, { nodeId: event.target.value })} /></label>
+                        <label className="runninghub-workflow-field"><span>Field Name</span><Input aria-label={`参数 ${index + 1} Field Name`} value={parameter.fieldName} placeholder="例如 text" onChange={(event) => updateParameter(key, { fieldName: event.target.value })} /></label>
+                      </div>
+                      <div className="runninghub-workflow-parameter-grid is-value">
+                        <label className="runninghub-workflow-field"><span>来源</span><Select aria-label={`参数 ${index + 1} 来源`} value={parameter.valueSource} onChange={(value) => updateParameter(key, { valueSource: value })} options={[{ value: "literal", label: "固定值" }, { value: "prompt", label: "主提示词" }, { value: "upstream_file", label: "上游文件" }, { value: "upstream_url", label: "上游链接" }]} /></label>
+                        <label className="runninghub-workflow-field"><span>类型</span><Select aria-label={`参数 ${index + 1} 类型`} value={parameter.valueType} disabled={mediaSource} onChange={(value) => updateParameter(key, { valueType: value })} options={["string", "integer", "number", "boolean", "json"].map((value) => ({ value, label: value }))} /></label>
+                        <label className="runninghub-workflow-field is-value-control">
+                          <span>{mediaSource ? "上游素材" : "参数值"}</span>
+                          {mediaSource ? (
+                            <Select aria-label={`参数 ${index + 1} 上游素材`} value={parameter.inputNodeId || undefined} placeholder={upstreamMedia.length ? "选择素材" : "请先连接素材"} onChange={(value) => updateParameter(key, { inputNodeId: value, valueType: "string" })} options={upstreamMedia.map((item) => ({ value: item.nodeId, label: `${item.name || item.nodeId} · ${item.mediaType}` }))} />
+                          ) : parameter.valueSource === "prompt" ? (
+                            <Input aria-label={`参数 ${index + 1} 值`} value="使用主提示词" disabled />
+                          ) : (
+                            <Input aria-label={`参数 ${index + 1} 值`} value={String(parameter.value ?? "")} placeholder="输入值" onChange={(event) => updateParameter(key, { value: event.target.value })} />
+                          )}
+                        </label>
+                      </div>
+                    </div>
+                  );
+                })}
+              </div>
+            )}
+          </section>
 
           {preview && (
-            <div style={{ borderRadius: 8, overflow: "hidden", background: "#071017", minHeight: 80 }}>
-              {previewType === "image" ? <img src={preview} alt="工作流输出" style={{ width: "100%", display: "block", maxHeight: 220, objectFit: "contain" }} /> : null}
-              {previewType === "video" ? <video src={preview} controls preload="metadata" style={{ width: "100%", display: "block", maxHeight: 220 }} /> : null}
-              {previewType === "audio" ? <audio src={preview} controls style={{ width: "100%", marginTop: 22 }} /> : null}
-              {previewType === "file" ? <a href={preview} target="_blank" rel="noreferrer" style={{ display: "block", padding: 12, color: "#67e8f9" }}>打开输出文件</a> : null}
-            </div>
+            <section className="runninghub-workflow-output">
+              <div className="runninghub-workflow-output-label"><span>最近输出</span><small>{outputs.length} 个产物</small></div>
+              {previewType === "image" ? <img src={preview} alt="工作流输出" width={640} height={360} /> : null}
+              {previewType === "video" ? <video src={preview} aria-label="工作流视频输出" controls preload="metadata" /> : null}
+              {previewType === "audio" ? <audio src={preview} aria-label="工作流音频输出" controls /> : null}
+              {previewType === "file" ? <a href={preview} target="_blank" rel="noreferrer">打开输出文件</a> : null}
+            </section>
           )}
-          {generationError && <div role="alert" style={{ color: "#fca5a5", fontSize: 11 }}>{generationError}</div>}
-          <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 8 }}>
-            <span style={{ fontSize: 10, color: upstreamMedia.length ? "#86efac" : "#64748b" }}>上游素材 {upstreamMedia.length} 个 · 输出 {outputs.length} 个</span>
-            <span style={{ fontSize: 10, color: "#64748b" }}>右上角运行</span>
-          </div>
+          {generationError && <div role="alert" className="runninghub-workflow-error">{generationError}</div>}
+          <footer className="runninghub-workflow-footer">
+            <span className={upstreamMedia.length ? "has-input" : ""}>{upstreamMedia.length} 输入</span><span>{parameters.length} 参数</span><span>{outputs.length} 输出</span>
+            <small>{!resourceId ? "填写资源 ID 后运行" : invalidParameters ? "补全参数映射后运行" : "已就绪"}</small>
+          </footer>
         </div>
       )}
     </div>

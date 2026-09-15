@@ -1621,7 +1621,13 @@ function InnerCanvas({
       const center = rect
         ? screenToFlowPosition({ x: rect.left + rect.width / 2, y: rect.top + rect.height / 2 })
         : { x: 200, y: 200 };
-      const node = createCanvasNode(kind, center);
+      // Large workflow cards should be visually centered, not placed with
+      // their top-left corner at the viewport center where the minimap covers
+      // the primary controls and output.
+      const position = kind === "runninghubWorkflow"
+        ? { x: center.x - 176, y: center.y - 260 }
+        : center;
+      const node = createCanvasNode(kind, position);
 
       setNodes((nds) => {
         const updated = [...nds.map((n) => ({ ...n, selected: false })), { ...node, selected: true }];

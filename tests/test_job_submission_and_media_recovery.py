@@ -228,6 +228,32 @@ def test_restart_reconciliation_resumes_existing_video_task_without_resubmission
     assert calls[0]["job_id"] == "j_video"
 
 
+def test_restart_reconciliation_preserves_disabled_video_audio(tmp_path, monkeypatch):
+    db, Session = _session(tmp_path)
+    job = Job(
+        id="j_video_silent", project_id="p_job", kind="render_video", status="running",
+        result=json.dumps({"ark_task_id": "provider-silent"}),
+        resume_data=json.dumps({
+            "node_id": "n1", "prompt": "test", "content": [{"text": "test"}], "model": None,
+            "duration": 5, "resolution": "480p", "ratio": "16:9", "generate_audio": False,
+            "reference_stats": {}, "reference_manifest": {}, "fallback_content": None,
+            "fallback_reference_stats": None,
+        }),
+    )
+    db.add(job)
+    db.commit()
+    monkeypatch.setattr(media_recovery, "SessionLocal", Session)
+    from backend.app.routers import storyboard
+    calls = []
+
+    async def fake_render_video(**kwargs):
+        calls.append(kwargs)
+
+    monkeypatch.setattr(storyboard, "_render_video", fake_render_video)
+    assert asyncio.run(media_recovery.reconcile_media_job("j_video_silent")) is True
+    assert calls[0]["generate_audio"] is False
+
+
 def test_restart_without_provider_identifier_stays_unknown(tmp_path, monkeypatch):
     db, Session = _session(tmp_path)
     job = Job(id="j_image", project_id="p_job", kind="render_storyboard", status="running")

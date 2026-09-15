@@ -393,6 +393,7 @@ export interface RenderVideoOptions {
   ratio?: string;
   segment_id?: string;
   active_asset_ids?: string[];
+  generate_audio?: boolean;
 }
 
 export const buildVideoRenderRequest = (
@@ -418,6 +419,40 @@ export const renderVideo = (
     ...buildVideoRenderRequest(nodeId, prompt, referenceMedia || [], options || {}),
     client_request_id: clientRequestId(),
   }).then((r) => r.data);
+
+export interface RunningHubWorkflowParameter {
+  id?: string;
+  nodeId: string;
+  fieldName: string;
+  valueSource: "literal" | "prompt" | "upstream_file" | "upstream_url";
+  valueType: "string" | "integer" | "number" | "boolean" | "json";
+  value?: unknown;
+  inputNodeId?: string;
+}
+
+export interface RunningHubWorkflowRunOptions {
+  mode: "workflow" | "ai_app";
+  resourceId: string;
+  prompt?: string;
+  accessPassword?: string;
+  parameters: RunningHubWorkflowParameter[];
+  referenceMedia?: RenderReference[];
+}
+
+export const runRunningHubWorkflow = (
+  pid: string,
+  nodeId: string,
+  options: RunningHubWorkflowRunOptions,
+) => api.post(`/projects/${pid}/storyboard/runninghub-workflow-run`, {
+  node_id: nodeId,
+  mode: options.mode,
+  resource_id: options.resourceId,
+  prompt: options.prompt || "",
+  access_password: options.accessPassword || "",
+  parameters: options.parameters,
+  reference_media: options.referenceMedia || [],
+  client_request_id: clientRequestId(),
+}).then((r) => r.data);
 
 // ── 连续多宫格分镜 ──
 export type ContinuousStoryboardMode = "bw" | "color";

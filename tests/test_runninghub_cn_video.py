@@ -1,9 +1,12 @@
 import asyncio
+import json
+import shutil
+import subprocess
 import pytest
 from unittest.mock import patch
 
-from backend.app.routers.storyboard import _normalize_video_duration, _normalize_video_resolution, _video_provider_and_model
-from backend.app.services.ai_clients import RunningHubCNVideoClient
+from backend.app.routers.storyboard import _normalize_video_duration, _normalize_video_resolution, _save_video_without_audio, _video_provider_and_model
+from backend.app.services.ai_clients import RunningHubCNVideoClient, RunningHubWorkflowClient
 
 
 def test_runninghub_cn_model_routing_is_isolated_from_ark() -> None:
@@ -131,3 +134,133 @@ def test_runninghub_cn_query_result_extracts_video_and_usage() -> None:
     assert RunningHubCNVideoClient.task_status(response) == "success"
     assert RunningHubCNVideoClient.extract_video_url(response) == "https://example.com/output.mp4"
     assert RunningHubCNVideoClient.extract_usage(response)["consumeMoney"] == 1.25
+
+
+@pytest.mark.parametrize(
+    ("mode", "resource_key", "endpoint"),
+    [
+        ("workflow", "workflowId", "/task/openapi/create"),
+        ("ai_app", "webappId", "/task/openapi/ai-app/run"),
+    ],
+)
+def test_runninghub_dynamic_workflow_uses_documented_payload(monkeypatch, mode, resource_key, endpoint) -> None:
+    captured: dict = {}
+
+    class Response:
+        status_code = 200
+        text = ""
+
+        @staticmethod
+        def json():
+            return {"code": 0, "data": {"taskId": "workflow-task-1"}}
+
+    class Client:
+        async def __aenter__(self):
+            return self
+
+        async def __aexit__(self, *_args):
+            return None
+
+        async def post(self, url, **kwargs):
+            captured["url"] = url
+            captured["json"] = kwargs["json"]
+            return Response()
+
+    monkeypatch.setattr(RunningHubWorkflowClient, "is_configured", property(lambda self: True))
+    monkeypatch.setattr(RunningHubWorkflowClient, "api_key", property(lambda self: "test-key"))
+    monkeypatch.setattr(RunningHubWorkflowClient, "base_url", property(lambda self: "https://www.runninghub.cn"))
+    monkeypatch.setattr("backend.app.services.ai_clients.httpx.AsyncClient", lambda **_kwargs: Client())
+    result = asyncio.run(RunningHubWorkflowClient().create_task(
+        mode=mode,
+        resource_id="123456",
+        node_info_list=[{"nodeId": "6", "fieldName": "text", "fieldValue": "测试"}],
+    ))
+
+    assert captured["url"].endswith(endpoint)
+    assert captured["json"][resource_key] == "123456"
+    assert captured["json"]["nodeInfoList"][0] == {"nodeId": "6", "fieldName": "text", "fieldValue": "测试"}
+    assert result["task_id"] == "workflow-task-1"
+
+
+def test_runninghub_workflow_upload_requires_comfyui_filename(monkeypatch) -> None:
+    class Response:
+        status_code = 200
+        text = ""
+
+        @staticmethod
+        def json():
+            return {"code": 0, "data": {"fileName": "openapi/input.png", "download_url": "https://example.com/input.png"}}
+
+    class Client:
+        async def __aenter__(self):
+            return self
+
+        async def __aexit__(self, *_args):
+            return None
+
+        async def post(self, *_args, **_kwargs):
+            return Response()
+
+    monkeypatch.setattr(RunningHubWorkflowClient, "is_configured", property(lambda self: True))
+    monkeypatch.setattr(RunningHubWorkflowClient, "api_key", property(lambda self: "test-key"))
+    monkeypatch.setattr("backend.app.services.ai_clients.httpx.AsyncClient", lambda **_kwargs: Client())
+
+    result = asyncio.run(RunningHubWorkflowClient().upload_bytes(b"png", "input.png", "image/png"))
+    assert result["file_name"] == "openapi/input.png"
+
+
+def test_runninghub_workflow_query_keeps_all_media_outputs() -> None:
+    payload = {
+        "status": "SUCCESS",
+        "results": [
+            {"url": "https://example.com/a.png", "outputType": "png"},
+            {"url": "https://example.com/b.mp4", "outputType": "video"},
+            {"outputType": "missing"},
+        ],
+    }
+    assert RunningHubWorkflowClient.task_status(payload) == "success"
+    assert [item["outputType"] for item in RunningHubWorkflowClient.extract_results(payload)] == ["png", "video"]
+
+
+def test_disabled_audio_is_removed_even_if_provider_returns_an_audio_track(tmp_path, monkeypatch) -> None:
+    ffmpeg = shutil.which("ffmpeg")
+    ffprobe = shutil.which("ffprobe")
+    if not ffmpeg or not ffprobe:
+        pytest.skip("ffmpeg/ffprobe not installed")
+    source = tmp_path / "provider.mp4"
+    subprocess.run([
+        ffmpeg, "-y", "-f", "lavfi", "-i", "color=c=blue:s=160x90:d=0.3",
+        "-f", "lavfi", "-i", "sine=frequency=440:duration=0.3",
+        "-shortest", "-c:v", "libx264", "-c:a", "aac", str(source),
+    ], check=True, capture_output=True)
+
+    class Response:
+        content = source.read_bytes()
+
+        @staticmethod
+        def raise_for_status():
+            return None
+
+    class Client:
+        async def __aenter__(self):
+            return self
+
+        async def __aexit__(self, *_args):
+            return None
+
+        async def get(self, _url):
+            return Response()
+
+    class Storage:
+        async def save(self, _pid, relative_path, content):
+            output = tmp_path / relative_path
+            output.parent.mkdir(parents=True, exist_ok=True)
+            output.write_bytes(content)
+            return str(output)
+
+    monkeypatch.setattr("backend.app.routers.storyboard.httpx.AsyncClient", lambda **_kwargs: Client())
+    output = asyncio.run(_save_video_without_audio(Storage(), "p", "muted/output.mp4", "https://provider.example/video.mp4"))
+    streams = json.loads(subprocess.run([
+        ffprobe, "-v", "error", "-show_entries", "stream=codec_type", "-of", "json", output,
+    ], check=True, capture_output=True, text=True).stdout)["streams"]
+    assert [stream["codec_type"] for stream in streams] == ["video"]

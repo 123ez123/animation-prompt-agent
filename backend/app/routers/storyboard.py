@@ -16,6 +16,7 @@ import wave
 from io import BytesIO
 from pathlib import Path
 
+import httpx
 from fastapi import APIRouter, Depends, HTTPException, Query
 from PIL import Image, ImageDraw, ImageOps
 from sqlalchemy.orm import Session
@@ -23,7 +24,7 @@ from sqlalchemy.orm import Session
 from ..config import settings
 from ..database import get_db
 from ..models import Document, Job, Project
-from ..services.ai_clients import ark_video_client, image_gen_client, runninghub_cn_video_client
+from ..services.ai_clients import ark_video_client, image_gen_client, runninghub_cn_video_client, runninghub_workflow_client
 from ..services.operation_logs import add_operation_log
 from ..services.provenance import stable_fingerprint
 from ..services.job_submission import find_active_duplicate, find_active_target, request_fingerprint, stamp_submission
@@ -1166,6 +1167,7 @@ async def render_video_node(pid: str, body: dict, db: Session = Depends(get_db))
     resolution = _normalize_video_resolution(provider, model, str(body.get("resolution") or "480p"))
     ratio = str(body.get("ratio") or "16:9")
     duration = _normalize_video_duration(model, int(body.get("duration") or 5), provider)
+    generate_audio = body.get("generate_audio") is not False
 
     content, ref_stats = _build_video_content(
         pid, prompt, reference_media, reference_manifest.get("dialogue_cues"),
@@ -1199,7 +1201,8 @@ async def render_video_node(pid: str, body: dict, db: Session = Depends(get_db))
 
     submission_key = request_fingerprint({
         "node_id": node_id, "prompt": prompt, "provider": provider, "model": model, "duration": duration,
-        "resolution": resolution, "ratio": ratio, "manifest": reference_manifest.get("fingerprint"),
+        "resolution": resolution, "ratio": ratio, "generate_audio": generate_audio,
+        "manifest": reference_manifest.get("fingerprint"),
     })
     existing = find_active_duplicate(db, pid, "render_video", submission_key, str(body.get("client_request_id") or ""))
     if existing:
@@ -1216,6 +1219,7 @@ async def render_video_node(pid: str, body: dict, db: Session = Depends(get_db))
         "model": model or ark_video_client.default_model,
         "resolution": resolution,
         "duration": duration,
+        "generate_audio": generate_audio,
         "reference_media": ref_stats,
         "reference_manifest": reference_manifest,
         "compiled_prompt": content[0].get("text", ""),
@@ -1227,7 +1231,7 @@ async def render_video_node(pid: str, body: dict, db: Session = Depends(get_db))
     stamp_submission(job, fingerprint=submission_key, client_request_id=str(body.get("client_request_id") or ""), provider=provider, resume_data={
         "node_id": node_id, "prompt": prompt, "content": content, "model": model,
         "provider": provider,
-        "duration": duration, "resolution": resolution, "ratio": ratio,
+        "duration": duration, "resolution": resolution, "ratio": ratio, "generate_audio": generate_audio,
         "reference_stats": ref_stats, "reference_manifest": reference_manifest,
         "fallback_content": fallback_content, "fallback_reference_stats": fallback_stats,
         "target_existed_at_submit": target_existed_at_submit,
@@ -1240,7 +1244,7 @@ async def render_video_node(pid: str, body: dict, db: Session = Depends(get_db))
         action="video.render.submit",
         status="running",
         message=f"提交视频生成：{node_id}",
-        detail={"node_id": node_id, "job_id": job_id, "provider": provider, "duration": duration, "resolution": resolution, "model": model or ark_video_client.default_model, "reference_manifest": reference_manifest},
+        detail={"node_id": node_id, "job_id": job_id, "provider": provider, "duration": duration, "resolution": resolution, "generate_audio": generate_audio, "model": model or ark_video_client.default_model, "reference_manifest": reference_manifest},
     )
     db.commit()
 
@@ -1259,6 +1263,129 @@ async def render_video_node(pid: str, body: dict, db: Session = Depends(get_db))
         fallback_reference_stats=fallback_stats,
         reference_manifest=reference_manifest,
         provider=provider,
+        generate_audio=generate_audio,
+    ))
+    return {"job_id": job_id}
+
+
+def _coerce_workflow_value(value, value_type: str):
+    kind = str(value_type or "string").lower()
+    if kind == "string":
+        return str(value if value is not None else "")
+    if kind == "integer":
+        return int(value)
+    if kind == "number":
+        return float(value)
+    if kind == "boolean":
+        if isinstance(value, bool):
+            return value
+        return str(value).strip().lower() in {"1", "true", "yes", "on", "是"}
+    if kind == "json":
+        return json.loads(value) if isinstance(value, str) else value
+    raise ValueError(f"不支持的工作流参数类型：{value_type}")
+
+
+@router.post("/runninghub-workflow-run")
+async def run_runninghub_workflow(pid: str, body: dict, db: Session = Depends(get_db)):
+    """提交无限画布通用 RunningHub 工作流节点。"""
+    node_id = str(body.get("node_id") or "").strip()
+    mode = str(body.get("mode") or "workflow").strip()
+    resource_id = str(body.get("resource_id") or "").strip()
+    parameters = body.get("parameters") if isinstance(body.get("parameters"), list) else []
+    reference_media = body.get("reference_media") if isinstance(body.get("reference_media"), list) else []
+    prompt = str(body.get("prompt") or "")
+    if not node_id:
+        raise HTTPException(400, "需要 node_id")
+    if mode not in {"workflow", "ai_app"}:
+        raise HTTPException(400, "任务类型必须是 workflow 或 ai_app")
+    if not resource_id:
+        raise HTTPException(400, "请填写 workflowId 或 webappId")
+    if len(parameters) > 50:
+        raise HTTPException(400, "单个工作流节点最多配置 50 个参数")
+    if not runninghub_workflow_client.is_configured:
+        raise HTTPException(400, "RunningHub 国内站 API Key 未配置，请先到设置 → 视频生成中配置")
+
+    normalized_parameters: list[dict] = []
+    for index, item in enumerate(parameters):
+        if not isinstance(item, dict):
+            raise HTTPException(400, f"第 {index + 1} 个参数格式无效")
+        node_id_value = str(item.get("nodeId") or "").strip()
+        field_name = str(item.get("fieldName") or "").strip()
+        source = str(item.get("valueSource") or "literal").strip()
+        if not node_id_value or not field_name:
+            raise HTTPException(400, f"第 {index + 1} 个参数缺少 nodeId 或 fieldName")
+        if source not in {"literal", "prompt", "upstream_file", "upstream_url"}:
+            raise HTTPException(400, f"第 {index + 1} 个参数来源无效")
+        normalized_parameters.append({
+            "nodeId": node_id_value,
+            "fieldName": field_name,
+            "value": item.get("value"),
+            "valueType": str(item.get("valueType") or "string"),
+            "valueSource": source,
+            "inputNodeId": str(item.get("inputNodeId") or ""),
+        })
+
+    submission_key = request_fingerprint({
+        "node_id": node_id,
+        "mode": mode,
+        "resource_id": resource_id,
+        "prompt": prompt,
+        "parameters": normalized_parameters,
+        "reference_media": reference_media,
+    })
+    client_request_id = str(body.get("client_request_id") or "")
+    existing = find_active_duplicate(db, pid, "runninghub_workflow", submission_key, client_request_id)
+    if existing:
+        return {"job_id": existing.id, "reused": True}
+    conflict = find_active_target(db, pid, "runninghub_workflow", "node_id", node_id)
+    if conflict:
+        raise HTTPException(409, "该工作流节点已有不同参数的任务进行中；请等待完成后再提交")
+
+    job_id = f"job_{secrets.token_hex(6)}"
+    job = Job(id=job_id, project_id=pid, kind="runninghub_workflow", status="running")
+    job.result = json.dumps({
+        "stage": "preparing",
+        "node_id": node_id,
+        "mode": mode,
+        "resource_id": resource_id,
+        "parameter_count": len(normalized_parameters),
+    }, ensure_ascii=False)
+    stamp_submission(
+        job,
+        fingerprint=submission_key,
+        client_request_id=client_request_id,
+        provider="runninghub_cn",
+        resume_data={
+            "node_id": node_id,
+            "mode": mode,
+            "resource_id": resource_id,
+            "prompt": prompt,
+            "parameters": normalized_parameters,
+            "reference_media": reference_media,
+            "access_password": str(body.get("access_password") or ""),
+        },
+    )
+    db.add(job)
+    _persist_storyboard_node_job(db, pid, node_id, job_id, "generating")
+    add_operation_log(
+        db,
+        project_id=pid,
+        action="runninghub.workflow.submit",
+        status="running",
+        message=f"提交 RunningHub 工作流：{node_id}",
+        detail={"node_id": node_id, "job_id": job_id, "mode": mode, "resource_id": resource_id},
+    )
+    db.commit()
+    asyncio.create_task(_render_runninghub_workflow(
+        pid=pid,
+        job_id=job_id,
+        node_id=node_id,
+        mode=mode,
+        resource_id=resource_id,
+        prompt=prompt,
+        parameters=normalized_parameters,
+        reference_media=reference_media,
+        access_password=str(body.get("access_password") or ""),
     ))
     return {"job_id": job_id}
 
@@ -1405,6 +1532,31 @@ async def _create_video_thumbnail(
         pass
     # Poster failure must never turn an otherwise successful paid video task into a failure.
     return ""
+
+
+async def _save_video_without_audio(storage, pid: str, relative_url: str, source_url: str) -> str:
+    """强制移除音轨，防止供应商忽略 generateAudio=false。"""
+    ffmpeg = shutil.which("ffmpeg")
+    if not ffmpeg:
+        raise RuntimeError("已关闭同步生成声音，但当前环境缺少 ffmpeg，无法安全移除供应商返回的音轨")
+    async with httpx.AsyncClient(timeout=httpx.Timeout(180.0, connect=15.0)) as client:
+        response = await client.get(source_url)
+        response.raise_for_status()
+        content = response.content
+    with tempfile.TemporaryDirectory(prefix="canvas-video-muted-") as temp_dir:
+        source = Path(temp_dir) / "source.mp4"
+        muted = Path(temp_dir) / "muted.mp4"
+        source.write_bytes(content)
+        process = await asyncio.to_thread(
+            subprocess.run,
+            [ffmpeg, "-y", "-i", str(source), "-map", "0:v:0", "-c:v", "copy", "-an", "-movflags", "+faststart", str(muted)],
+            capture_output=True,
+            text=True,
+            timeout=120,
+        )
+        if process.returncode != 0 or not muted.is_file():
+            raise RuntimeError(f"关闭声音后的媒体处理失败：{process.stderr[-400:]}")
+        return await storage.save(pid, relative_url, muted.read_bytes())
 
 
 def _trim_mp3_bytes(raw: bytes, max_seconds: float) -> tuple[bytes, float, float]:
@@ -2371,6 +2523,7 @@ async def _render_video(
     fallback_reference_stats: dict | None = None,
     existing_task_id: str = "",
     provider: str = "ark",
+    generate_audio: bool = True,
 ):
     """后台生成视频：按已固化的供应商提交、轮询、下载并回写 videoNode。"""
     from ..database import SessionLocal
@@ -2387,12 +2540,12 @@ async def _render_video(
                 if is_runninghub_cn:
                     create_result = await runninghub_cn_video_client.create_video_task(
                         content=content, model=model, resolution=resolution, ratio=ratio,
-                        duration=duration, generate_audio=True,
+                        duration=duration, generate_audio=generate_audio,
                     )
                 else:
                     create_result = await ark_video_client.create_video_task(
                         content=content, model=model, resolution=resolution, ratio=ratio,
-                        duration=duration, watermark=True, generate_audio=True,
+                        duration=duration, watermark=True, generate_audio=generate_audio,
                     )
         except Exception as exc:
             # 部分 AI 角色图会被方舟误判为真人隐私图。移除全部视觉参考、保留音频后仅重试一次。
@@ -2405,7 +2558,7 @@ async def _render_video(
                 ratio=ratio,
                 duration=duration,
                 watermark=True,
-                generate_audio=True,
+                generate_audio=generate_audio,
             )
             reference_stats = {
                 **(fallback_reference_stats or {}),
@@ -2456,7 +2609,11 @@ async def _render_video(
         relative_url = f"videos/{node_id}-{job_id}.mp4"
         from ..services.storage_backend import get_storage
         storage = get_storage()
-        saved_url = await storage.save_from_url(pid, relative_url, video_url)
+        saved_url = (
+            await storage.save_from_url(pid, relative_url, video_url)
+            if generate_audio
+            else await _save_video_without_audio(storage, pid, relative_url, video_url)
+        )
         thumbnail_url = await _create_video_thumbnail(pid, saved_url, node_id, job_id, storage)
         video_provenance = {
             "prompt_hash": stable_fingerprint(prompt),
@@ -2572,6 +2729,10 @@ async def _render_video(
                 "video_url": saved_url,
                 "thumbnail_url": thumbnail_url,
                 "usage": usage,
+                "duration": duration,
+                "resolution": resolution,
+                "ratio": ratio,
+                "generate_audio": generate_audio,
                 "estimated_cost": None if is_runninghub_cn else _estimate_video_cost(usage),
                 "reference_media": reference_stats,
                 "reference_manifest": reference_manifest or {},
@@ -2628,6 +2789,206 @@ async def _render_video(
                     "provider_task_id": provider_task_id,
                     "error": str(e)[:500],
                 },
+            )
+            db.commit()
+        except Exception:
+            pass
+    finally:
+        db.close()
+
+
+async def _workflow_file_value(pid: str, media: dict, parameter_index: int) -> str:
+    url = str(media.get("url") or "")
+    if not url:
+        raise ValueError("上游素材没有可用文件")
+    raw: bytes
+    mime: str
+    filename: str
+    local = _local_media_path(pid, url)
+    if local:
+        raw = local.read_bytes()
+        mime = _MIME_MAP.get(local.suffix.lower(), "application/octet-stream")
+        filename = local.name
+    elif url.startswith("data:"):
+        try:
+            header, encoded = url.split(",", 1)
+            mime = header[5:].split(";", 1)[0] or "application/octet-stream"
+            raw = base64.b64decode(encoded)
+            suffix = next((ext for ext, value in _MIME_MAP.items() if value == mime), ".bin")
+            filename = f"workflow_input_{parameter_index}{suffix}"
+        except Exception as exc:
+            raise ValueError("上游素材不是有效的 data URI") from exc
+    else:
+        raise ValueError("“上游文件”只接受已保存到本项目的素材；公网地址请改用“上游链接”")
+    if len(raw) > 30 * 1024 * 1024:
+        raise ValueError("RunningHub 工作流单个上传文件不能超过 30MB")
+    uploaded = await runninghub_workflow_client.upload_bytes(raw, filename, mime)
+    return uploaded["file_name"]
+
+
+async def _render_runninghub_workflow(
+    *,
+    pid: str,
+    job_id: str,
+    node_id: str,
+    mode: str,
+    resource_id: str,
+    prompt: str,
+    parameters: list[dict],
+    reference_media: list[dict],
+    access_password: str = "",
+    existing_task_id: str = "",
+):
+    """准备动态参数、运行工作流、下载所有产物并回写画布节点。"""
+    from ..database import SessionLocal
+    from ..services.storage_backend import get_storage
+
+    db = SessionLocal()
+    provider_task_id = ""
+    try:
+        node_info_list: list[dict] = []
+        if existing_task_id:
+            provider_task_id = existing_task_id
+        else:
+            media_by_node = {
+                str(item.get("node_id") or item.get("nodeId") or ""): item
+                for item in reference_media
+                if isinstance(item, dict)
+            }
+            for index, parameter in enumerate(parameters):
+                source = parameter.get("valueSource") or "literal"
+                if source == "prompt":
+                    raw_value = prompt
+                elif source in {"upstream_file", "upstream_url"}:
+                    input_node_id = str(parameter.get("inputNodeId") or "")
+                    media = media_by_node.get(input_node_id)
+                    if not media:
+                        raise ValueError(f"参数 {parameter['nodeId']}.{parameter['fieldName']} 绑定的上游素材已断开")
+                    raw_value = await _workflow_file_value(pid, media, index) if source == "upstream_file" else str(media.get("url") or "")
+                else:
+                    raw_value = parameter.get("value")
+                node_info_list.append({
+                    "nodeId": parameter["nodeId"],
+                    "fieldName": parameter["fieldName"],
+                    "fieldValue": _coerce_workflow_value(raw_value, parameter.get("valueType") or "string"),
+                })
+
+            create_result = await runninghub_workflow_client.create_task(
+                mode=mode,
+                resource_id=resource_id,
+                node_info_list=node_info_list,
+                access_password=access_password,
+            )
+            provider_task_id = create_result["task_id"]
+        job = db.query(Job).filter_by(id=job_id).first()
+        if job:
+            job.runninghub_task_id = provider_task_id
+            job.result = json.dumps({
+                "stage": "polling",
+                "node_id": node_id,
+                "mode": mode,
+                "resource_id": resource_id,
+                "runninghub_task_id": provider_task_id,
+                "parameter_count": len(node_info_list),
+            }, ensure_ascii=False)
+            db.commit()
+
+        deadline = time.time() + 900
+        results: list[dict] = []
+        last_status = ""
+        last_raw: dict = {}
+        while time.time() < deadline:
+            last_raw = await runninghub_workflow_client.get_task(provider_task_id)
+            last_status = runninghub_workflow_client.task_status(last_raw)
+            results = runninghub_workflow_client.extract_results(last_raw)
+            if last_status in {"succeeded", "success", "completed", "done"}:
+                break
+            if last_status in {"failed", "cancelled", "canceled", "error"}:
+                detail = last_raw.get("errorMessage") or last_raw.get("failedReason") or last_raw.get("error") or json.dumps(last_raw, ensure_ascii=False)[:500]
+                raise RuntimeError(f"RunningHub 工作流任务失败：{detail}")
+            await asyncio.sleep(5)
+        if last_status not in {"succeeded", "success", "completed", "done"}:
+            raise RuntimeError(f"RunningHub 工作流任务超时，最后状态={last_status}")
+        if not results:
+            raise RuntimeError("RunningHub 工作流已完成，但没有返回可下载产物")
+
+        storage = get_storage()
+        saved_outputs: list[dict] = []
+        for index, item in enumerate(results):
+            remote_url = str(item.get("url") or "")
+            output_type = str(item.get("outputType") or item.get("fileType") or "file").lower().lstrip(".")
+            path_suffix = Path(urlparse(remote_url).path).suffix.lower().lstrip(".")
+            extension = re.sub(r"[^a-z0-9]", "", path_suffix or output_type)[:8] or "bin"
+            saved_url = await storage.save_from_url(pid, f"workflows/{node_id}-{job_id}-{index + 1}.{extension}", remote_url)
+            media_type = "video" if extension in {"mp4", "mov", "webm", "mkv", "avi"} else "audio" if extension in {"mp3", "wav", "flac", "m4a", "aac", "ogg"} else "image" if extension in {"png", "jpg", "jpeg", "webp", "gif"} else "file"
+            saved_outputs.append({"url": saved_url, "mediaType": media_type, "outputType": output_type, "nodeId": str(item.get("nodeId") or "")})
+
+        primary = saved_outputs[0]
+        lock = _get_storyboard_lock(pid)
+        with lock:
+            doc = db.query(Document).filter_by(project_id=pid, kind="storyboard").first()
+            storyboard = json.loads(doc.data) if doc else {"nodes": [], "edges": []}
+            for node in storyboard.get("nodes", []):
+                if str(node.get("id") or "") != node_id:
+                    continue
+                data = node.setdefault("data", {})
+                if data.get("renderJobId") not in (None, "", job_id):
+                    break
+                data.update({
+                    "status": "ready",
+                    "renderJobId": None,
+                    "runningHubTaskId": provider_task_id,
+                    "outputs": saved_outputs,
+                    "primaryUrl": primary["url"],
+                    "primaryMediaType": primary["mediaType"],
+                })
+                break
+            if doc:
+                doc.data = json.dumps(storyboard, ensure_ascii=False)
+                doc.version = int(doc.version or 0) + 1
+
+        job = db.query(Job).filter_by(id=job_id).first()
+        if job:
+            job.status = "success"
+            job.result = json.dumps({
+                "stage": "done",
+                "node_id": node_id,
+                "mode": mode,
+                "resource_id": resource_id,
+                "runninghub_task_id": provider_task_id,
+                "outputs": saved_outputs,
+                "usage": last_raw.get("usage") or {},
+            }, ensure_ascii=False)
+        add_operation_log(
+            db,
+            project_id=pid,
+            action="runninghub.workflow.complete",
+            message=f"RunningHub 工作流完成：{node_id}",
+            detail={"node_id": node_id, "job_id": job_id, "runninghub_task_id": provider_task_id, "outputs": saved_outputs},
+        )
+        db.commit()
+    except Exception as exc:
+        try:
+            job = db.query(Job).filter_by(id=job_id).first()
+            submitted_to_provider = bool(existing_task_id or provider_task_id)
+            if job:
+                job.status = "reconciling" if submitted_to_provider else "failed"
+                job.error = "" if submitted_to_provider else str(exc)[:500]
+                job.result = json.dumps({
+                    "stage": "reconcile_retry" if submitted_to_provider else "error",
+                    "node_id": node_id,
+                    "runninghub_task_id": provider_task_id,
+                    "error": str(exc)[:500],
+                }, ensure_ascii=False)
+            if not submitted_to_provider:
+                _persist_storyboard_node_job(db, pid, node_id, None, "failed", error=str(exc)[:500], expected_job_id=job_id)
+            add_operation_log(
+                db,
+                project_id=pid,
+                action="runninghub.workflow.failed",
+                status="warning" if submitted_to_provider else "failed",
+                message=f"RunningHub 工作流待对账：{node_id}" if submitted_to_provider else f"RunningHub 工作流失败：{node_id}",
+                detail={"node_id": node_id, "job_id": job_id, "runninghub_task_id": provider_task_id, "error": str(exc)[:500]},
             )
             db.commit()
         except Exception:

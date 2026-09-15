@@ -3,6 +3,7 @@ import { Handle, Position, type NodeProps } from "@xyflow/react";
 import { AudioOutlined, FileImageOutlined } from "@ant-design/icons";
 import { canvasPreviewUrl } from "../../api/utils";
 import { startQuickConnectGesture } from "../../utils/quickConnectGesture";
+import CanvasMediaToolbar from "./CanvasMediaToolbar";
 
 interface AssetNodeData {
   assetId: string;
@@ -173,6 +174,16 @@ function AssetNode({ data, selected, id }: NodeProps) {
         >
           {cfg.label}
         </span>
+        {imageUrl && (
+          <CanvasMediaToolbar
+            nodeId={id}
+            assetId={assetId}
+            sourceUrl={imageUrl}
+            label={name}
+            kind={isSound ? "audio" : "image"}
+            allowReplace
+          />
+        )}
       </div>
 
       {/* ── Label ── */}

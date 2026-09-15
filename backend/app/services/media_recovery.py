@@ -64,6 +64,28 @@ async def reconcile_media_job(job_id: str) -> bool:
         job.reconciled_at = datetime.now().isoformat(timespec="seconds")
         db.commit()
         payload = get_resume_data(job)
+        if job.kind == "runninghub_workflow":
+            task_id = str(job.runninghub_task_id or "")
+            required = ("node_id", "mode", "resource_id", "parameters", "reference_media")
+            if not task_id or any(key not in payload for key in required):
+                mark_unknown(job, "服务重启时缺少 RunningHub 工作流 taskId 或请求快照；未重新提交")
+                db.commit()
+                return False
+            from ..routers.storyboard import _render_runninghub_workflow
+            db.close()
+            await _render_runninghub_workflow(
+                pid=job.project_id,
+                job_id=job.id,
+                node_id=str(payload["node_id"]),
+                mode=str(payload["mode"]),
+                resource_id=str(payload["resource_id"]),
+                prompt=str(payload.get("prompt") or ""),
+                parameters=list(payload["parameters"]),
+                reference_media=list(payload["reference_media"]),
+                access_password=str(payload.get("access_password") or ""),
+                existing_task_id=task_id,
+            )
+            return True
         if job.kind == "render_video":
             try:
                 result = json.loads(job.result or "{}")
@@ -92,6 +114,7 @@ async def reconcile_media_job(job_id: str) -> bool:
                 fallback_content=payload.get("fallback_content"), fallback_reference_stats=payload.get("fallback_reference_stats"),
                 existing_task_id=task_id,
                 provider=provider,
+                generate_audio=payload.get("generate_audio") is not False,
             )
             return True
         if job.kind == "asset_image_generate":

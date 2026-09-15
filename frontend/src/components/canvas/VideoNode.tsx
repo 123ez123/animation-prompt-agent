@@ -1,10 +1,13 @@
 import { memo, useCallback, useEffect, useMemo, useRef, useState, type ReactNode } from "react";
 import { Handle, Position, useReactFlow, type NodeProps } from "@xyflow/react";
 import { Button, Modal, Space, Tooltip } from "antd";
-import { AudioOutlined, DownloadOutlined, EditOutlined, FullscreenOutlined, HistoryOutlined, PictureOutlined, PlayCircleOutlined, StarFilled, VideoCameraOutlined } from "@ant-design/icons";
+import { AudioOutlined, EditOutlined, HistoryOutlined, PictureOutlined, PlayCircleOutlined, StarFilled, VideoCameraOutlined } from "@ant-design/icons";
 import { appendPromptReference, buildVideoReferenceText, collectInputMedia, displayPromptDocument, getAvailableMedia, normalizePromptDocument, removePromptReference, type InputMedia, type PromptDocument } from "../../utils/canvasUtils";
 import { startQuickConnectGesture } from "../../utils/quickConnectGesture";
 import { CANVAS_MODEL_CAPABILITIES, evaluateGenerationSpec, type GenerationOperation } from "../../utils/canvasGenerationSpec";
+import { getModelResolutionOptions } from "../../utils/canvasModelCatalog";
+import CanvasGenerationControls from "./CanvasGenerationControls";
+import CanvasMediaToolbar from "./CanvasMediaToolbar";
 
 interface VideoNodeData {
   segmentId?: string;
@@ -28,6 +31,7 @@ interface VideoNodeData {
   inputOutdated?: boolean;
   inputChangeReasons?: string[];
   generationError?: string;
+  generateAudio?: boolean;
 }
 
 interface CanvasMediaVersion {
@@ -79,6 +83,7 @@ function VideoNode({ data, selected, id }: NodeProps) {
     inputOutdated = false,
     inputChangeReasons = [],
     generationError = "",
+    generateAudio = true,
   } = nodeData;
 
   const [promptExpanded, setPromptExpanded] = useState(false);
@@ -141,18 +146,8 @@ function VideoNode({ data, selected, id }: NodeProps) {
   const videoOperation: GenerationOperation = referenceCounts.video || referenceCounts.audio || referenceCounts.image > 1
     ? "reference_to_video"
     : referenceCounts.image === 1 ? "image_to_video" : "text_to_video";
-  const resolutionOptions = model === "runninghub-cn-minimax-h3"
-    ? [{ value: "2K", label: "2K（模型固定）" }]
-    : model === "runninghub-cn-wan-3.0"
-      ? [{ value: "480p", label: "480p（省钱）" }, { value: "720p", label: "720p" }, { value: "1080p", label: "1080p" }]
-      : model === "runninghub-cn-seedance"
-        ? [{ value: "480p", label: "480p" }, { value: "720p", label: "720p" }, { value: "1080p", label: "1080p（高清）" }]
-      : model === "runninghub-cn-seedance-mini"
-        ? [{ value: "480p", label: "480p（省钱）" }, { value: "720p", label: "720p" }]
-        : [{ value: "480p", label: "480p Mini（省钱）" }];
-  const effectiveResolution = resolutionOptions.some((item) => item.value.toLowerCase() === resolution.toLowerCase())
-    ? resolutionOptions.find((item) => item.value.toLowerCase() === resolution.toLowerCase())!.value
-    : resolutionOptions[0].value;
+  const resolutionOptions = getModelResolutionOptions(model);
+  const effectiveResolution = resolutionOptions.find((value) => value.toLowerCase() === resolution.toLowerCase()) || resolutionOptions[0];
   const videoCompatibility = useMemo(() => evaluateGenerationSpec({
     modelId: model === "default" ? undefined : model,
     input: { text: editingPrompt ? draftPrompt : savedPrompt, images: referenceCounts.image, videos: referenceCounts.video, audios: referenceCounts.audio },
@@ -215,17 +210,6 @@ function VideoNode({ data, selected, id }: NodeProps) {
       ta.setSelectionRange(start + token.length + 1, start + token.length + 1);
     });
   }, []);
-
-  const downloadCurrentVideo = useCallback((event: React.MouseEvent) => {
-    event.stopPropagation();
-    if (!videoUrl) return;
-    const link = document.createElement("a");
-    link.href = videoUrl;
-    link.download = `${segmentId || "视频"}.mp4`;
-    document.body.appendChild(link);
-    link.click();
-    link.remove();
-  }, [segmentId, videoUrl]);
 
   const handleGenerateClick = useCallback(
     (e: React.MouseEvent) => {
@@ -524,10 +508,7 @@ function VideoNode({ data, selected, id }: NodeProps) {
           </div>
         )}
         {videoUrl && (
-          <div className="canvas-media-actions">
-            <Tooltip title="放大播放"><button aria-label="放大播放视频" onClick={(event) => { event.stopPropagation(); setVideoPlayerOpen(true); }}><FullscreenOutlined /></button></Tooltip>
-            <Tooltip title="下载当前版本"><button aria-label="下载当前视频版本" onClick={downloadCurrentVideo}><DownloadOutlined /></button></Tooltip>
-          </div>
+          <CanvasMediaToolbar nodeId={id} sourceUrl={videoUrl} label={segmentId || "视频节点"} kind="video" />
         )}
       </div>
 
@@ -750,30 +731,20 @@ function VideoNode({ data, selected, id }: NodeProps) {
           gap: 6,
         }}
       >
-        <div className="nodrag nowheel" style={{ display: "grid", gridTemplateColumns: "1fr 1fr", gap: 6, width: "100%" }}>
-          <select aria-label="视频生成模型" value={model} onChange={(event) => {
-            const nextModel = event.target.value;
-            const nextResolution = nextModel === "runninghub-cn-minimax-h3" ? "2K" : "480p";
-            patchNode({ model: nextModel, resolution: nextResolution });
-          }} style={{ gridColumn: "1 / -1", minWidth: 0, background: "#151121", color: "#c4b5fd", border: "1px solid #3c3150", borderRadius: 5, padding: "3px 5px", fontSize: 9 }}>
-            <option value="default">默认视频模型（火山）</option>
-            <option value="ark" disabled={!arkCompatibility.compatible} title={arkCompatibility.reasons[0]}>火山方舟 Seedance</option>
-            <option value="runninghub-cn-seedance-mini">RunningHub 国内 · Seedance 2.0 Mini（省钱）</option>
-            <option value="runninghub-cn-seedance">RunningHub 国内 · Seedance 2.0 标准版</option>
-            <option value="runninghub-cn-minimax-h3">RunningHub 国内 · MiniMax H3</option>
-            <option value="runninghub-cn-wan-3.0">RunningHub 国内 · Wan 3.0</option>
-          </select>
-          <select aria-label="视频生成分辨率" value={effectiveResolution} onChange={(event) => patchNode({ resolution: event.target.value })} style={{ background: "#151121", color: "#c4b5fd", border: "1px solid #3c3150", borderRadius: 5, padding: "3px 5px", fontSize: 9 }}>
-            {resolutionOptions.map((item) => <option key={item.value} value={item.value}>{item.label}</option>)}
-          </select>
-          <select aria-label="视频生成比例" value={ratio} onChange={(event) => patchNode({ ratio: event.target.value })} style={{ background: "#151121", color: "#c4b5fd", border: "1px solid #3c3150", borderRadius: 5, padding: "3px 5px", fontSize: 9 }}>
-            <option>16:9</option><option>9:16</option><option>1:1</option>
-          </select>
-        </div>
-        {(referenceMedia.length > 0 || selected) && <div style={{ color: "#81749e", fontSize: 9, marginTop: 4 }}>
-          {referenceCounts.image} 图{referenceCounts.video ? ` · ${referenceCounts.video} 视频` : ""}{referenceCounts.audio ? ` · ${referenceCounts.audio} 音频` : ""} · {videoOperation === "text_to_video" ? "文生视频" : videoOperation === "image_to_video" ? "图生视频" : "参考生视频"}
-        </div>}
-        {videoCompatibilityReason && <div role="alert" style={{ color: "#fca5a5", fontSize: 9, marginTop: 4 }}>{videoCompatibilityReason}</div>}
+        <CanvasGenerationControls
+          media="video"
+          model={model}
+          ratio={ratio}
+          resolution={effectiveResolution}
+          duration={duration || 5}
+          generateAudio={generateAudio}
+          operation={videoOperation}
+          referenceSummary={`${referenceCounts.image} 图${referenceCounts.video ? ` · ${referenceCounts.video} 视频` : ""}${referenceCounts.audio ? ` · ${referenceCounts.audio} 音频` : ""}`}
+          error={videoCompatibilityReason}
+          accent="#a78bfa"
+          disabledModelIds={arkCompatibility.compatible ? undefined : new Set(["ark"])}
+          onChange={patchNode}
+        />
         <span>🎥 视频节点</span>
         <button
           disabled={isGen || !savedPrompt}

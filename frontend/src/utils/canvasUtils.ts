@@ -122,7 +122,7 @@ export function displayPromptDocument<T extends InputImage>(document: PromptDocu
   return text;
 }
 
-export type NodeKind = "storyboard" | "asset" | "video" | "text" | "exportImage";
+export type NodeKind = "storyboard" | "asset" | "video" | "text" | "exportImage" | "runninghubWorkflow";
 
 export const IMG_REF_TOKEN = "__img_ref__";
 
@@ -172,6 +172,7 @@ export function roleForNode(node: Node): string {
   if (node.type === "storyboardNode") return ROLE_CN.storyboard;
   if (node.type === "exportImageNode") return ROLE_CN.export;
   if (node.type === "videoNode") return ROLE_CN.video;
+  if (node.type === "runninghubWorkflowNode") return "工作流产物";
   return ROLE_CN.other;
 }
 
@@ -183,6 +184,7 @@ export function extractNodeImage(node: Node | undefined): string | null {
   if (node.type === "storyboardNode") return d?.imageUrl || null;
   if (node.type === "assetNode") return d?.kind === "sound" ? null : d?.imageUrl || null;
   if (node.type === "exportImageNode") return d?.imageUrl || null;
+  if (node.type === "runninghubWorkflowNode" && d?.primaryMediaType === "image") return d?.primaryUrl || null;
   // video / textAnnotation → 不作为图片参考
   return null;
 }
@@ -291,6 +293,17 @@ export function collectInputMedia(
       });
       continue;
     }
+    if (n.type === "runninghubWorkflowNode" && d?.primaryUrl && ["image", "audio", "video"].includes(String(d?.primaryMediaType))) {
+      results.push({
+        nodeId: n.id,
+        url: String(d.primaryUrl),
+        name,
+        role: roleForNode(n),
+        mediaType: d.primaryMediaType as InputMedia["mediaType"],
+        mediaUsage: "generation_output",
+      });
+      continue;
+    }
     const imageUrl = extractNodeImage(n);
     if (imageUrl) {
       results.push({
@@ -328,6 +341,10 @@ export function getAvailableMedia(
     }
     if (node.type === "videoNode" && data?.videoUrl) {
       canvasMedia.push({ nodeId: node.id, url: String(data.videoUrl), name, role: roleForNode(node), mediaType: "video", mediaUsage: "generation_output" });
+      continue;
+    }
+    if (node.type === "runninghubWorkflowNode" && data?.primaryUrl && ["image", "audio", "video"].includes(String(data?.primaryMediaType))) {
+      canvasMedia.push({ nodeId: node.id, url: String(data.primaryUrl), name, role: roleForNode(node), mediaType: data.primaryMediaType, mediaUsage: "generation_output" });
       continue;
     }
     const url = extractNodeImage(node);
@@ -737,8 +754,10 @@ export function createNode(
       ? "img"
       : kind === "video"
         ? "vid"
-        : kind === "text"
-          ? "note"
+      : kind === "text"
+        ? "note"
+        : kind === "runninghubWorkflow"
+          ? "workflow"
           : kind === "exportImage"
             ? "result"
             : "shot";
@@ -830,6 +849,30 @@ export function createNode(
           status: "none",
         },
       };
+    case "runninghubWorkflow":
+      return {
+        id,
+        type: "runninghubWorkflowNode",
+        position,
+        draggable: true,
+        data: {
+          name: "RunningHub 工作流",
+          workflowMode: "workflow",
+          resourceId: "",
+          accessPassword: "",
+          prompt: "",
+          parameters: [{
+            id: `param-${suffix}`,
+            nodeId: "",
+            fieldName: "text",
+            valueSource: "prompt",
+            valueType: "string",
+            value: "",
+          }],
+          outputs: [],
+          status: "none",
+        },
+      };
   }
 }
 
@@ -839,11 +882,12 @@ export function createNode(
 
 /** 每种源节点类型拖线到空白时可以创建的目标节点种类。 */
 export const CONNECTABLE_KINDS: Record<string, NodeKind[]> = {
-  storyboardNode: ["storyboard", "video", "text", "asset"],
-  assetNode: ["storyboard", "video"],
-  exportImageNode: ["storyboard", "video"],
-  videoNode: ["storyboard", "video", "text"],
-  textAnnotationNode: ["video"],
+  storyboardNode: ["storyboard", "video", "text", "asset", "runninghubWorkflow"],
+  assetNode: ["storyboard", "video", "runninghubWorkflow"],
+  exportImageNode: ["storyboard", "video", "runninghubWorkflow"],
+  videoNode: ["storyboard", "video", "text", "runninghubWorkflow"],
+  textAnnotationNode: ["video", "runninghubWorkflow"],
+  runninghubWorkflowNode: ["storyboard", "video", "text", "runninghubWorkflow"],
 };
 
 const CONNECT_MENU_META: Record<NodeKind, { label: string; icon: string; desc: string }> = {
@@ -852,6 +896,7 @@ const CONNECT_MENU_META: Record<NodeKind, { label: string; icon: string; desc: s
   video:        { label: "🎥 视频节点", icon: "vid", desc: "视频片段占位" },
   text:         { label: "📝 文字批注", icon: "text", desc: "笔记 / 对白 / 协作标注" },
   exportImage:  { label: "📸 生成结果", icon: "result", desc: "展示 AI 生成结果" },
+  runninghubWorkflow: { label: "⚙️ RH 工作流", icon: "api", desc: "运行 ComfyUI / AI 应用" },
 };
 
 export function getConnectMenuMeta(kind: NodeKind) {
@@ -862,23 +907,27 @@ export function canConnectNodes(sourceNode: Node | undefined, targetNode: Node |
   if (!sourceNode || !targetNode || sourceNode.id === targetNode.id) return false;
   const sourceData = sourceNode.data as Record<string, any>;
   if (sourceNode.type === "assetNode" && sourceData?.kind === "sound") {
-    return targetNode.type === "videoNode";
+    return targetNode.type === "videoNode" || targetNode.type === "runninghubWorkflowNode";
   }
   if (sourceNode.type === "assetNode") {
-    return targetNode.type === "storyboardNode" || targetNode.type === "videoNode";
+    return targetNode.type === "storyboardNode" || targetNode.type === "videoNode" || targetNode.type === "runninghubWorkflowNode";
   }
   if (sourceNode.type === "storyboardNode") {
     // 顺序/确认线可以连接后续构图、视频或批注；只有资产线才作为生成参考读取。
     return targetNode.type === "storyboardNode"
       || targetNode.type === "videoNode"
-      || targetNode.type === "textAnnotationNode";
+      || targetNode.type === "textAnnotationNode"
+      || targetNode.type === "runninghubWorkflowNode";
   }
   if (sourceNode.type === "exportImageNode") {
     return targetNode.type === "storyboardNode" || targetNode.type === "videoNode";
   }
   if (targetNode.type === "exportImageNode") return true;
   if (sourceNode.type === "textAnnotationNode") {
-    return targetNode.type === "storyboardNode" || targetNode.type === "videoNode";
+    return targetNode.type === "storyboardNode" || targetNode.type === "videoNode" || targetNode.type === "runninghubWorkflowNode";
+  }
+  if (sourceNode.type === "runninghubWorkflowNode") {
+    return targetNode.type === "storyboardNode" || targetNode.type === "videoNode" || targetNode.type === "textAnnotationNode" || targetNode.type === "runninghubWorkflowNode";
   }
   if (sourceNode.type === "videoNode") return targetNode.type !== "assetNode";
   return false;
@@ -891,6 +940,8 @@ export function inferEdgeType(sourceNode: Node, targetNode: Node): string {
 
   if (s === "assetNode" && t === "storyboardNode") return "assetEdge";
   if (s === "exportImageNode" && t === "storyboardNode") return "assetEdge";
+  if (s === "assetNode" && t === "runninghubWorkflowNode") return "assetEdge";
+  if (t === "runninghubWorkflowNode" || s === "runninghubWorkflowNode") return "workflowEdge";
   if (t === "exportImageNode") return "assetEdge"; // source → result
   if (s === "storyboardNode" && t === "videoNode") return "workflowEdge";
   // 默认 segment→segment

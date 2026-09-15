@@ -923,6 +923,112 @@ class RunningHubCNVideoClient:
         return usage if isinstance(usage, dict) else {}
 
 
+class RunningHubWorkflowClient:
+    """RunningHub 国内站 ComfyUI 工作流 / AI 应用客户端。
+
+    无限画布工作流节点复用国内站凭证，但与标准视频模型端点保持独立，
+    这样动态 ``nodeInfoList`` 不会污染现有图片或视频参数转换逻辑。
+    """
+
+    @property
+    def is_configured(self) -> bool:
+        hostname = (urlparse(self.base_url).hostname or "").lower()
+        return bool(self.api_key) and (hostname == "runninghub.cn" or hostname.endswith(".runninghub.cn"))
+
+    @property
+    def api_key(self) -> str:
+        return getattr(settings, "runninghub_cn_video_api_key", "")
+
+    @property
+    def base_url(self) -> str:
+        return (getattr(settings, "runninghub_cn_video_api_base", "") or "https://www.runninghub.cn").rstrip("/")
+
+    def _headers(self, *, json_content: bool = True) -> dict[str, str]:
+        headers = {"Authorization": f"Bearer {self.api_key}"}
+        if json_content:
+            headers["Content-Type"] = "application/json"
+        return headers
+
+    async def upload_bytes(self, raw: bytes, filename: str, mime: str) -> dict[str, Any]:
+        if not self.is_configured:
+            raise RuntimeError("RunningHub 国内站 API Key 未配置")
+        async with httpx.AsyncClient(timeout=httpx.Timeout(connect=15, read=120, write=120, pool=15)) as client:
+            response = await _guard_network(
+                "上传工作流素材到 RunningHub 国内站",
+                client.post(
+                    f"{self.base_url}/openapi/v2/media/upload/binary",
+                    headers=self._headers(json_content=False),
+                    files={"file": (filename, raw, mime)},
+                ),
+            )
+        if response.status_code >= 400:
+            raise RuntimeError(f"RunningHub 工作流素材上传返回 {response.status_code}: {response.text[:500]}")
+        data = response.json()
+        payload = data.get("data") if isinstance(data.get("data"), dict) else {}
+        file_name = payload.get("fileName") or payload.get("file_name")
+        if not file_name:
+            raise RuntimeError(f"RunningHub 工作流素材上传响应缺少 fileName: {json.dumps(data, ensure_ascii=False)[:500]}")
+        return {"file_name": str(file_name), "download_url": str(payload.get("download_url") or ""), "raw": data}
+
+    async def create_task(
+        self,
+        *,
+        mode: str,
+        resource_id: str,
+        node_info_list: list[dict[str, Any]],
+        access_password: str = "",
+    ) -> dict[str, Any]:
+        if not self.is_configured:
+            raise RuntimeError("RunningHub 国内站 API Key 未配置")
+        if mode not in {"workflow", "ai_app"}:
+            raise ValueError("RunningHub 任务类型必须是 workflow 或 ai_app")
+        payload: dict[str, Any] = {
+            "apiKey": self.api_key,
+            "nodeInfoList": node_info_list,
+            "workflowId" if mode == "workflow" else "webappId": resource_id,
+        }
+        if access_password and mode == "workflow":
+            payload["accessPassword"] = access_password
+        endpoint = "/task/openapi/create" if mode == "workflow" else "/task/openapi/ai-app/run"
+        async with _video_submit_gate():
+            async with httpx.AsyncClient(timeout=httpx.Timeout(120.0, connect=15.0)) as client:
+                response = await _guard_network(
+                    "提交 RunningHub 工作流任务",
+                    client.post(f"{self.base_url}{endpoint}", headers=self._headers(), json=payload),
+                )
+        if response.status_code >= 400:
+            raise RuntimeError(f"RunningHub 工作流创建任务返回 {response.status_code}: {response.text[:500]}")
+        data = response.json()
+        nested = data.get("data") if isinstance(data.get("data"), dict) else {}
+        task_id = data.get("taskId") or nested.get("taskId")
+        if not task_id:
+            raise RuntimeError(f"RunningHub 工作流未返回 taskId: {json.dumps(data, ensure_ascii=False)[:500]}")
+        return {"task_id": str(task_id), "raw": data}
+
+    async def get_task(self, task_id: str) -> dict[str, Any]:
+        async with httpx.AsyncClient(timeout=httpx.Timeout(30.0, connect=10.0)) as client:
+            response = await _guard_network(
+                "查询 RunningHub 工作流任务",
+                client.post(
+                    f"{self.base_url}/openapi/v2/query",
+                    headers=self._headers(),
+                    json={"taskId": task_id},
+                ),
+            )
+        if response.status_code >= 400:
+            raise RuntimeError(f"RunningHub 工作流查询返回 {response.status_code}: {response.text[:500]}")
+        return response.json()
+
+    @staticmethod
+    def task_status(data: dict[str, Any]) -> str:
+        return str(data.get("status") or (data.get("data") or {}).get("status") or "").lower()
+
+    @staticmethod
+    def extract_results(data: dict[str, Any]) -> list[dict[str, Any]]:
+        values = data.get("results") or (data.get("data") or {}).get("results") or []
+        return [item for item in values if isinstance(item, dict) and str(item.get("url") or "")]
+
+
 class ArkVideoClient:
     """火山方舟 Seedance 视频生成客户端。
 
@@ -1057,3 +1163,4 @@ image_gen_client = ImageGenClient()
 voice_design_client = MiniMaxVoiceDesignClient()
 ark_video_client = ArkVideoClient()
 runninghub_cn_video_client = RunningHubCNVideoClient()
+runninghub_workflow_client = RunningHubWorkflowClient()

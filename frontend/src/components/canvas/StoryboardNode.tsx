@@ -1,11 +1,13 @@
 import { memo, useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { Handle, Position, useReactFlow, type NodeProps } from "@xyflow/react";
 import { Button, Modal, Space, Tag, Tooltip } from "antd";
-import { PictureOutlined, CaretDownOutlined, CaretRightOutlined, DownloadOutlined, EditOutlined, FullscreenOutlined, HistoryOutlined, StarFilled } from "@ant-design/icons";
+import { PictureOutlined, CaretDownOutlined, CaretRightOutlined, EditOutlined, HistoryOutlined, StarFilled } from "@ant-design/icons";
 import { appendPromptReference, collectInputImages, displayPromptDocument, getAvailableMedia, normalizePromptDocument, removePromptReference, type InputImage, type InputMedia, type PromptDocument } from "../../utils/canvasUtils";
 import { canvasPreviewUrl } from "../../api/utils";
 import { startQuickConnectGesture } from "../../utils/quickConnectGesture";
 import { CANVAS_MODEL_CAPABILITIES, evaluateGenerationSpec } from "../../utils/canvasGenerationSpec";
+import CanvasGenerationControls from "./CanvasGenerationControls";
+import CanvasMediaToolbar from "./CanvasMediaToolbar";
 
 interface StoryboardNodeData {
   segmentId: string;
@@ -199,17 +201,6 @@ function StoryboardNode({ data, selected, id }: NodeProps) {
       ta.setSelectionRange(start + token.length + 1, start + token.length + 1);
     });
   }, []);
-
-  const downloadCurrentImage = useCallback((event: React.MouseEvent) => {
-    event.stopPropagation();
-    if (!imageUrl) return;
-    const link = document.createElement("a");
-    link.href = imageUrl;
-    link.download = `${segmentId || "构图"}.png`;
-    document.body.appendChild(link);
-    link.click();
-    link.remove();
-  }, [imageUrl, segmentId]);
 
   const isReady = !!imageUrl;
   const compact = canvasDetail !== "full";
@@ -551,10 +542,7 @@ function StoryboardNode({ data, selected, id }: NodeProps) {
         )}
 
         {imageUrl && (
-          <div className="canvas-media-actions">
-            <Tooltip title="放大查看"><button aria-label="放大查看图片" onClick={(event) => { event.stopPropagation(); onImageClick?.(imageUrl, displayName); }}><FullscreenOutlined /></button></Tooltip>
-            <Tooltip title="下载当前版本"><button aria-label="下载当前图片版本" onClick={downloadCurrentImage}><DownloadOutlined /></button></Tooltip>
-          </div>
+          <CanvasMediaToolbar nodeId={id} sourceUrl={imageUrl} label={displayName} kind="image" allowReplace onPreview={() => onImageClick?.(imageUrl, displayName)} />
         )}
       </div>
 
@@ -808,16 +796,16 @@ function StoryboardNode({ data, selected, id }: NodeProps) {
       {/* ── Action bar ── */}
       {selected && !compact && onRender && (
         <div style={{ position: "relative", zIndex: 1, padding: "6px 10px" }}>
-          <div className="nodrag nowheel" style={{ display: "grid", gridTemplateColumns: "1fr 78px", gap: 6, marginBottom: 6 }}>
-            <select aria-label="图片生成模型" value={model} onChange={(event) => patchNode({ model: event.target.value })} style={{ minWidth: 0, background: "#111821", color: "#aeb8c6", border: "1px solid #303947", borderRadius: 6, padding: "4px 6px", fontSize: 10 }}>
-              <option value="default">默认图片模型</option><option value="runninghub">RunningHub</option><option value="openai" disabled={!openAiCompatibility.compatible} title={openAiCompatibility.reasons[0]}>OpenAI Image</option>
-            </select>
-            <select aria-label="图片生成比例" value={ratio} onChange={(event) => patchNode({ ratio: event.target.value })} style={{ background: "#111821", color: "#aeb8c6", border: "1px solid #303947", borderRadius: 6, padding: "4px 6px", fontSize: 10 }}>
-              <option>16:9</option><option>9:16</option><option>1:1</option><option>4:3</option>
-            </select>
-          </div>
-          {connectedImages.length > 0 && <div style={{ color: "#708098", fontSize: 9, marginBottom: 5 }}>{connectedImages.length} 图 · {connectedImages.length ? "参考生图" : "文生图"}</div>}
-          {imageCompatibilityReason && <div role="alert" style={{ color: "#fca5a5", fontSize: 9, marginBottom: 5 }}>{imageCompatibilityReason}</div>}
+          <CanvasGenerationControls
+            media="image"
+            model={model}
+            ratio={ratio}
+            operation={connectedImages.length ? "image_to_image" : "text_to_image"}
+            referenceSummary={connectedImages.length ? `${connectedImages.length} 张参考图` : "仅提示词"}
+            error={imageCompatibilityReason}
+            disabledModelIds={openAiCompatibility.compatible ? undefined : new Set(["openai"])}
+            onChange={patchNode}
+          />
           <Button
             block
             size="small"

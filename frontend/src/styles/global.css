@@ -1966,6 +1966,42 @@ html, body, #root {
   backdrop-filter: blur(8px);
 }
 
+.asset-node-card:hover .canvas-media-actions,
+.asset-node-card:focus-within .canvas-media-actions,
+.storyboard-node-card:focus-within .canvas-media-actions,
+.video-node-card:focus-within .canvas-media-actions { opacity: 1; transform: translateY(0); }
+
+/* Shared, data-driven controls for rich canvas generation nodes. */
+.canvas-generation-controls { width: 100%; display: grid; gap: 6px; margin-bottom: 7px; }
+.canvas-control-field { display: grid; gap: 3px; color: #64748b; font-size: 9px; }
+.canvas-control-model select { border-color: color-mix(in srgb, var(--canvas-node-accent) 38%, #303947) !important; }
+.canvas-control-grid { display: grid; gap: 6px; }
+.canvas-control-grid-image { grid-template-columns: 1fr; }
+.canvas-control-grid-video { grid-template-columns: repeat(3, minmax(0, 1fr)); }
+.canvas-audio-toggle { display: flex; align-items: center; gap: 5px; color: #94a3b8; font-size: 10px; cursor: pointer; }
+.canvas-audio-toggle input { accent-color: var(--canvas-node-accent); }
+.canvas-advanced-toggle { justify-self: start; padding: 0; border: 0; background: transparent; color: #7b8798; font-size: 9px; cursor: pointer; }
+.canvas-model-details { padding: 7px 8px; border: 1px solid color-mix(in srgb, var(--canvas-node-accent) 24%, transparent); border-radius: 6px; background: rgba(3,7,18,.42); color: #8f9bad; font-size: 9px; line-height: 1.45; }
+.canvas-model-details > div { display: flex; justify-content: space-between; gap: 8px; color: #cbd5e1; }
+.canvas-model-details p { margin: 4px 0; }
+.canvas-model-details small { color: #68768a; }
+.canvas-control-summary { color: #718096; font-size: 9px; }
+.canvas-control-error, .canvas-image-editor-error { color: #fca5a5; font-size: 10px; }
+.canvas-media-actions-rich { gap: 3px; }
+.canvas-media-actions-rich button:disabled { opacity: .5; cursor: wait; }
+
+.canvas-image-editor { display: grid; gap: 14px; }
+.canvas-image-editor-preview { min-height: 300px; max-height: 58vh; display: grid; place-items: center; overflow: hidden; border: 1px solid #263244; border-radius: 9px; background: repeating-conic-gradient(#111827 0 25%, #0b1220 0 50%) 50% / 18px 18px; }
+.canvas-image-editor-preview img { max-width: 100%; max-height: 58vh; object-fit: cover; transition: transform 160ms ease, aspect-ratio 160ms ease; }
+.canvas-image-editor-controls { display: grid; grid-template-columns: 150px 130px minmax(220px, 1fr); gap: 10px; }
+.canvas-image-editor-controls label { display: grid; gap: 5px; color: #64748b; font-size: 11px; }
+.canvas-image-editor-hint { margin: 0; color: #64748b; font-size: 11px; }
+
+@media (max-width: 720px) {
+  .canvas-image-editor-controls { grid-template-columns: 1fr 1fr; }
+  .canvas-image-editor-annotation { grid-column: 1 / -1; }
+}
+
 /* Canvas interaction layer — presentation only.  It intentionally sits on
    top of the existing node data/task system rather than replacing it. */
 .react-flow__node .storyboard-node-card,
@@ -2239,6 +2275,7 @@ html, body, #root {
 .canvas-mention-menu button span { color: #8ab4ff; flex: none; }
 
 .canvas-empty-prompt {
+  position: relative;
   width: 100%;
   height: 100%;
   padding: 14px;
@@ -2246,6 +2283,14 @@ html, body, #root {
   flex-direction: column;
   gap: 7px;
   background: linear-gradient(145deg, rgba(17,28,43,.94), rgba(10,15,24,.98));
+}
+.canvas-empty-prompt .canvas-mention-menu {
+  position: absolute;
+  left: 14px;
+  right: 14px;
+  bottom: 28px;
+  z-index: 30;
+  width: auto;
 }
 .canvas-empty-prompt-title { color: #b8d6ff; font-size: 11px; font-weight: 700; letter-spacing: .02em; }
 .canvas-empty-prompt textarea {

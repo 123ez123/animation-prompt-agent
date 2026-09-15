@@ -34,6 +34,7 @@ import {
   StepBackwardOutlined,
   StepForwardOutlined,
   EyeOutlined,
+  ApiOutlined,
 } from "@ant-design/icons";
 import {
   ReactFlow,
@@ -66,10 +67,13 @@ import {
   saveStoryboard,
   renderStoryboard,
   renderVideo,
+  runRunningHubWorkflow,
   previewVideoManifest,
   batchRenderStoryboard,
   getJob,
   uploadCanvasImage,
+  uploadAssetImage,
+  uploadAssetFile,
 } from "../api/client";
 import { resolveUrl } from "../api/utils";
 import ExpandableTextArea from "../components/common/ExpandableTextArea";
@@ -109,12 +113,14 @@ import AssetNode from "../components/canvas/AssetNode";
 import TextAnnotationNode from "../components/canvas/TextAnnotationNode";
 import VideoNode from "../components/canvas/VideoNode";
 import ExportImageNode from "../components/canvas/ExportImageNode";
+import RunningHubWorkflowNode from "../components/canvas/RunningHubWorkflowNode";
 import GradientEdge from "../components/canvas/GradientEdge";
 import AssetEdge from "../components/canvas/AssetEdge";
 import ImageViewer from "../components/canvas/ImageViewer";
 import { getApiErrorMessage, showApiErrorModal } from "../utils/apiErrorModal";
 import { useProjectTaskStatus } from "../hooks/useProjectTaskStatus";
 import type { QuickConnectGestureDetail } from "../utils/quickConnectGesture";
+import type { RunningHubWorkflowRunOptions } from "../api/client";
 
 // ── Types ──────────────────────────────────────────────
 
@@ -430,9 +436,30 @@ function serializeCanvasPayload(nodes: Node[], edges: Edge[], viewport?: CanvasV
             prompt: n.data?.prompt, promptDocument: n.data?.promptDocument, videoUrl: n.data?.videoUrl, videoPosterUrl: n.data?.videoPosterUrl, status: n.data?.status,
             renderJobId: n.data?.renderJobId, arkTaskId: n.data?.arkTaskId,
             generationError: n.data?.generationError, model: n.data?.model, resolution: n.data?.resolution, ratio: n.data?.ratio,
+            generateAudio: n.data?.generateAudio !== false,
             startFrameNodeId: n.data?.startFrameNodeId, videoOperation: n.data?.videoOperation,
             versions: n.data?.versions, currentVersionId: n.data?.currentVersionId,
             approvedVersionId: n.data?.approvedVersionId,
+          },
+        };
+      }
+      if (nodeType === "runninghubWorkflowNode") {
+        return {
+          id: n.id, type: nodeType, position: n.position,
+          data: {
+            name: n.data?.name,
+            workflowMode: n.data?.workflowMode,
+            resourceId: n.data?.resourceId,
+            accessPassword: n.data?.accessPassword,
+            prompt: n.data?.prompt,
+            parameters: n.data?.parameters,
+            outputs: n.data?.outputs,
+            primaryUrl: n.data?.primaryUrl,
+            primaryMediaType: n.data?.primaryMediaType,
+            status: n.data?.status,
+            renderJobId: n.data?.renderJobId,
+            runningHubTaskId: n.data?.runningHubTaskId,
+            generationError: n.data?.generationError,
           },
         };
       }
@@ -719,6 +746,14 @@ function InsertMenuPopover({
       action: () => addOne(createCanvasNode("video", canvasPos ?? { x: 200, y: 200 })),
     },
     {
+      key: "runninghub-workflow",
+      icon: <ApiOutlined style={{ color: "#22d3ee", fontSize: 14 }} />,
+      label: "⚙️ RH 工作流",
+      desc: "ComfyUI / AI 应用动态节点",
+      color: "rgba(34,211,238,0.08)",
+      action: () => addOne(createCanvasNode("runninghubWorkflow", canvasPos ?? { x: 200, y: 200 })),
+    },
+    {
       key: "text",
       icon: <FormOutlined style={{ color: "#f4a54d", fontSize: 14 }} />,
       label: "📝 文字批注",
@@ -849,7 +884,7 @@ function ConnectMenuPopover({
 
 // ── Inner canvas component (needs ReactFlowProvider context) ──
 
-const nodeTypes = { storyboardNode: StoryboardNode, assetNode: AssetNode, textAnnotationNode: TextAnnotationNode, videoNode: VideoNode, exportImageNode: ExportImageNode };
+const nodeTypes = { storyboardNode: StoryboardNode, assetNode: AssetNode, textAnnotationNode: TextAnnotationNode, videoNode: VideoNode, exportImageNode: ExportImageNode, runninghubWorkflowNode: RunningHubWorkflowNode };
 const edgeTypes = { gradient: GradientEdge, assetEdge: AssetEdge, workflowEdge: GradientEdge };
 
 const defaultEdgeOptions = {
@@ -903,6 +938,7 @@ interface InnerCanvasProps {
   renderingJobs: Set<string>;
   onRender: (segmentId: string, prompt: string, model?: string) => void;
   onGenerateVideo: (nodeId: string, prompt: string) => void;
+  onRunWorkflow: (nodeId: string, options: RunningHubWorkflowRunOptions) => void;
   onLayoutChange: (nodes: Node[], edges: Edge[], shouldSnapshot?: boolean) => void;
   // Undo/redo
   snapshotHistory: (nodes?: Node[], edges?: Edge[]) => void;
@@ -937,6 +973,7 @@ function InnerCanvas({
   renderingJobs,
   onRender,
   onGenerateVideo,
+  onRunWorkflow,
   onLayoutChange,
   snapshotHistory,
   history,
@@ -1637,6 +1674,58 @@ function InnerCanvas({
     return () => window.removeEventListener("canvas-node-data-change", handler);
   }, [updateNodeDataStable]);
 
+  useEffect(() => {
+    const handler = async (event: Event) => {
+      const detail = (event as CustomEvent<{
+        nodeId?: string;
+        assetId?: string;
+        kind?: "image" | "video" | "audio";
+        file?: File;
+        resolve?: (url: string) => void;
+        reject?: (error: unknown) => void;
+      }>).detail;
+      if (!pid || !detail?.nodeId || !(detail.file instanceof File)) return;
+      try {
+        let nextUrl = "";
+        if (detail.assetId) {
+          const response = detail.kind === "audio"
+            ? await uploadAssetFile(pid, detail.assetId, detail.file, { source: "canvas", importMethod: "manual_upload" })
+            : await uploadAssetImage(pid, detail.assetId, detail.file);
+          nextUrl = resolveUrl(String(response?.asset?.path || ""), pid);
+        } else {
+          const response = await uploadCanvasImage(pid, detail.file);
+          nextUrl = String(response?.url || "");
+        }
+        if (!nextUrl) throw new Error("上传成功，但服务端没有返回媒体地址");
+        setNodes((currentNodes) => {
+          const updated = currentNodes.map((node) => {
+            if (node.id !== detail.nodeId) return node;
+            if (node.type === "storyboardNode") {
+              const version: CanvasMediaVersion = {
+                id: `manual-${Date.now()}`,
+                kind: "image",
+                url: nextUrl,
+                provider: detail.assetId ? "asset_upload" : "canvas_editor",
+                createdAt: Math.floor(Date.now() / 1000),
+                status: "ready",
+              };
+              return { ...node, data: { ...appendCanvasVersion(node.data as Record<string, any>, version, "imageUrl"), status: "ready" } };
+            }
+            return { ...node, data: { ...(node.data as Record<string, unknown>), imageUrl: nextUrl } };
+          });
+          onLayoutChange(updated, edges);
+          debouncedSave(pid, updated, edges, saveTimerRef);
+          return updated;
+        });
+        detail.resolve?.(nextUrl);
+      } catch (error) {
+        detail.reject?.(new Error(getApiErrorMessage(error) || "媒体上传失败"));
+      }
+    };
+    window.addEventListener("canvas-media-replace-request", handler);
+    return () => window.removeEventListener("canvas-media-replace-request", handler);
+  }, [edges, onLayoutChange, pid, saveTimerRef, setNodes]);
+
   // 外部页面（提示词页/后台任务）同步到画布时，只更新变更的节点；不能通过
   // nodesVersion 重置整个 React Flow，否则拖动和图片加载时会出现整块闪烁。
   useEffect(() => {
@@ -1746,6 +1835,7 @@ function InnerCanvas({
     injectedData: Node["data"];
     onRender: typeof onRender;
     onGenerateVideo: typeof onGenerateVideo;
+    onRunWorkflow: typeof onRunWorkflow;
     onImageClick: typeof handleImageClick;
     busy: boolean;
     detail: "full" | "compact" | "minimal";
@@ -1763,6 +1853,7 @@ function InnerCanvas({
           && cached.sourceData === n.data
           && cached.onRender === onRender
           && cached.onGenerateVideo === onGenerateVideo
+          && cached.onRunWorkflow === onRunWorkflow
           && cached.onImageClick === handleImageClick
           && cached.busy === busy
           && cached.detail === nodeDetail;
@@ -1790,17 +1881,24 @@ function InnerCanvas({
               ...(n.data as Record<string, unknown>),
               onImageClick: handleImageClick,
           };
+        } else if (n.type === "runninghubWorkflowNode") {
+          if (!cacheMatches) injectedData = {
+              ...(n.data as Record<string, unknown>),
+              onRunWorkflow,
+              isGenerating: busy,
+              canvasDetail: nodeDetail,
+          };
         }
         const result = injectedData === n.data ? n : { ...n, data: injectedData };
         injectedNodeCacheRef.current.set(n.id, {
           source: n, sourceData: n.data, result, injectedData,
-          onRender, onGenerateVideo, onImageClick: handleImageClick, busy,
+          onRender, onGenerateVideo, onRunWorkflow, onImageClick: handleImageClick, busy,
           detail: nodeDetail,
         });
         return result;
       });
     },
-    [nodes, onRender, onGenerateVideo, renderingJobs, handleImageClick, nodeDetail],
+    [nodes, onRender, onGenerateVideo, onRunWorkflow, renderingJobs, handleImageClick, nodeDetail],
   );
   const edgeNodeContextKey = nodes
     .map((node) => `${node.id}:${node.type}:${node.selected ? 1 : 0}:${String((node.data as any)?.kind || "")}`)
@@ -2194,6 +2292,8 @@ function InnerCanvas({
         ? "资产节点"
         : selectedNode?.type === "exportImageNode"
           ? "结果节点"
+          : selectedNode?.type === "runninghubWorkflowNode"
+            ? "RH 工作流节点"
           : "文字节点";
   const selectedImages = useMemo(
     () => (selectedNode ? collectInputImages(selectedNode.id, nodes, edges) : []),
@@ -2384,7 +2484,7 @@ function InnerCanvas({
       </div>
 
       {/* ── Right inspector panel ── */}
-      {selectedNode && !panMode && (
+      {selectedNode && !panMode && selectedNode.type !== "runninghubWorkflowNode" && (
         <div
           className="nowheel nodrag"
           style={{
@@ -2413,9 +2513,11 @@ function InnerCanvas({
                     ? "资产节点"
                     : selectedNode.type === "videoNode"
                       ? "视频节点"
-                      : selectedNode.type === "textAnnotationNode"
-                        ? "文字批注"
-                        : "生成结果"}
+                    : selectedNode.type === "textAnnotationNode"
+                      ? "文字批注"
+                      : selectedNode.type === "runninghubWorkflowNode"
+                        ? "RunningHub 工作流"
+                      : "生成结果"}
               </div>
               <div style={{ color: "#546072", fontSize: 10, marginTop: 2, wordBreak: "break-all" }}>
                 {selectedNode.id}
@@ -2725,6 +2827,23 @@ function InnerCanvas({
             onMouseLeave={(e) => (e.currentTarget.style.background = "rgba(167,139,250,0.08)")}
           >
             <VideoCameraOutlined />
+          </button>
+        </Tooltip>
+
+        <Tooltip title="添加 RunningHub 工作流节点" placement="right">
+          <button
+            aria-label="添加 RunningHub 工作流节点"
+            onClick={() => addNodeAtViewportCenter("runninghubWorkflow")}
+            style={{
+              width: 36, height: 36, borderRadius: 8, border: "none",
+              background: "rgba(34,211,238,0.08)", color: "#22d3ee",
+              cursor: "pointer", display: "flex", alignItems: "center",
+              justifyContent: "center", fontSize: 16, transition: "all 0.15s",
+            }}
+            onMouseEnter={(e) => (e.currentTarget.style.background = "rgba(34,211,238,0.18)")}
+            onMouseLeave={(e) => (e.currentTarget.style.background = "rgba(34,211,238,0.08)")}
+          >
+            <ApiOutlined />
           </button>
         </Tooltip>
 
@@ -3489,7 +3608,7 @@ export default function StoryboardCanvasPage() {
   const [batchVideoRendering, setBatchVideoRendering] = useState(false);
   const [batchVideoTotal, setBatchVideoTotal] = useState(0);
   const [batchVideoDone, setBatchVideoDone] = useState(0);
-  const mediaTaskStatus = useProjectTaskStatus(pid, ["render_storyboard", "render_video"]);
+  const mediaTaskStatus = useProjectTaskStatus(pid, ["render_storyboard", "render_video", "runninghub_workflow"]);
   const storyboardJobs = useMemo(
     () => mediaTaskStatus.jobs.filter((job) => job.kind === "render_storyboard"),
     [mediaTaskStatus.jobs],
@@ -3743,6 +3862,30 @@ export default function StoryboardCanvasPage() {
                 startFrameNodeId: n.data?.startFrameNodeId,
                 videoOperation: n.data?.videoOperation,
                 generationError: n.data?.generationError,
+                generateAudio: n.data?.generateAudio !== false,
+              },
+            };
+          }
+          if (nodeType === "runninghubWorkflowNode") {
+            return {
+              id: n.id,
+              type: "runninghubWorkflowNode",
+              position: n.position || { x: 0, y: 0 },
+              draggable: true,
+              data: {
+                name: n.data?.name || "RunningHub 工作流",
+                workflowMode: n.data?.workflowMode === "ai_app" ? "ai_app" : "workflow",
+                resourceId: n.data?.resourceId || "",
+                accessPassword: n.data?.accessPassword || "",
+                prompt: n.data?.prompt || "",
+                parameters: Array.isArray(n.data?.parameters) ? n.data.parameters : [],
+                outputs: Array.isArray(n.data?.outputs) ? n.data.outputs : [],
+                primaryUrl: n.data?.primaryUrl || "",
+                primaryMediaType: n.data?.primaryMediaType || "file",
+                status: n.data?.status || "none",
+                renderJobId: n.data?.renderJobId || null,
+                runningHubTaskId: n.data?.runningHubTaskId || "",
+                generationError: n.data?.generationError || "",
               },
             };
           }
@@ -3995,6 +4138,9 @@ export default function StoryboardCanvasPage() {
         if (node.type === "videoNode") {
           return { ...node, data: { ...node.data, isGenerating: true, status: "generating" } };
         }
+        if (node.type === "runninghubWorkflowNode") {
+          return { ...node, data: { ...node.data, isGenerating: true, status: "generating" } };
+        }
         return node;
       });
       // Older saved loose-mode edges did not persist their handle IDs. React
@@ -4013,13 +4159,16 @@ export default function StoryboardCanvasPage() {
       setNodesVersion((v) => v + 1); // sync InnerCanvas on initial load
 
       // ── Resume any in-progress render jobs ──
-      const activeJobs: Array<{ nodeId: string; jobId: string; kind: "storyboard" | "video" }> = [];
+      const activeJobs: Array<{ nodeId: string; jobId: string; kind: "storyboard" | "video" | "workflow" }> = [];
       for (const n of nodesToSet) {
         if (n.type === "storyboardNode" && (n.data as any)?.renderJobId) {
           activeJobs.push({ nodeId: n.id, jobId: (n.data as any).renderJobId, kind: "storyboard" });
         }
         if (n.type === "videoNode" && (n.data as any)?.renderJobId) {
           activeJobs.push({ nodeId: n.id, jobId: (n.data as any).renderJobId, kind: "video" });
+        }
+        if (n.type === "runninghubWorkflowNode" && (n.data as any)?.renderJobId) {
+          activeJobs.push({ nodeId: n.id, jobId: (n.data as any).renderJobId, kind: "workflow" });
         }
       }
       if (activeJobs.length > 0) {
@@ -4110,6 +4259,17 @@ export default function StoryboardCanvasPage() {
               versions: remoteData.versions,
               currentVersionId: remoteData.currentVersionId,
               approvedVersionId: remoteData.approvedVersionId,
+              isGenerating: false,
+            };
+          } else if (node.type === "runninghubWorkflowNode" && mediaMayApply && remoteData.primaryUrl && remoteData.primaryUrl !== node.data?.primaryUrl) {
+            patch = {
+              ...(patch || {}),
+              primaryUrl: remoteData.primaryUrl,
+              primaryMediaType: remoteData.primaryMediaType || "file",
+              outputs: remoteData.outputs || [],
+              status: remoteData.status || "ready",
+              renderJobId: remoteData.renderJobId || null,
+              runningHubTaskId: remoteData.runningHubTaskId || "",
               isGenerating: false,
             };
           }
@@ -4382,6 +4542,7 @@ export default function StoryboardCanvasPage() {
         : videoCounts.image === 1 ? "image_to_video" : "text_to_video";
       const selectedVideoModel = String((sourceNode?.data as any)?.model || "") || undefined;
       const selectedVideoResolution = String((sourceNode?.data as any)?.resolution || "480p");
+      const generateAudio = (sourceNode?.data as any)?.generateAudio !== false;
       const videoCompatibility = evaluateGenerationSpec({
         modelId: selectedVideoModel === "default" ? undefined : selectedVideoModel,
         input: { text: finalPrompt, images: videoCounts.image, videos: videoCounts.video, audios: videoCounts.audio },
@@ -4466,6 +4627,7 @@ export default function StoryboardCanvasPage() {
             ratio: String((sourceNode?.data as any)?.ratio || "16:9"),
             segment_id: segmentId,
             active_asset_ids: promptDocument?.references.map((reference) => reference.assetId).filter((value): value is string => Boolean(value)),
+            generate_audio: generateAudio,
           },
         );
         const jobId: string = res.job_id;
@@ -4571,6 +4733,134 @@ export default function StoryboardCanvasPage() {
     },
     [pid, saveTimerRef, startCanvasJobPoll],
   );
+
+  const handleRunWorkflow = useCallback(async (nodeId: string, options: RunningHubWorkflowRunOptions) => {
+    if (!pid) return;
+    if (!options.resourceId.trim()) {
+      message.warning(options.mode === "workflow" ? "请填写 Workflow ID" : "请填写 WebApp ID");
+      return;
+    }
+    const invalidParameter = options.parameters.find((item) => !item.nodeId.trim() || !item.fieldName.trim());
+    if (invalidParameter) {
+      message.warning("每个工作流参数都需要填写 Node ID 和 Field Name");
+      return;
+    }
+    const missingBinding = options.parameters.find(
+      (item) => (item.valueSource === "upstream_file" || item.valueSource === "upstream_url") && !item.inputNodeId,
+    );
+    if (missingBinding) {
+      message.warning(`参数 ${missingBinding.nodeId}.${missingBinding.fieldName} 尚未选择上游素材`);
+      return;
+    }
+    const confirmed = await new Promise<boolean>((resolve) => {
+      Modal.confirm({
+        title: "确认运行 RunningHub 工作流",
+        content: (
+          <div style={{ lineHeight: 1.7 }}>
+            <div>{options.mode === "workflow" ? "Workflow ID" : "WebApp ID"}：{options.resourceId}</div>
+            <div>动态参数：{options.parameters.length} 项，上游素材：{options.referenceMedia?.length || 0} 个</div>
+            <div style={{ marginTop: 8, color: "#d8a36f" }}>提交后会消耗 RunningHub 算力/额度。</div>
+          </div>
+        ),
+        okText: "确认运行",
+        cancelText: "返回检查",
+        onOk: () => resolve(true),
+        onCancel: () => resolve(false),
+      });
+    });
+    if (!confirmed) return;
+
+    const currentEdges = canvasEdgesRef.current;
+    setRenderingJobs((previous) => new Set(previous).add(nodeId));
+    setCanvasNodes((current) => current.map((node: any) =>
+      node.id === nodeId ? { ...node, data: { ...node.data, status: "generating", generationError: "" } } : node,
+    ));
+    try {
+      const response = await runRunningHubWorkflow(pid, nodeId, options);
+      const jobId: string = response.job_id;
+      setCanvasNodes((current) => {
+        const updated = current.map((node: any) =>
+          node.id === nodeId ? { ...node, data: { ...node.data, renderJobId: jobId } } : node,
+        );
+        saveCanvasNow(pid, updated, currentEdges, saveTimerRef).catch(() => {
+          message.warning("工作流已提交，但进度保存失败；请不要立刻关闭页面");
+        });
+        return updated;
+      });
+      window.dispatchEvent(new CustomEvent("storyboard-external-node-patch", {
+        detail: { nodeId, patch: { renderJobId: jobId, status: "generating" } },
+      }));
+
+      void startCanvasJobPoll(jobId, async () => {
+        try {
+          const job = await getJob(jobId);
+          if (!isJobTerminal(job.status)) return false;
+          setRenderingJobs((previous) => {
+            const next = new Set(previous);
+            next.delete(nodeId);
+            return next;
+          });
+          if (job.status === "success") {
+            const result = typeof job.result === "string" ? JSON.parse(job.result || "{}") : (job.result || {});
+            const outputs = Array.isArray(result.outputs) ? result.outputs : [];
+            const primary = outputs[0] || {};
+            setCanvasNodes((current) => {
+              const updated = current.map((node: any) =>
+                node.id === nodeId && (!node.data?.renderJobId || node.data.renderJobId === jobId)
+                  ? { ...node, data: { ...node.data, status: "ready", renderJobId: null, outputs, primaryUrl: primary.url || "", primaryMediaType: primary.mediaType || "file", runningHubTaskId: result.runninghub_task_id || "" } }
+                  : node,
+              );
+              debouncedSave(pid, updated, currentEdges, saveTimerRef);
+              return updated;
+            });
+            window.dispatchEvent(new CustomEvent("storyboard-external-node-patch", {
+              detail: {
+                nodeId,
+                patch: {
+                  status: "ready",
+                  renderJobId: null,
+                  outputs,
+                  primaryUrl: primary.url || "",
+                  primaryMediaType: primary.mediaType || "file",
+                  runningHubTaskId: result.runninghub_task_id || "",
+                  generationError: "",
+                },
+              },
+            }));
+            message.success(`RunningHub 工作流已完成，返回 ${outputs.length} 个产物`);
+          } else {
+            const errorText = jobStoppedMessage(job.status, job.error, "RunningHub 工作流失败");
+            setCanvasNodes((current) => current.map((node: any) =>
+              node.id === nodeId && (!node.data?.renderJobId || node.data.renderJobId === jobId)
+                ? { ...node, data: { ...node.data, status: "failed", renderJobId: null, generationError: errorText } }
+                : node,
+            ));
+            window.dispatchEvent(new CustomEvent("storyboard-external-node-patch", {
+              detail: { nodeId, patch: { status: "failed", renderJobId: null, generationError: errorText } },
+            }));
+            message.error(errorText);
+          }
+          return true;
+        } catch {
+          return false;
+        }
+      });
+    } catch (error: any) {
+      const errorText = getApiErrorMessage(error) || "RunningHub 工作流提交失败";
+      setRenderingJobs((previous) => {
+        const next = new Set(previous);
+        next.delete(nodeId);
+        return next;
+      });
+      setCanvasNodes((current) => current.map((node: any) =>
+        node.id === nodeId ? { ...node, data: { ...node.data, status: "failed", renderJobId: null, generationError: errorText } } : node,
+      ));
+      window.dispatchEvent(new CustomEvent("storyboard-external-node-patch", {
+        detail: { nodeId, patch: { status: "failed", renderJobId: null, generationError: errorText } },
+      }));
+      message.error(errorText);
+    }
+  }, [pid, saveTimerRef, startCanvasJobPoll]);
 
   // ── Batch render handler ──────────────────────────
 
@@ -4831,7 +5121,14 @@ export default function StoryboardCanvasPage() {
               media_type: mediaItem.mediaType,
               asset_id: mediaItem.assetId,
             })),
-            { model: selectedModel, duration, resolution: selectedResolution, ratio, segment_id: segmentId },
+            {
+              model: selectedModel,
+              duration,
+              resolution: selectedResolution,
+              ratio,
+              segment_id: segmentId,
+              generate_audio: item.data.generateAudio !== false,
+            },
           );
           return { nodeId: item.node.id, jobId: String(res.job_id), finalPrompt, userPrompt: item.prompt, model: selectedModel, resolution: selectedResolution };
         }),
@@ -5070,6 +5367,7 @@ export default function StoryboardCanvasPage() {
                 renderingJobs={renderingJobs}
                 onRender={handleRender}
                 onGenerateVideo={handleGenerateVideo}
+                onRunWorkflow={handleRunWorkflow}
                 onLayoutChange={handleLayoutChange}
                 snapshotHistory={snapshotHistory}
                 history={history}

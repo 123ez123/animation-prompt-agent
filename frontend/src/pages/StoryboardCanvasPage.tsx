@@ -542,6 +542,19 @@ function primeCanvasSaveVersion(pid: string, version: number) {
   canvasSaveStates.set(pid, { version, conflicted: false, tail: Promise.resolve() });
 }
 
+function adoptCanvasSaveVersion(pid: string, version: number) {
+  if (!Number.isFinite(version) || version < 0) return;
+  const state = canvasSaveStates.get(pid);
+  if (!state) {
+    primeCanvasSaveVersion(pid, version);
+    return;
+  }
+  // Background renderers also update the storyboard document. Once their
+  // fresh payload has been read and merged, future local saves must continue
+  // from that newer server version instead of producing a false conflict.
+  state.version = Math.max(state.version, version);
+}
+
 function isCanvasSaveConflict(error: unknown) {
   const detail = String((error as any)?.response?.data?.detail || "");
   return Number((error as any)?.response?.status || 0) === 409
@@ -4219,6 +4232,7 @@ export default function StoryboardCanvasPage() {
       try {
         const remote = await getStoryboard(pid);
         if (disposed || !remote.nodes?.length) return;
+        adoptCanvasSaveVersion(pid, Number(remote._version || 0));
         const remoteById = new Map<string, any>(remote.nodes.map((node: any) => [node.id, node]));
         const currentNodes = canvasNodesRef.current;
         let changed = false;
@@ -4389,6 +4403,11 @@ export default function StoryboardCanvasPage() {
           return;
         }
 
+        // Persist model/tool/ratio edits before the backend atomically claims
+        // the node for a paid task. Otherwise its renderJobId write advances
+        // the document version first and the pending debounced edit is rejected.
+        await saveCanvasNow(pid, currentNodes, currentEdges, saveTimerRef);
+
         // Do not show "generating" until all local validation has passed.
         // A rejected reference/model configuration has no backend job to poll.
         setRenderingJobs((prev) => new Set(prev).add(segmentId));
@@ -4412,18 +4431,24 @@ export default function StoryboardCanvasPage() {
         );
         const jobId: string = res.job_id;
 
-        // Persist jobId to node so polling can resume after page navigation
-        setCanvasNodes((nds) => {
-          const updated = nds.map((n: any) =>
+        // The backend has persisted renderJobId and advanced the storyboard
+        // version. Adopt that version; do not re-save the same job marker from
+        // the stale pre-submit snapshot.
+        try {
+          const submittedStoryboard = await getStoryboard(pid);
+          adoptCanvasSaveVersion(pid, Number(submittedStoryboard._version || 0));
+        } catch {
+          // The durable job marker is already on the server. Polling can
+          // continue and the regular media sync will refresh the version.
+        }
+
+        setCanvasNodes((nds) =>
+          nds.map((n: any) =>
             n.id === segmentId
               ? { ...n, data: { ...n.data, renderJobId: jobId } }
               : n,
-          );
-          saveCanvasNow(pid, updated, currentEdges, saveTimerRef).catch(() => {
-            message.warning("任务已提交，但进度保存失败；请不要立刻关闭页面");
-          });
-          return updated;
-        });
+          ),
+        );
 
         const poll = async () => {
           try {
@@ -4439,6 +4464,7 @@ export default function StoryboardCanvasPage() {
                 message.success(`${segmentId} 构图图已生成`);
                 // Reload storyboard to pick up backend changes (for inline mode)
                 const sbData = await getStoryboard(pid);
+                adoptCanvasSaveVersion(pid, Number(sbData._version || 0));
                 const nodeData = sbData.nodes?.find(
                   (n: any) => n.id === segmentId,
                 );
@@ -4623,6 +4649,13 @@ export default function StoryboardCanvasPage() {
         return;
       }
 
+      try {
+        await saveCanvasNow(pid, currentNodes, currentEdges, saveTimerRef);
+      } catch (error: any) {
+        message.error(getApiErrorMessage(error) || "视频节点配置保存失败，尚未提交生成任务");
+        return;
+      }
+
       setRenderingJobs((prev) => new Set(prev).add(nodeId));
       setCanvasNodes((nds) =>
         nds.map((n: any) =>
@@ -4650,15 +4683,18 @@ export default function StoryboardCanvasPage() {
         );
         const jobId: string = res.job_id;
 
-        setCanvasNodes((nds) => {
-          const updated = nds.map((n: any) =>
+        try {
+          const submittedStoryboard = await getStoryboard(pid);
+          adoptCanvasSaveVersion(pid, Number(submittedStoryboard._version || 0));
+        } catch {
+          // Backend already owns the durable job marker.
+        }
+
+        setCanvasNodes((nds) =>
+          nds.map((n: any) =>
             n.id === nodeId ? { ...n, data: { ...n.data, renderJobId: jobId } } : n,
-          );
-          saveCanvasNow(pid, updated, currentEdges, saveTimerRef).catch(() => {
-            message.warning("视频任务已提交，但进度保存失败；请不要立刻关闭页面");
-          });
-          return updated;
-        });
+          ),
+        );
 
         void startCanvasJobPoll(jobId, async () => {
           try {
@@ -4671,6 +4707,12 @@ export default function StoryboardCanvasPage() {
             });
 
             if (job.status === "success") {
+              try {
+                const completedStoryboard = await getStoryboard(pid);
+                adoptCanvasSaveVersion(pid, Number(completedStoryboard._version || 0));
+              } catch {
+                // The next background sync will adopt the completed version.
+              }
               const result = typeof job.result === "string" ? JSON.parse(job.result || "{}") : (job.result || {});
               const videoUrl = result.video_url || "";
               const thumbnailUrl = result.thumbnail_url || "";
@@ -4709,7 +4751,6 @@ export default function StoryboardCanvasPage() {
                       }
                     : n,
                 );
-                debouncedSave(pid, updated, currentEdges, saveTimerRef);
                 return updated;
               });
               const costText = cost && typeof cost.estimated_cost === "number"
@@ -4788,7 +4829,14 @@ export default function StoryboardCanvasPage() {
     });
     if (!confirmed) return;
 
+    const currentNodes = canvasNodesRef.current;
     const currentEdges = canvasEdgesRef.current;
+    try {
+      await saveCanvasNow(pid, currentNodes, currentEdges, saveTimerRef);
+    } catch (error: any) {
+      message.error(getApiErrorMessage(error) || "工作流节点配置保存失败，尚未提交运行");
+      return;
+    }
     setRenderingJobs((previous) => new Set(previous).add(nodeId));
     setCanvasNodes((current) => current.map((node: any) =>
       node.id === nodeId ? { ...node, data: { ...node.data, status: "generating", generationError: "" } } : node,
@@ -4796,15 +4844,19 @@ export default function StoryboardCanvasPage() {
     try {
       const response = await runRunningHubWorkflow(pid, nodeId, options);
       const jobId: string = response.job_id;
-      setCanvasNodes((current) => {
-        const updated = current.map((node: any) =>
+
+      try {
+        const submittedStoryboard = await getStoryboard(pid);
+        adoptCanvasSaveVersion(pid, Number(submittedStoryboard._version || 0));
+      } catch {
+        // Backend already owns the durable job marker.
+      }
+
+      setCanvasNodes((current) =>
+        current.map((node: any) =>
           node.id === nodeId ? { ...node, data: { ...node.data, renderJobId: jobId } } : node,
-        );
-        saveCanvasNow(pid, updated, currentEdges, saveTimerRef).catch(() => {
-          message.warning("工作流已提交，但进度保存失败；请不要立刻关闭页面");
-        });
-        return updated;
-      });
+        ),
+      );
       window.dispatchEvent(new CustomEvent("storyboard-external-node-patch", {
         detail: { nodeId, patch: { renderJobId: jobId, status: "generating" } },
       }));
@@ -4819,6 +4871,12 @@ export default function StoryboardCanvasPage() {
             return next;
           });
           if (job.status === "success") {
+            try {
+              const completedStoryboard = await getStoryboard(pid);
+              adoptCanvasSaveVersion(pid, Number(completedStoryboard._version || 0));
+            } catch {
+              // The next background sync will adopt the completed version.
+            }
             const result = typeof job.result === "string" ? JSON.parse(job.result || "{}") : (job.result || {});
             const outputs = Array.isArray(result.outputs) ? result.outputs : [];
             const primary = outputs[0] || {};
@@ -4828,7 +4886,6 @@ export default function StoryboardCanvasPage() {
                   ? { ...node, data: { ...node.data, status: "ready", renderJobId: null, outputs, primaryUrl: primary.url || "", primaryMediaType: primary.mediaType || "file", runningHubTaskId: result.runninghub_task_id || "" } }
                   : node,
               );
-              debouncedSave(pid, updated, currentEdges, saveTimerRef);
               return updated;
             });
             window.dispatchEvent(new CustomEvent("storyboard-external-node-patch", {
@@ -5285,6 +5342,11 @@ export default function StoryboardCanvasPage() {
 
   const handleLayoutChange = useCallback(
     (nodes: Node[], edges: Edge[], shouldSnapshot = true) => {
+      // Child-node controls dispatch changes from inside React Flow. Keep the
+      // render callbacks' refs current synchronously so an immediate Generate
+      // click sees the just-selected model/tool configuration.
+      canvasNodesRef.current = nodes;
+      canvasEdgesRef.current = edges;
       setCanvasNodes(nodes);
       setCanvasEdges(edges);
       if (shouldSnapshot) {

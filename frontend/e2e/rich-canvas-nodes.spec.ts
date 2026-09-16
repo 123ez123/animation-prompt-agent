@@ -9,11 +9,12 @@ const workflowApiJson = JSON.stringify({
   "9": { class_type: "LoadImage", inputs: { image: "reference.png", upload: "image" }, _meta: { title: "参考图片" } },
 });
 
-async function richCanvasFixture(page: Page, rejectUpload = false) {
+async function richCanvasFixture(page: Page, rejectUpload = false, emulateServerSideJobMutation = false) {
   let workflowRequest: any = null;
   let imageRenderRequest: any = null;
   let workflowTerminal = false;
   let workflowOutcome: "success" | "failed" = "success";
+  let storyboardVersion = 1;
   let storyboard = {
     nodes: [
       { id: "S01", type: "storyboardNode", position: { x: 360, y: 80 }, data: { segmentId: "S01", name: "镜头一", scene: "天台", duration: 5, prompt: "阿青看向远方", preview: "阿青看向远方", imageUrl: "/files/p-rich/frame.svg", status: "ready", model: "default", ratio: "16:9" } },
@@ -40,11 +41,32 @@ async function richCanvasFixture(page: Page, rejectUpload = false) {
     ? route.fulfill({ status: 422, json: { detail: "测试拒绝替换" } })
     : route.fulfill({ json: { url: "/files/p-rich/edited.png" } }));
   await page.route("**/api/projects/p-rich/storyboard**", async route => {
-    if (route.request().method() === "PUT") storyboard = route.request().postDataJSON();
-    await route.fulfill({ json: route.request().method() === "PUT" ? { ok: true } : storyboard });
+    if (route.request().method() === "PUT") {
+      if (emulateServerSideJobMutation) {
+        const expectedVersion = Number(new URL(route.request().url()).searchParams.get("expected_version"));
+        if (expectedVersion !== storyboardVersion) {
+          await route.fulfill({ status: 409, json: { detail: `画布已被其他页面更新（当前版本 ${storyboardVersion}）` } });
+          return;
+        }
+      }
+      storyboard = route.request().postDataJSON();
+      storyboardVersion += 1;
+      await route.fulfill({ json: { ok: true, version: storyboardVersion } });
+      return;
+    }
+    await route.fulfill({ json: { ...storyboard, _version: storyboardVersion } });
   });
   await page.route("**/api/projects/p-rich/storyboard/render", async route => {
     imageRenderRequest = route.request().postDataJSON();
+    if (emulateServerSideJobMutation) {
+      storyboard = {
+        ...storyboard,
+        nodes: storyboard.nodes.map((node: any) => node.id === imageRenderRequest.segment_id
+          ? { ...node, data: { ...node.data, renderJobId: "job-image-tools", status: "generating" } }
+          : node),
+      };
+      storyboardVersion += 1;
+    }
     await route.fulfill({ json: { job_id: "job-image-tools" } });
   });
   await page.route("**/api/jobs/job-image-tools", route => route.fulfill({ json: {
@@ -52,6 +74,15 @@ async function richCanvasFixture(page: Page, rejectUpload = false) {
   } }));
   await page.route("**/api/projects/p-rich/storyboard/runninghub-workflow-run", async route => {
     workflowRequest = route.request().postDataJSON();
+    if (emulateServerSideJobMutation) {
+      storyboard = {
+        ...storyboard,
+        nodes: storyboard.nodes.map((node: any) => node.id === workflowRequest.node_id
+          ? { ...node, data: { ...node.data, renderJobId: "job-workflow", status: "generating" } }
+          : node),
+      };
+      storyboardVersion += 1;
+    }
     await route.fulfill({ json: { job_id: "job-workflow" } });
   });
   await page.route("**/api/jobs/job-workflow", route => route.fulfill({ json: workflowTerminal
@@ -66,9 +97,51 @@ async function richCanvasFixture(page: Page, rejectUpload = false) {
     readStoryboard: () => storyboard,
     readImageRenderRequest: () => imageRenderRequest,
     readWorkflowRequest: () => workflowRequest,
-    releaseWorkflow: (outcome: "success" | "failed" = "success") => { workflowOutcome = outcome; workflowTerminal = true; },
+    releaseWorkflow: (outcome: "success" | "failed" = "success") => {
+      workflowOutcome = outcome;
+      workflowTerminal = true;
+      if (outcome === "success") {
+        storyboard = {
+          ...storyboard,
+          nodes: storyboard.nodes.map((node: any) => node.type === "runninghubWorkflowNode"
+            ? {
+                ...node,
+                data: {
+                  ...node.data,
+                  status: "ready",
+                  renderJobId: null,
+                  runningHubTaskId: "rh-task-1",
+                  outputs: [{ url: "/files/p-rich/workflow.png", mediaType: "image", outputType: "png" }],
+                  primaryUrl: "/files/p-rich/workflow.png",
+                  primaryMediaType: "image",
+                },
+              }
+            : node),
+        };
+        storyboardVersion += 1;
+      }
+    },
   };
 }
+
+test("image node saves a newly added tool before the backend claims the render job", async ({ page }) => {
+  test.setTimeout(60_000);
+  await page.setViewportSize({ width: 1440, height: 1100 });
+  const { readStoryboard, readImageRenderRequest } = await richCanvasFixture(page, false, true);
+  await page.goto("/projects/p-rich/storyboard");
+
+  const imageNode = page.locator(".react-flow__node-storyboardNode").first();
+  await imageNode.click();
+  await imageNode.getByTestId("image-node-tool-panel").getByRole("button", { name: /添加生成前处理/ }).click();
+  await imageNode.getByRole("button", { name: /重新生成/ }).click();
+
+  await expect.poll(() => readImageRenderRequest()).not.toBeNull();
+  expect(readImageRenderRequest().prompt).toContain("电影质感：");
+  await expect.poll(() => readStoryboard().nodes[0].data.imageTools).toHaveLength(1);
+  await page.reload();
+  await imageNode.click();
+  await expect(imageNode.getByTestId("image-node-tool-panel").locator(".image-node-tool")).toHaveCount(1);
+});
 
 test("image node composes model capabilities and ordered tools into the real render request", async ({ page }) => {
   test.setTimeout(60_000);
@@ -190,7 +263,7 @@ test("RunningHub workflow node persists dynamic parameters and renders returned 
   await page.setViewportSize({ width: 1440, height: 1100 });
   const pageErrors: string[] = [];
   page.on("pageerror", error => pageErrors.push(error.message));
-  const { readStoryboard, readWorkflowRequest, releaseWorkflow } = await richCanvasFixture(page);
+  const { readStoryboard, readWorkflowRequest, releaseWorkflow } = await richCanvasFixture(page, false, true);
   await page.goto("/projects/p-rich/storyboard");
 
   await page.getByRole("button", { name: "添加 RunningHub 工作流节点" }).click();

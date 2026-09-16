@@ -8,6 +8,8 @@ import { startQuickConnectGesture } from "../../utils/quickConnectGesture";
 import { CANVAS_MODEL_CAPABILITIES, evaluateGenerationSpec } from "../../utils/canvasGenerationSpec";
 import CanvasGenerationControls from "./CanvasGenerationControls";
 import CanvasMediaToolbar from "./CanvasMediaToolbar";
+import ImageNodeToolPanel from "./ImageNodeToolPanel";
+import type { ImageNodeToolConfig } from "../../utils/imageNodeTools";
 
 interface StoryboardNodeData {
   segmentId: string;
@@ -31,6 +33,8 @@ interface StoryboardNodeData {
   approvedVersionId?: string;
   model?: string;
   ratio?: string;
+  generationMode?: "storyboard" | "freeform";
+  imageTools?: ImageNodeToolConfig[];
 }
 
 interface CanvasMediaVersion {
@@ -73,6 +77,8 @@ function StoryboardNode({ data, selected, id }: NodeProps) {
     approvedVersionId,
     model = "default",
     ratio = "16:9",
+    generationMode = "storyboard",
+    imageTools = [],
   } = nodeData;
   const displayName = name || (segmentId.startsWith("shot-") ? promptTitle(savedPrompt || preview || "") : segmentId);
 
@@ -805,6 +811,11 @@ function StoryboardNode({ data, selected, id }: NodeProps) {
             error={imageCompatibilityReason}
             disabledModelIds={openAiCompatibility.compatible ? undefined : new Set(["openai"])}
             onChange={patchNode}
+          />
+          <ImageNodeToolPanel
+            value={imageTools}
+            hasReferences={generationMode !== "freeform" && connectedImages.length > 0}
+            onChange={(tools) => patchNode({ imageTools: tools })}
           />
           <Button
             block

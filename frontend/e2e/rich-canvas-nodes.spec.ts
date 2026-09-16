@@ -11,6 +11,7 @@ const workflowApiJson = JSON.stringify({
 
 async function richCanvasFixture(page: Page, rejectUpload = false) {
   let workflowRequest: any = null;
+  let imageRenderRequest: any = null;
   let workflowTerminal = false;
   let workflowOutcome: "success" | "failed" = "success";
   let storyboard = {
@@ -42,6 +43,13 @@ async function richCanvasFixture(page: Page, rejectUpload = false) {
     if (route.request().method() === "PUT") storyboard = route.request().postDataJSON();
     await route.fulfill({ json: route.request().method() === "PUT" ? { ok: true } : storyboard });
   });
+  await page.route("**/api/projects/p-rich/storyboard/render", async route => {
+    imageRenderRequest = route.request().postDataJSON();
+    await route.fulfill({ json: { job_id: "job-image-tools" } });
+  });
+  await page.route("**/api/jobs/job-image-tools", route => route.fulfill({ json: {
+    id: "job-image-tools", kind: "storyboard_render", status: "running", error: null, result: { stage: "processing" },
+  } }));
   await page.route("**/api/projects/p-rich/storyboard/runninghub-workflow-run", async route => {
     workflowRequest = route.request().postDataJSON();
     await route.fulfill({ json: { job_id: "job-workflow" } });
@@ -56,10 +64,74 @@ async function richCanvasFixture(page: Page, rejectUpload = false) {
     : { id: "job-workflow", kind: "runninghub_workflow", status: "running", error: null, result: { stage: "processing" } } }));
   return {
     readStoryboard: () => storyboard,
+    readImageRenderRequest: () => imageRenderRequest,
     readWorkflowRequest: () => workflowRequest,
     releaseWorkflow: (outcome: "success" | "failed" = "success") => { workflowOutcome = outcome; workflowTerminal = true; },
   };
 }
+
+test("image node composes model capabilities and ordered tools into the real render request", async ({ page }) => {
+  test.setTimeout(60_000);
+  await page.setViewportSize({ width: 1440, height: 1100 });
+  const pageErrors: string[] = [];
+  page.on("pageerror", error => pageErrors.push(error.message));
+  const { readStoryboard, readImageRenderRequest } = await richCanvasFixture(page);
+  await page.goto("/projects/p-rich/storyboard");
+
+  const imageNode = page.locator(".react-flow__node-storyboardNode").first();
+  await imageNode.click();
+  await expect(imageNode.getByLabel("当前模型能力")).toContainText("项目设置");
+  await expect(imageNode.getByLabel("当前模型能力")).toContainText("继承项目能力");
+  await imageNode.getByRole("combobox", { name: "图片生成模型" }).selectOption("openai");
+  await expect(imageNode.getByLabel("当前模型能力")).toContainText("OpenAI");
+  await expect(imageNode.getByLabel("当前模型能力")).toContainText("最多 14 图");
+  await imageNode.getByRole("combobox", { name: "图片生成比例" }).selectOption("4:3");
+
+  const toolPanel = imageNode.getByTestId("image-node-tool-panel");
+  await toolPanel.getByRole("button", { name: /添加生成前处理/ }).click();
+  await expect(toolPanel.locator(".image-node-tool")).toHaveCount(1);
+  await toolPanel.getByRole("combobox", { name: "电影质感强度" }).selectOption("strong");
+  const addTool = toolPanel.getByRole("button", { name: "添加图片节点工具" });
+  await addTool.focus();
+  await page.keyboard.press("Enter");
+  await page.getByText("角色一致性", { exact: true }).last().click();
+  await expect(toolPanel.locator(".image-node-tool")).toHaveCount(2);
+  await expect(toolPanel.getByText("角色处理")).toBeVisible();
+  const characterSwitch = toolPanel.getByRole("switch", { name: "停用角色一致性" });
+  await characterSwitch.click();
+  await expect(toolPanel.getByRole("switch", { name: "启用角色一致性" })).toHaveAttribute("aria-checked", "false");
+  await toolPanel.getByRole("switch", { name: "启用角色一致性" }).click();
+  await toolPanel.getByRole("button", { name: "上移角色一致性" }).click();
+  await expect(toolPanel.locator(".image-node-tool").first()).toContainText("角色一致性");
+  await page.mouse.move(1200, 1000);
+  await expect(page.locator(".ant-tooltip:visible")).toHaveCount(0);
+  await imageNode.screenshot({ path: "../test-results/image-node-model-tools.png" });
+
+  await expect.poll(() => readStoryboard().nodes.find((node: any) => node.id === "S01")?.data).toMatchObject({
+    model: "openai",
+    ratio: "4:3",
+    imageTools: [
+      { type: "character_consistency", enabled: true, strength: "balanced" },
+      { type: "cinematic_finish", enabled: true, strength: "strong" },
+    ],
+  });
+  await page.reload();
+  await imageNode.click();
+  await expect(imageNode.getByRole("combobox", { name: "图片生成模型" })).toHaveValue("openai");
+  await expect(toolPanel.locator(".image-node-tool").first()).toContainText("角色一致性");
+  await expect(toolPanel.getByRole("combobox", { name: "电影质感强度" })).toHaveValue("strong");
+
+  await imageNode.getByRole("button", { name: /重新生成/ }).click();
+  await expect.poll(() => readImageRenderRequest()).not.toBeNull();
+  expect(readImageRenderRequest()).toMatchObject({ model: "openai", ratio: "4:3" });
+  expect(readImageRenderRequest().prompt).toContain("阿青看向远方");
+  expect(readImageRenderRequest().prompt).toContain("[节点工具执行要求]");
+  expect(readImageRenderRequest().prompt).toContain("角色一致性：严格保持参考图中角色");
+  expect(readImageRenderRequest().prompt).toContain("电影质感：高完成度电影画面");
+  expect(readImageRenderRequest().prompt.indexOf("角色一致性：")).toBeLessThan(readImageRenderRequest().prompt.indexOf("电影质感："));
+
+  expect(pageErrors).toEqual([]);
+});
 
 test("rich image and video nodes persist model, duration, audio and edited media", async ({ page }) => {
   test.setTimeout(60_000);
@@ -320,6 +392,15 @@ test("rich node settings remain usable at a narrow desktop viewport", async ({ p
   await page.setViewportSize({ width: 720, height: 900 });
   await richCanvasFixture(page);
   await page.goto("/projects/p-rich/storyboard");
+  const imageNode = page.locator(".react-flow__node-storyboardNode").first();
+  await imageNode.click();
+  await expect(imageNode.getByTestId("image-node-tool-panel")).toBeVisible();
+  await expect(page.locator(".canvas-node-inspector")).toBeHidden();
+  const imageBox = await imageNode.boundingBox();
+  expect(imageBox?.x).toBeGreaterThanOrEqual(0);
+  expect((imageBox?.x || 0) + (imageBox?.width || 0)).toBeLessThanOrEqual(720);
+  await page.screenshot({ path: "../test-results/image-node-tools-narrow.png", fullPage: true });
+  await page.locator(".react-flow__pane").click({ position: { x: 12, y: 12 } });
   const videoNode = page.locator(".react-flow__node-videoNode").first();
   await videoNode.click();
   await expect(videoNode.getByRole("combobox", { name: "视频生成模型" })).toBeVisible();

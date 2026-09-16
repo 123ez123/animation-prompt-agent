@@ -787,6 +787,7 @@ export function createNode(
           generationMode: sourceNode ? "storyboard" : "freeform",
           // 与剧本分段的宫格确认图区分；成功生成后可作为下游视频参考。
           mediaUsage: "generation_output",
+          imageTools: [],
         },
       };
     }

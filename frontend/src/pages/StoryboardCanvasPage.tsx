@@ -121,6 +121,7 @@ import { getApiErrorMessage, showApiErrorModal } from "../utils/apiErrorModal";
 import { useProjectTaskStatus } from "../hooks/useProjectTaskStatus";
 import type { QuickConnectGestureDetail } from "../utils/quickConnectGesture";
 import type { RunningHubWorkflowRunOptions } from "../api/client";
+import { applyImageNodeTools, normalizeImageNodeTools } from "../utils/imageNodeTools";
 
 // ── Types ──────────────────────────────────────────────
 
@@ -489,6 +490,7 @@ function serializeCanvasPayload(nodes: Node[], edges: Edge[], viewport?: CanvasV
           generationMode: n.data?.generationMode,
           promptUserEdited: n.data?.promptUserEdited,
           mediaUsage: n.data?.mediaUsage, name: n.data?.name, model: n.data?.model, ratio: n.data?.ratio,
+          imageTools: n.data?.imageTools,
           generationError: n.data?.generationError,
           versions: n.data?.versions, currentVersionId: n.data?.currentVersionId,
           approvedVersionId: n.data?.approvedVersionId,
@@ -2494,7 +2496,7 @@ function InnerCanvas({
       {/* ── Right inspector panel ── */}
       {selectedNode && !panMode && selectedNode.type !== "runninghubWorkflowNode" && (
         <div
-          className="nowheel nodrag"
+          className="canvas-node-inspector nowheel nodrag"
           style={{
             position: "absolute",
             top: 48,
@@ -3946,6 +3948,7 @@ export default function StoryboardCanvasPage() {
               resolution: n.data?.resolution,
               ratio: n.data?.ratio,
               mediaUsage: n.data?.mediaUsage,
+              imageTools: normalizeImageNodeTools(n.data?.imageTools),
               generationError: n.data?.generationError,
             },
           };
@@ -4370,9 +4373,14 @@ export default function StoryboardCanvasPage() {
           role: img.role,
           name: img.name,
         }));
+        const basePrompt = isFreeform ? prompt : finalPrompt;
+        const toolRun = applyImageNodeTools(basePrompt, sourceData.imageTools, { hasReferences: refs.length > 0 });
+        if (toolRun.skipped.length) {
+          message.warning(`已跳过 ${toolRun.skipped.length} 个需要参考图的节点工具`);
+        }
         const imageCompatibility = evaluateGenerationSpec({
           modelId: _model,
-          input: { text: isFreeform ? prompt : finalPrompt, images: refs },
+          input: { text: toolRun.prompt, images: refs },
           operation: refs.length ? "image_to_image" : "text_to_image",
           parameters: { ratio: String(sourceData.ratio || "16:9") },
         }, CANVAS_MODEL_CAPABILITIES);
@@ -4395,7 +4403,7 @@ export default function StoryboardCanvasPage() {
         const res = await renderStoryboard(
           pid,
           segmentId,
-          isFreeform ? prompt : finalPrompt,
+          toolRun.prompt,
           _model,
           refs,
           undefined,

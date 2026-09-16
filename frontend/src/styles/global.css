@@ -1979,6 +1979,13 @@ html, body, #root {
 .canvas-generation-controls { width: 100%; display: grid; gap: 6px; margin-bottom: 7px; }
 .canvas-control-field { display: grid; gap: 3px; color: #64748b; font-size: 9px; }
 .canvas-control-model select { border-color: color-mix(in srgb, var(--canvas-node-accent) 38%, #303947) !important; }
+.canvas-model-capability-strip { display: flex; align-items: center; flex-wrap: wrap; gap: 4px; margin-top: -1px; }
+.canvas-model-capability-strip b,
+.canvas-model-capability-strip span,
+.canvas-model-capability-strip em { padding: 2px 5px; border-radius: 999px; font-size: 8px; font-style: normal; line-height: 1.35; }
+.canvas-model-capability-strip b { color: color-mix(in srgb, var(--canvas-node-accent) 78%, white); background: color-mix(in srgb, var(--canvas-node-accent) 10%, transparent); }
+.canvas-model-capability-strip span { color: #718196; background: rgba(71, 85, 105, .13); }
+.canvas-model-capability-strip em { color: #b9e780; background: rgba(132, 204, 22, .1); }
 .canvas-control-grid { display: grid; gap: 6px; }
 .canvas-control-grid-image { grid-template-columns: 1fr; }
 .canvas-control-grid-video { grid-template-columns: repeat(3, minmax(0, 1fr)); }
@@ -1993,6 +2000,76 @@ html, body, #root {
 .canvas-control-error, .canvas-image-editor-error { color: #fca5a5; font-size: 10px; }
 .canvas-media-actions-rich { gap: 3px; }
 .canvas-media-actions-rich button:disabled { opacity: .5; cursor: wait; }
+
+.image-node-tools {
+  --tool-accent: #70a7ff;
+  display: grid;
+  gap: 5px;
+  margin: 2px 0 8px;
+  padding: 7px;
+  border: 1px solid rgba(112, 167, 255, .16);
+  border-radius: 8px;
+  background: linear-gradient(145deg, rgba(11, 19, 31, .82), rgba(8, 13, 22, .7));
+}
+.image-node-tools-header { display: flex; align-items: center; justify-content: space-between; gap: 8px; }
+.image-node-tools-header > div { display: inline-flex; align-items: center; gap: 5px; color: #b8cbe4; font-size: 9px; font-weight: 700; }
+.image-node-tools-header > div b { min-width: 17px; padding: 1px 5px; border-radius: 999px; color: #8cb8ff; background: rgba(112, 167, 255, .12); font-size: 8px; text-align: center; }
+.image-node-tool-add { min-height: 24px; display: inline-flex; align-items: center; gap: 4px; padding: 0 6px; border: 0; border-radius: 5px; color: #8cb8ff; background: rgba(112, 167, 255, .08); font-size: 9px; cursor: pointer; }
+.image-node-tool-add:hover:not(:disabled) { color: #dceaff; background: rgba(112, 167, 255, .15); }
+.image-node-tool-add:disabled { opacity: .35; cursor: not-allowed; }
+.image-node-tools-empty { min-height: 48px; display: grid; grid-template-columns: 25px minmax(0, 1fr) 16px; align-items: center; gap: 7px; padding: 6px 7px; border: 1px dashed rgba(112, 167, 255, .2); border-radius: 7px; color: #6685ad; background: rgba(15, 23, 42, .35); text-align: left; cursor: pointer; }
+.image-node-tools-empty > .anticon:first-child { width: 25px; height: 25px; display: grid; place-items: center; border-radius: 7px; color: #79a9ef; background: rgba(112, 167, 255, .1); font-size: 12px; }
+.image-node-tools-empty span { min-width: 0; display: grid; gap: 2px; }
+.image-node-tools-empty b { color: #9cb3d0; font-size: 9px; }
+.image-node-tools-empty small { color: #52647c; font-size: 8px; }
+.image-node-tools-empty:hover { border-color: rgba(112, 167, 255, .42); background: rgba(30, 58, 95, .26); }
+.image-node-tool-list { display: grid; gap: 5px; }
+.image-node-tool {
+  display: grid;
+  grid-template-columns: 18px 26px minmax(0, 1fr) 44px 28px;
+  align-items: center;
+  gap: 5px;
+  padding: 6px;
+  border: 1px solid rgba(112, 167, 255, .13);
+  border-radius: 7px;
+  background: rgba(14, 23, 36, .72);
+  transition: border-color .14s ease, opacity .14s ease, background .14s ease;
+}
+.image-node-tool.is-enabled { border-color: rgba(112, 167, 255, .25); }
+.image-node-tool.is-waiting { border-color: rgba(245, 158, 11, .18); background: rgba(51, 36, 13, .23); }
+.image-node-tool.is-disabled { opacity: .58; }
+.image-node-tool-index { color: #465b75; font: 700 8px/1 ui-monospace, SFMono-Regular, Consolas, monospace; }
+.image-node-tool-icon { width: 26px; height: 26px; display: grid; place-items: center; border-radius: 7px; color: #82b1f5; background: rgba(112, 167, 255, .1); font-size: 12px; }
+.image-node-tool.is-waiting .image-node-tool-icon { color: #d4a44e; background: rgba(245, 158, 11, .08); }
+.image-node-tool-copy { min-width: 0; display: grid; gap: 2px; }
+.image-node-tool-copy strong { overflow: hidden; color: #b9cbe1; font-size: 9px; white-space: nowrap; text-overflow: ellipsis; }
+.image-node-tool-copy small { color: #58708c; font-size: 8px; }
+.image-node-tool.is-waiting .image-node-tool-copy small { color: #aa8448; }
+.image-node-tool > select { width: 44px; min-height: 25px; padding: 0 3px; border: 1px solid rgba(100, 116, 139, .28); border-radius: 5px; color: #8192a8; background: #0d1621; font-size: 8px; }
+.image-node-tool-switch { width: 27px; height: 16px; position: relative; padding: 0; border: 0; border-radius: 999px; background: #263344; cursor: pointer; }
+.image-node-tool-switch i { width: 10px; height: 10px; position: absolute; top: 3px; left: 3px; border-radius: 50%; background: #718096; transition: transform .14s ease, background .14s ease; }
+.image-node-tool-switch[aria-checked="true"] { background: rgba(59, 130, 246, .42); }
+.image-node-tool-switch[aria-checked="true"] i { background: #9ac2ff; transform: translateX(11px); }
+.image-node-tool-actions { grid-column: 3 / 6; display: flex; justify-content: flex-end; gap: 3px; margin-top: 1px; padding-top: 4px; border-top: 1px solid rgba(71, 85, 105, .14); }
+.image-node-tool-actions button { width: 21px; height: 19px; display: grid; place-items: center; padding: 0; border: 0; border-radius: 4px; color: #52657c; background: transparent; font-size: 9px; cursor: pointer; }
+.image-node-tool-actions button:hover:not(:disabled) { color: #a8c8f3; background: rgba(112, 167, 255, .1); }
+.image-node-tool-actions button:last-child:hover:not(:disabled) { color: #f2a1a8; background: rgba(239, 68, 68, .09); }
+.image-node-tool-actions button:disabled { opacity: .25; cursor: not-allowed; }
+.image-node-tools-footer { display: flex; align-items: center; justify-content: space-between; gap: 7px; padding-top: 2px; color: #60748d; font-size: 8px; }
+.image-node-tools-footer small { color: #445469; font-size: 8px; }
+.image-node-tool-add:focus-visible,
+.image-node-tools-empty:focus-visible,
+.image-node-tool-switch:focus-visible,
+.image-node-tool-actions button:focus-visible { outline: 2px solid rgba(112, 167, 255, .85); outline-offset: 2px; }
+.image-node-tool-menu-item { width: 220px; display: grid; grid-template-columns: 26px minmax(0, 1fr); align-items: center; gap: 8px; }
+.image-node-tool-menu-item > .anticon { width: 26px; height: 26px; display: grid; place-items: center; border-radius: 7px; color: #78aaf1; background: rgba(112, 167, 255, .1); }
+.image-node-tool-menu-item > span { min-width: 0; display: grid; gap: 2px; }
+.image-node-tool-menu-item b { color: #d4deeb; font-size: 11px; }
+.image-node-tool-menu-item small { color: #78869a; font-size: 9px; white-space: normal; line-height: 1.35; }
+
+@media (max-width: 900px) {
+  .canvas-node-inspector { display: none !important; }
+}
 
 /* RunningHub workflow node. The visual hierarchy follows the canvas' media
    nodes: quiet frame, compact controls, and one unmistakable primary action. */

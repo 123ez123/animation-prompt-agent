@@ -86,6 +86,15 @@ export default function CanvasGenerationControls({
         </select>
       </label>
 
+      <div className="canvas-model-capability-strip" aria-label="当前模型能力">
+        <b>{definition.provider}</b>
+        <span>{GENERATION_OPERATION_LABELS[operation]}</span>
+        {definition.capability?.maxMediaInputs?.images !== undefined
+          ? <span>最多 {definition.capability.maxMediaInputs.images} 图</span>
+          : <span>{definition.provider === "项目设置" ? "继承项目能力" : "按工作流配置"}</span>}
+        {definition.economical && <em>省钱</em>}
+      </div>
+
       <div className={`canvas-control-grid canvas-control-grid-${media}`}>
         {media === "video" && (
           <label className="canvas-control-field">

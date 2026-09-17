@@ -24,7 +24,16 @@ def normalize_series_id(name: str) -> str:
     """
     text = (name or "").strip().lower()
     text = re.sub(r"(第\s*\d+\s*[集话回部章])", "", text)
-    text = re.sub(r"\b(ep|episode|e)\s*[-_ ]?\d+\b", "", text, flags=re.I)
+    # ``_`` is a regex word character, so a word-boundary expression does not
+    # recognize the common ``MJ_E13`` form. Match separators explicitly and
+    # keep compact names such as ``MJE13`` untouched because they may be real
+    # series titles rather than episode suffixes.
+    text = re.sub(
+        r"(?<![0-9a-z])(?:episode|ep|e)\s*[-_ ]?\d+(?=$|[^0-9a-z])",
+        "",
+        text,
+        flags=re.I,
+    )
     text = re.sub(r"[\s:：\-_/\\|]+", "-", text)
     text = re.sub(r"[^0-9a-zA-Z\u4e00-\u9fff\-]+", "", text)
     text = text.strip("-")
@@ -38,7 +47,10 @@ def project_series_id(project: Project | None, episode_data: dict | None = None)
         or episode_data.get("episode", {}).get("series_id")
     )
     if explicit:
-        return str(explicit)
+        # Older projects persisted the pre-normalized episode-specific value
+        # (for example ``mj-e12``). Canonicalize it on read so subsequent
+        # episodes can reuse their established assets without a data migration.
+        return normalize_series_id(str(explicit))
     name = (
         episode_data.get("project", {}).get("name")
         or episode_data.get("episode", {}).get("project_name")
@@ -217,6 +229,9 @@ def merge_assets_with_reuse(parsed_assets: list[dict], segments: list[dict], reu
     id_map: dict[str, str] = {}
     merged: list[dict] = []
     merged_ids: set[str] = set()
+    reserved_parsed_ids = {
+        str(asset.get("id") or "") for asset in parsed_assets if str(asset.get("id") or "")
+    }
     reuse_count = 0
 
     for asset in parsed_assets:
@@ -226,9 +241,15 @@ def merge_assets_with_reuse(parsed_assets: list[dict], segments: list[dict], reu
         if source:
             old_id = str(asset.get("id", ""))
             new_id = str(source.get("id", old_id))
+            # Asset numbers are episode-local in older projects. Reusing a
+            # previous episode's C03/V03 must not overwrite an unrelated C03/V03
+            # already assigned in the current analysis.
+            if new_id != old_id and (new_id in reserved_parsed_ids or new_id in merged_ids):
+                new_id = old_id
             id_map[old_id] = new_id
             reused = {
                 **source,
+                "id": new_id,
                 "reuse_status": "reused",
                 "reused_from_asset_id": source.get("id", ""),
                 "reused_from_project_id": source.get("source_project_id", ""),
@@ -259,9 +280,12 @@ def merge_assets_with_reuse(parsed_assets: list[dict], segments: list[dict], reu
             continue
         old_id = str(asset.get("id", ""))
         new_id = str(source.get("id", old_id))
+        if new_id != old_id and (new_id in reserved_parsed_ids or new_id in merged_ids):
+            new_id = old_id
         id_map[old_id] = new_id
         reused = {
             **source,
+            "id": new_id,
             "reuse_status": "reused",
             "reused_from_asset_id": source.get("id", ""),
             "reused_from_project_id": source.get("source_project_id", ""),
@@ -294,5 +318,107 @@ def merge_assets_with_reuse(parsed_assets: list[dict], segments: list[dict], reu
             merged.append(reused)
             merged_ids.add(str(aid))
             reuse_count += 1
+
+    # A long-script batch can emit a named entity voice while omitting the
+    # corresponding visual entity card (for example ``卡博士 音色`` without
+    # ``卡博士``). If the exact named entity already exists in this series,
+    # reuse it deterministically and bind the voice. This is intentionally an
+    # exact-name repair: ambiguous character/vehicle/prop matches remain
+    # blocking instead of being guessed.
+    reusable_entities_by_name: dict[str, list[dict]] = {}
+    for asset in reusable_assets:
+        if asset.get("type") not in {"character", "vehicle", "prop"} or asset.get("base_asset_id"):
+            continue
+        key = normalize_asset_name(str(asset.get("name") or ""))
+        if key:
+            reusable_entities_by_name.setdefault(key, []).append(asset)
+
+    def allocate_entity_id(asset_type: str) -> str:
+        prefix = {"character": "C", "vehicle": "VHC", "prop": "P"}.get(asset_type, "A")
+        numbers = [
+            int(match.group(1))
+            for asset_id in merged_ids
+            if (match := re.fullmatch(rf"{re.escape(prefix)}(\d+)", asset_id, re.I))
+        ]
+        number = max(numbers, default=0) + 1
+        candidate = f"{prefix}{number:02d}"
+        while candidate in merged_ids:
+            number += 1
+            candidate = f"{prefix}{number:02d}"
+        return candidate
+
+    for voice in list(merged):
+        if voice.get("type") != "sound" or str(voice.get("voice_scope") or "entity").lower() == "global":
+            continue
+        voice_name = normalize_asset_name(re.sub(r"\s*音色\s*$", "", str(voice.get("name") or "")))
+        if not voice_name:
+            continue
+        current_owner_id = str(voice.get("character_asset_id") or "").strip()
+        current_owner = next(
+            (asset for asset in merged if str(asset.get("id") or "") == current_owner_id),
+            None,
+        )
+        current_owner_valid = bool(
+            current_owner
+            and current_owner.get("type") in {"character", "vehicle", "prop"}
+            and not current_owner.get("base_asset_id")
+        )
+        if current_owner_valid and normalize_asset_name(str(current_owner.get("name") or "")) == voice_name:
+            continue
+        current_matches = [
+            asset for asset in merged
+            if asset.get("type") in {"character", "vehicle", "prop"}
+            and not asset.get("base_asset_id")
+            and normalize_asset_name(str(asset.get("name") or "")) == voice_name
+        ]
+        owner: dict | None = current_matches[0] if len(current_matches) == 1 else None
+        if owner is None and not current_matches:
+            candidates = reusable_entities_by_name.get(voice_name, [])
+            candidate_types = {str(item.get("type") or "") for item in candidates}
+            if candidates and len(candidate_types) == 1:
+                source = max(
+                    candidates,
+                    key=lambda item: (
+                        bool(item.get("status") == "ready" and item.get("path")),
+                        bool(item.get("path")),
+                    ),
+                )
+                source_id = str(source.get("id") or "")
+                existing = next((item for item in merged if str(item.get("id") or "") == source_id), None)
+                if existing and (
+                    existing.get("type") != source.get("type")
+                    or normalize_asset_name(str(existing.get("name") or "")) != voice_name
+                ):
+                    source_id = allocate_entity_id(str(source.get("type") or ""))
+                owner = {
+                    **source,
+                    "id": source_id,
+                    "reuse_status": "reused",
+                    "reused_from_asset_id": source.get("id", ""),
+                    "reused_from_project_id": source.get("source_project_id", ""),
+                    "series_id": series_id,
+                }
+                owner["library_asset_id"] = asset_library_id(series_id, owner)
+                merged.append(owner)
+                merged_ids.add(source_id)
+                reuse_count += 1
+        if owner is None:
+            # Preserve an explicit valid binding when the names are aliases and
+            # no exact deterministic replacement exists.
+            if current_owner_valid:
+                continue
+            continue
+        owner_id = str(owner.get("id") or "")
+        voice["character_asset_id"] = owner_id
+        voice["voice_scope"] = "entity"
+        voice["schema_repair"] = "reused_entity_name_binding"
+        voice_id = str(voice.get("id") or "")
+        for segment in segments:
+            ids = [str(item) for item in segment.get("asset_ids", [])]
+            if voice_id not in ids or owner_id in ids:
+                continue
+            ids.insert(ids.index(voice_id), owner_id)
+            segment["asset_ids"] = ids
+            segment["asset_refs_repaired"] = True
 
     return merged, {"reused_asset_count": reuse_count, "series_id": series_id}

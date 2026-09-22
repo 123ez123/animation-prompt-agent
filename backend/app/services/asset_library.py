@@ -298,6 +298,91 @@ def merge_assets_with_reuse(parsed_assets: list[dict], segments: list[dict], reu
         merged_ids.add(new_id)
         reuse_count += 1
 
+    # Batched analysis may emit only a state card while relying on a base card
+    # established in an earlier episode (for example ``C01_race`` with
+    # ``base_asset_id=C01``). Segments normally reference the state card rather
+    # than its inherited base, so the later segment-reference recovery cannot
+    # see that C01 is required. Restore a missing parent from the series assets
+    # before validation. Never choose between semantically different assets
+    # that happen to share an episode-local ID.
+    def select_reusable_parent(base_id: str, dependents: list[dict]) -> dict | None:
+        dependent_types = {str(item.get("type") or "") for item in dependents}
+        candidates = [
+            item for item in reusable_assets
+            if str(item.get("id") or "") == base_id
+            and str(item.get("type") or "") in dependent_types
+        ]
+        if not candidates:
+            return None
+
+        preferred_projects = {
+            str(item.get("source_project_id") or item.get("reused_from_project_id") or "")
+            for item in dependents
+            if str(item.get("source_project_id") or item.get("reused_from_project_id") or "")
+        }
+        same_source = [
+            item for item in candidates
+            if str(item.get("source_project_id") or "") in preferred_projects
+        ]
+        if same_source:
+            candidates = same_source
+
+        name_matches = []
+        for candidate in candidates:
+            candidate_name = normalize_asset_name(str(candidate.get("name") or ""))
+            if candidate_name and any(
+                normalize_asset_name(str(item.get("name") or "")).startswith(candidate_name)
+                for item in dependents
+            ):
+                name_matches.append(candidate)
+        if name_matches:
+            candidates = name_matches
+
+        semantic_keys = {
+            (
+                str(item.get("type") or ""),
+                normalize_asset_name(str(item.get("name") or "")),
+                str(item.get("base_asset_id") or ""),
+            )
+            for item in candidates
+        }
+        if len(semantic_keys) != 1:
+            return None
+        return max(
+            candidates,
+            key=lambda item: (
+                bool(item.get("status") == "ready" and item.get("path")),
+                bool(item.get("path")),
+            ),
+        )
+
+    while True:
+        missing_parents: dict[str, list[dict]] = {}
+        for asset in merged:
+            base_id = str(asset.get("base_asset_id") or "").strip()
+            if base_id and base_id not in merged_ids:
+                missing_parents.setdefault(base_id, []).append(asset)
+        restored = False
+        for base_id, dependents in missing_parents.items():
+            source = select_reusable_parent(base_id, dependents)
+            if source is None:
+                continue
+            reused = {
+                **source,
+                "id": base_id,
+                "reuse_status": "reused",
+                "reused_from_asset_id": source.get("id", ""),
+                "reused_from_project_id": source.get("source_project_id", ""),
+                "series_id": series_id,
+            }
+            reused["library_asset_id"] = asset_library_id(series_id, reused)
+            merged.append(reused)
+            merged_ids.add(base_id)
+            reuse_count += 1
+            restored = True
+        if not restored:
+            break
+
     for seg in segments:
         rewritten = []
         for aid in seg.get("asset_ids", []):

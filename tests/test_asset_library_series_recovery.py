@@ -96,3 +96,64 @@ def test_reusable_named_entity_repairs_ownerless_voice_without_model_retry() -> 
     assert segments[0]["asset_ids"] == [owner["id"], "V07"]
     assert metadata["reused_asset_count"] == 2
     assert len({asset["id"] for asset in merged}) == len(merged)
+
+
+def test_reusable_base_is_restored_when_only_a_state_variant_references_it() -> None:
+    parsed_assets = [
+        {
+            "id": "C01_race",
+            "type": "character",
+            "name": "泰伦 赛车服状态",
+            "state_variant": True,
+            "base_asset_id": "C01",
+            "state_name": "赛车服状态",
+            "status": "none",
+            "path": "",
+        }
+    ]
+    segments = [{"segment_id": "S01", "asset_ids": ["C01_race"]}]
+    reusable_assets = [
+        {
+            "id": "C01",
+            "type": "character",
+            "name": "泰伦",
+            "status": "ready",
+            "path": "/files/p-old/assets/characters/C01-tairen.png",
+            "source_project_id": "p-old",
+        }
+    ]
+
+    merged, metadata = merge_assets_with_reuse(parsed_assets, segments, reusable_assets, "mj")
+
+    base = next(asset for asset in merged if asset["id"] == "C01")
+    state = next(asset for asset in merged if asset["id"] == "C01_race")
+    assert base["name"] == "泰伦"
+    assert base["reuse_status"] == "reused"
+    assert state["base_asset_id"] == "C01"
+    assert metadata["reused_asset_count"] == 1
+
+
+def test_missing_state_base_is_not_guessed_when_episode_local_id_is_ambiguous() -> None:
+    parsed_assets = [
+        {
+            "id": "C01_race",
+            "type": "character",
+            "name": "赛车服状态",
+            "state_variant": True,
+            "base_asset_id": "C01",
+            "state_name": "赛车服状态",
+            "status": "none",
+            "path": "",
+        }
+    ]
+    reusable_assets = [
+        {"id": "C01", "type": "character", "name": "泰伦", "status": "ready", "path": "/t.png"},
+        {"id": "C01", "type": "character", "name": "里奥", "status": "ready", "path": "/l.png"},
+    ]
+
+    merged, metadata = merge_assets_with_reuse(
+        parsed_assets, [{"segment_id": "S01", "asset_ids": ["C01_race"]}], reusable_assets, "mj"
+    )
+
+    assert all(asset["id"] != "C01" for asset in merged)
+    assert metadata["reused_asset_count"] == 0

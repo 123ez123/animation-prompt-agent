@@ -356,6 +356,25 @@ def merge_assets_with_reuse(parsed_assets: list[dict], segments: list[dict], reu
             ),
         )
 
+    def select_current_parent(dependents: list[dict]) -> dict | None:
+        dependent_types = {str(item.get("type") or "") for item in dependents}
+        dependent_names = [
+            normalize_asset_name(str(item.get("name") or ""))
+            for item in dependents
+        ]
+        candidates = []
+        for item in merged:
+            if item.get("base_asset_id") or item.get("state_variant"):
+                continue
+            if str(item.get("type") or "") not in dependent_types:
+                continue
+            candidate_name = normalize_asset_name(str(item.get("name") or ""))
+            if len(candidate_name) < 2:
+                continue
+            if dependent_names and all(name.startswith(candidate_name) for name in dependent_names):
+                candidates.append(item)
+        return candidates[0] if len(candidates) == 1 else None
+
     while True:
         missing_parents: dict[str, list[dict]] = {}
         for asset in merged:
@@ -364,6 +383,14 @@ def merge_assets_with_reuse(parsed_assets: list[dict], segments: list[dict], reu
                 missing_parents.setdefault(base_id, []).append(asset)
         restored = False
         for base_id, dependents in missing_parents.items():
+            current_parent = select_current_parent(dependents)
+            if current_parent is not None:
+                current_parent_id = str(current_parent.get("id") or "")
+                for dependent in dependents:
+                    dependent["base_asset_id"] = current_parent_id
+                    dependent["schema_repair"] = "unique_current_entity_name_binding"
+                restored = True
+                continue
             source = select_reusable_parent(base_id, dependents)
             if source is None:
                 continue
@@ -457,6 +484,17 @@ def merge_assets_with_reuse(parsed_assets: list[dict], segments: list[dict], reu
             and normalize_asset_name(str(asset.get("name") or "")) == voice_name
         ]
         owner: dict | None = current_matches[0] if len(current_matches) == 1 else None
+        repair_reason = "current_entity_name_binding" if owner is not None else ""
+        if owner is None and not current_matches and len(voice_name) >= 2:
+            form_matches = [
+                asset for asset in merged
+                if asset.get("type") in {"character", "vehicle", "prop"}
+                and not asset.get("base_asset_id")
+                and normalize_asset_name(str(asset.get("name") or "")).startswith(voice_name)
+            ]
+            if len(form_matches) == 1:
+                owner = form_matches[0]
+                repair_reason = "unique_current_entity_name_binding"
         if owner is None and not current_matches:
             candidates = reusable_entities_by_name.get(voice_name, [])
             candidate_types = {str(item.get("type") or "") for item in candidates}
@@ -487,6 +525,7 @@ def merge_assets_with_reuse(parsed_assets: list[dict], segments: list[dict], reu
                 merged.append(owner)
                 merged_ids.add(source_id)
                 reuse_count += 1
+                repair_reason = "reused_entity_name_binding"
         if owner is None:
             # Preserve an explicit valid binding when the names are aliases and
             # no exact deterministic replacement exists.
@@ -496,7 +535,7 @@ def merge_assets_with_reuse(parsed_assets: list[dict], segments: list[dict], reu
         owner_id = str(owner.get("id") or "")
         voice["character_asset_id"] = owner_id
         voice["voice_scope"] = "entity"
-        voice["schema_repair"] = "reused_entity_name_binding"
+        voice["schema_repair"] = repair_reason or "current_entity_name_binding"
         voice_id = str(voice.get("id") or "")
         for segment in segments:
             ids = [str(item) for item in segment.get("asset_ids", [])]

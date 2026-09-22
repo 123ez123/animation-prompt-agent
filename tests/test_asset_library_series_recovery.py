@@ -157,3 +157,65 @@ def test_missing_state_base_is_not_guessed_when_episode_local_id_is_ambiguous() 
 
     assert all(asset["id"] != "C01" for asset in merged)
     assert metadata["reused_asset_count"] == 0
+
+
+def test_missing_state_base_rebinds_to_unique_current_entity_name() -> None:
+    parsed_assets = [
+        {"id": "C04", "type": "character", "name": "炎狮", "status": "ready", "path": "/yanshi.png"},
+        {"id": "C10", "type": "character", "name": "炎狮 机甲形态", "status": "none", "path": ""},
+        {
+            "id": "C09_damaged",
+            "type": "character",
+            "name": "炎狮 迷你战损状态",
+            "state_variant": True,
+            "base_asset_id": "C09",
+            "state_name": "迷你战损",
+            "status": "none",
+            "path": "",
+        },
+    ]
+
+    merged, _ = merge_assets_with_reuse(
+        parsed_assets, [{"segment_id": "S01", "asset_ids": ["C04", "C09_damaged"]}], [], "ks4"
+    )
+
+    state = next(asset for asset in merged if asset["id"] == "C09_damaged")
+    assert state["base_asset_id"] == "C04"
+    assert state["schema_repair"] == "unique_current_entity_name_binding"
+
+
+def test_reused_voice_with_stale_owner_binds_unique_current_form_root() -> None:
+    parsed_assets = [
+        {"id": "C12", "type": "character", "name": "金刚 兽形态", "status": "none", "path": ""},
+        {
+            "id": "V05",
+            "type": "sound",
+            "name": "金刚 音色",
+            "sound_kind": "voice",
+            "voice_scope": "entity",
+            "character_asset_id": "C07_B4",
+            "status": "none",
+            "path": "",
+        },
+    ]
+    reusable_assets = [
+        {
+            "id": "V05",
+            "type": "sound",
+            "name": "金刚 音色",
+            "sound_kind": "voice",
+            "voice_scope": "entity",
+            "character_asset_id": "C07_B4",
+            "status": "ready",
+            "path": "",
+            "source_project_id": "p-old",
+        }
+    ]
+    segments = [{"segment_id": "S01", "asset_ids": ["V05"]}]
+
+    merged, _ = merge_assets_with_reuse(parsed_assets, segments, reusable_assets, "ks4")
+
+    voice = next(asset for asset in merged if asset["id"] == "V05")
+    assert voice["character_asset_id"] == "C12"
+    assert voice["schema_repair"] == "unique_current_entity_name_binding"
+    assert segments[0]["asset_ids"] == ["C12", "V05"]

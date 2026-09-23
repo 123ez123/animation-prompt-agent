@@ -51,6 +51,8 @@ const KIND_LABELS: Record<string, string> = {
   generate_director_statements: "导演阐述生成",
   art_direction_image: "美术定调图生成",
   global_visual_direction_image: "全局视觉定调图生成",
+  global_visual_direction_draft: "全局视觉定调起草",
+  global_visual_direction_prompt_rewrite: "全局视觉定调改写",
   music_analyze: "音乐分析",
   music_compose_all: "全剧音乐提示词",
   music_generate: "音乐生成",
@@ -60,6 +62,7 @@ const KIND_LABELS: Record<string, string> = {
   continuous_storyboard_render_panel: "连续分镜单格生成",
   continuous_storyboard_batch: "连续分镜批量生成",
   video_blueprint_analyze: "视频反推分析",
+  runninghub_workflow: "画布工作流生成",
 };
 
 const kindLabel = (kind: string) => KIND_LABELS[kind] || kind;
@@ -88,7 +91,7 @@ const jobResultPath = (job: JobItem): string | null => {
   if (job.kind.startsWith("asset_")) return `${base}/assets`;
   if (job.kind === "generate_prompts") return `${base}/prompts`;
   if (job.kind.startsWith("continuous_storyboard")) return `${base}/continuous-storyboard`;
-  if (job.kind === "render_storyboard" || job.kind === "render_video") return `${base}/storyboard`;
+  if (job.kind === "render_storyboard" || job.kind === "render_video" || job.kind === "runninghub_workflow") return `${base}/storyboard`;
   if (job.kind.startsWith("music_")) return `${base}/music`;
   if (job.kind === "video_blueprint_analyze") return `${base}/video-blueprint`;
   return null;
@@ -308,25 +311,25 @@ export default function Sidebar({ collapsed, setCollapsed }: SidebarProps) {
       {
         key: "continuous-storyboard",
         icon: <NodeIndexOutlined style={{ color: currentPage === "continuous-storyboard" ? undefined : "#38bdf8" }} />,
-        label: <span className="workflow-nav-label"><b>07</b>连续分镜</span>,
+        label: <span className="workflow-nav-label" title="可选分支：生成多宫格分镜图片，不是进入无限画布的前置步骤"><b>07A</b>连续分镜</span>,
         onClick: () => navigate(`/projects/${pid}/continuous-storyboard`),
       },
       {
         key: "storyboard",
         icon: <NodeIndexOutlined style={{ color: currentPage === "storyboard" ? undefined : "var(--color-prop)" }} />,
-        label: <span className="workflow-nav-label"><b>08</b>无限画布</span>,
+        label: <span className="workflow-nav-label" title="主线制作区：编排节点并生成图片、视频"><b>07B</b>无限画布</span>,
         onClick: () => navigate(`/projects/${pid}/storyboard`),
       },
       {
         key: "music",
         icon: <CustomerServiceOutlined style={{ color: currentPage === "music" ? undefined : "#c084fc" }} />,
-        label: <span className="workflow-nav-label"><b>09</b>AI 音乐</span>,
+        label: <span className="workflow-nav-label"><b>辅助</b>AI 音乐</span>,
         onClick: () => navigate(`/projects/${pid}/music`),
       },
       {
         key: "video-blueprint",
         icon: <VideoCameraOutlined style={{ color: currentPage === "video-blueprint" ? undefined : "#38bdf8" }} />,
-        label: <span className="workflow-nav-label"><b>10</b>视频反推</span>,
+        label: <span className="workflow-nav-label"><b>参考</b>视频反推</span>,
         onClick: () => navigate(`/projects/${pid}/video-blueprint`),
       },
     );

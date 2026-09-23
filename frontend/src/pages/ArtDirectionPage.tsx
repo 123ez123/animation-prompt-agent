@@ -276,7 +276,7 @@ export default function ArtDirectionPage() {
       setAnchors((prev) => ({ ...prev, [scene]: result.anchor }));
       setDocVersion(result.version);
       setIsDirty(false);
-      message.success("已设为最终定调图；无线画布将只读取这一版");
+      message.success("已设为最终定调图；无限画布将只读取这一版");
     } catch (error: any) {
       message.error(error?.response?.data?.detail || "切换最终版本失败");
     }
@@ -419,7 +419,7 @@ export default function ArtDirectionPage() {
           showIcon
           style={{ marginBottom: 14, border: "1px solid var(--border-default)", background: "var(--bg-card)" }}
           message="尚未定调，视频提示词将按原流程生成"
-          description="本步骤为可选：没有定调锚点图时，提示词生成与 Seedance 视频均不引用任何美术定调图。为某个场景生成定调图后，写视频提示词前会先观察该图并把光照/色彩/氛围写入提示词。"
+          description="本步骤为可选：没有定调锚点图时，提示词生成与 Seedance 视频均不引用美术定调图。设置场景定调后，提示词模型读取该定调卡的文字约束，将光照、色彩和氛围写入视频提示词；定调图片本身不会作为模型输入。"
         />
       )}
 
@@ -662,7 +662,7 @@ export default function ArtDirectionPage() {
                   <div style={{ marginTop: 10 }}>
                     <Typography.Text strong style={{ fontSize: 12 }}>定调版本</Typography.Text>
                     <Typography.Text type="secondary" style={{ marginLeft: 7, fontSize: 12 }}>
-                      只会将标记为“最终”的版本传给无线画布
+                      无限画布只读取标记为“最终”的版本
                     </Typography.Text>
                     {versions.length > 0 && (
                       <div style={{ display: "flex", gap: 8, marginTop: 7, overflowX: "auto", paddingBottom: 2 }}>

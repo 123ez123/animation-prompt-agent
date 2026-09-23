@@ -206,6 +206,18 @@ export const batchGenerateAssets = (pid: string) =>
 // ── AI ──
 export const analyzeScript = (pid: string) =>
   api.post(`/projects/${pid}/ai/analyze`).then((r) => r.data);
+export interface PromptGenerationPreflight {
+  ready: boolean;
+  blockers: Array<{ code: string; message: string; path: "analyze" | "director"; segment_ids?: string[] }>;
+}
+export const getPromptGenerationPreflight = (pid: string): Promise<PromptGenerationPreflight> =>
+  api.get(`/projects/${pid}/ai/generate-prompts/preflight`).then((r) => r.data);
+export interface PromptInputStatus {
+  outdated_count: number;
+  items: Array<{ segment_id: string; input_outdated: boolean; reasons: string[] }>;
+}
+export const getPromptInputStatus = (pid: string): Promise<PromptInputStatus> =>
+  api.get(`/projects/${pid}/ai/prompt-input-status`).then((r) => r.data);
 export const generatePrompts = (pid: string) =>
   api.post(`/projects/${pid}/ai/generate-prompts`).then((r) => r.data);
 export const regeneratePrompt = (pid: string, segmentId: string) =>

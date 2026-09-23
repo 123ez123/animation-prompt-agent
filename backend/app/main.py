@@ -167,6 +167,9 @@ async def _cleanup_orphaned_jobs():
             prev["stage"] = "error"
             prev["error"] = restart_error
             job.result = json.dumps(prev, ensure_ascii=False)
+            if job.kind == "video_blueprint_analyze":
+                video_blueprint.fail_interrupted_analysis(db, job, restart_error)
+                continue
             # Job 已中断时，资产卡也必须退出“生成中”。否则页面每次进入都会
             # 重新轮询这个历史失败 Job，并反复弹出同一条错误。
             if job.kind != "asset_image_generate":

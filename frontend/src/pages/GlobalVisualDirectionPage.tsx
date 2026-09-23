@@ -9,7 +9,7 @@ import {
   selectGlobalVisualSkill, selectGlobalVisualVersion, uploadGlobalVisualImage,
   listAssetStyleSkills, type AssetStyleSkill,
 } from "../api/client";
-import { isJobTerminal, jobStoppedMessage } from "../utils/jobLifecycle";
+import { ACTIVE_JOB_STATUSES, isJobTerminal, jobStoppedMessage } from "../utils/jobLifecycle";
 
 type VisualVersion = { id: string; image_path: string; prompt?: string; source?: string; created_at?: string };
 type VisualCard = {
@@ -55,7 +55,7 @@ export default function GlobalVisualDirectionPage() {
       setState(result.data);
       setVisualSkills(skills);
       const recovered: Record<string, boolean> = {};
-      jobs.filter((job) => ["pending", "running"].includes(job.status)).forEach((job) => {
+      jobs.filter((job) => ACTIVE_JOB_STATUSES.has(job.status)).forEach((job) => {
         if (job.kind === "global_visual_direction_draft") {
           recovered["draft-global"] = true;
           setDrafting(true);

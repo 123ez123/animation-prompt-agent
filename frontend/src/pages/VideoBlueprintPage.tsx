@@ -5,6 +5,7 @@ import { CopyOutlined, DeleteOutlined, PlayCircleOutlined, UploadOutlined } from
 import { analyzeVideoBlueprint, compileVideoBlueprintPrompt, deleteVideoBlueprintReference, getDocument, getJob, getProject, getVideoBlueprint, selectVideoBlueprintReference, uploadVideoBlueprintReference } from "../api/client";
 import PageHeader from "../components/layout/PageHeader";
 import ExpandableTextArea from "../components/common/ExpandableTextArea";
+import { isJobTerminal } from "../utils/jobLifecycle";
 
 const TRANSFER = [["camera", "运镜"], ["performance", "表演"], ["action", "动作"], ["blocking", "人物站位"], ["composition", "构图"], ["cuts", "切镜"], ["vfx", "特效"], ["rhythm", "节奏"]] as const;
 type WorkspaceSection = "reference" | "transfer" | "story" | "assets" | "prompt" | "detail";
@@ -31,7 +32,7 @@ export default function VideoBlueprintPage() {
   useEffect(() => { void load(); }, [load]);
   useEffect(() => {
     if (data.status !== "analyzing" || !pid) { setAnalysisJob(null); return; }
-    const poll = async () => { try { const job = await getJob(String(data.analysisJobId || "")); setAnalysisJob(job); if (["success", "failed"].includes(job.status)) void load(); } catch { void load(); } };
+    const poll = async () => { try { const job = await getJob(String(data.analysisJobId || "")); setAnalysisJob(job); if (isJobTerminal(job.status)) void load(); } catch { void load(); } };
     void poll(); const timer = window.setInterval(() => void poll(), 1800); return () => window.clearInterval(timer);
   }, [data.status, data.analysisJobId, pid, load]);
 
@@ -58,8 +59,8 @@ export default function VideoBlueprintPage() {
 
   const referenceContent = <>
     <Typography.Paragraph type="secondary">上传一个 5–30 秒的参考视频。每个视频保留独立的导演蓝图，可随时从左侧切换。</Typography.Paragraph>
-    <div className="video-blueprint-reference-list" aria-label="已上传的参考视频">{(data.references || []).map((reference: any) => <Button key={reference.id} type={reference.id === data.activeReferenceId ? "primary" : "default"} onClick={() => selectReference(reference.id)} disabled={busy}>{reference.sourceVideo?.name || "未命名视频"}{reference.status === "ready" ? " · 已分析" : ""}</Button>)}</div>
-    <Upload.Dragger accept="video/mp4,video/quicktime,video/webm,video/x-matroska" beforeUpload={upload} showUploadList={false} multiple={false} disabled={busy} style={{ padding: 8 }}><p className="ant-upload-drag-icon"><UploadOutlined /></p><p className="ant-upload-text">拖拽新的参考视频到这里，或点击选择文件</p><p className="ant-upload-hint">MP4 / MOV / WebM / MKV，5–30 秒，最大 250MB。新视频不会覆盖已有分析结果。</p></Upload.Dragger>
+    <div className="video-blueprint-reference-list" aria-label="已上传的参考视频">{(data.references || []).map((reference: any) => <Button key={reference.id} type={reference.id === data.activeReferenceId ? "primary" : "default"} onClick={() => selectReference(reference.id)} disabled={busy || data.status === "analyzing"}>{reference.sourceVideo?.name || "未命名视频"}{reference.status === "ready" ? " · 已分析" : ""}</Button>)}</div>
+    <Upload.Dragger accept="video/mp4,video/quicktime,video/webm,video/x-matroska" beforeUpload={upload} showUploadList={false} multiple={false} disabled={busy || data.status === "analyzing"} style={{ padding: 8 }}><p className="ant-upload-drag-icon"><UploadOutlined /></p><p className="ant-upload-text">拖拽新的参考视频到这里，或点击选择文件</p><p className="ant-upload-hint">MP4 / MOV / WebM / MKV，5–30 秒，最大 250MB。新视频不会覆盖已有分析结果。</p></Upload.Dragger>
     {source.path && <div className="video-blueprint-source"><video controls preload="metadata" src={`/files/${pid}/${source.path}`} /><div className="video-blueprint-source-actions"><Tag color="blue">{source.name} · {source.duration}s · {source.fps}fps</Tag><Button type="primary" icon={<PlayCircleOutlined />} loading={busy || data.status === "analyzing"} onClick={analyze}>{data.status === "analyzing" ? "分析中…" : blueprint ? "重新分析当前视频" : "开始分析"}</Button><Popconfirm title="删除当前参考视频？" description="将删除该视频、它的分析结果和抽帧缓存；不会影响项目、资产或其他参考视频。" okText="删除" cancelText="保留" okButtonProps={{ danger: true }} onConfirm={deleteReference}><Button danger icon={<DeleteOutlined />} disabled={busy || data.status === "analyzing"}>删除当前视频</Button></Popconfirm></div></div>}
     {data.status === "analyzing" && <Card size="small" className="video-blueprint-progress-card"><Typography.Text strong>正在反推导演蓝图</Typography.Text><Typography.Paragraph type="secondary" style={{ margin: "4px 0 8px" }}>{analysisJob?.result?.message || "正在准备分析任务…"}</Typography.Paragraph><Progress percent={Math.max(8, (activeStage + 1) * 18)} showInfo={false} status="active" strokeColor={{ from: "#38bdf8", to: "#818cf8" }} /><Steps current={activeStage} size="small" responsive items={stageLabels.map((title, index) => ({ title, description: index === activeStage ? "进行中" : undefined }))} style={{ marginTop: 12 }} /><Typography.Paragraph type="secondary" style={{ fontSize: 12, margin: "10px 0 0" }}>运行日志：{source.duration}s · {source.fps}fps · {source.totalFrames} 帧{analysisJob?.result?.candidate_count !== undefined ? ` · 已发现 ${analysisJob.result.candidate_count} 个候选切点` : ""}</Typography.Paragraph></Card>}
     {data.error && <Typography.Paragraph type="danger" style={{ marginTop: 10 }}>{data.error}</Typography.Paragraph>}{blueprint && <Button type="primary" onClick={() => setActiveSection("transfer")} style={{ marginTop: 18 }}>下一步：选择借用维度</Button>}

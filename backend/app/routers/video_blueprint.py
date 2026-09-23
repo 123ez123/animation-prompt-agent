@@ -18,6 +18,7 @@ from ..database import SessionLocal, get_db
 from ..models import Document, Job, Project
 from ..services.ai_clients import vision_client
 from ..services.operation_logs import add_operation_log
+from ..services.job_submission import request_fingerprint, stamp_submission
 from ..services.storage import project_data_dir
 from ..services.video_reverse import VIDEO_EXTENSIONS, extract_frames, motion_activity_candidates, probe_video, sampling_plan, scene_candidates
 
@@ -61,6 +62,23 @@ def _save(db: Session, pid: str, data: dict[str, Any], doc: Document | None = No
     return doc
 
 
+def fail_interrupted_analysis(db: Session, job: Job, error: str, *, retry_hint: str = "参考视频已保留，请重新分析。") -> bool:
+    """Release a reverse-video document still pointing at an interrupted job."""
+    doc = _document(db, job.project_id)
+    state = _state(doc)
+    if state.get("status") != "analyzing" or state.get("analysisJobId") != job.id:
+        return False
+    state.update({
+        "status": "failed",
+        "analysisJobId": "",
+        "error": f"{error}。{retry_hint}",
+        "updatedAt": datetime.now().isoformat(timespec="seconds"),
+    })
+    _archive_active(state)
+    _save(db, job.project_id, state, doc)
+    return True
+
+
 _REFERENCE_FIELDS = ("status", "sourceVideo", "blueprint", "generatedPrompt", "error", "analysisJobId", "analysisFrames", "storyText", "selectedTransferTypes", "assetBindings", "targetModel", "updatedAt")
 
 def _snapshot(state: dict[str, Any]) -> dict[str, Any]:
@@ -82,9 +100,22 @@ def _activate(state: dict[str, Any], reference: dict[str, Any]) -> None:
     state["activeReferenceId"] = reference["id"]
 
 
+def _ensure_analysis_idle(state: dict[str, Any]) -> None:
+    if state.get("status") == "analyzing":
+        raise HTTPException(409, "参考视频正在分析，请等待任务结束后再修改参考视频")
+
+
+def _owned_analysis_state(db: Session, pid: str, job_id: str, source_path: str) -> tuple[Document, dict[str, Any]]:
+    doc = _document(db, pid)
+    state = _state(doc)
+    if not doc or state.get("status") != "analyzing" or state.get("analysisJobId") != job_id or (state.get("sourceVideo") or {}).get("path") != source_path:
+        raise RuntimeError("参考视频或分析任务已变化，旧任务结果不会覆盖当前蓝图")
+    return doc, state
+
+
 @router.post("/select/{reference_id}")
 def select_reference(pid: str, reference_id: str, db: Session = Depends(get_db)):
-    doc = _document(db, pid); state = _state(doc); _archive_active(state)
+    doc = _document(db, pid); state = _state(doc); _ensure_analysis_idle(state); _archive_active(state)
     reference = next((item for item in state.get("references") or [] if str(item.get("id")) == reference_id), None)
     if not reference: raise HTTPException(404, "参考视频不存在")
     _activate(state, reference); saved = _save(db, pid, state, doc); db.commit()
@@ -94,7 +125,7 @@ def select_reference(pid: str, reference_id: str, db: Session = Depends(get_db))
 @router.delete("/references/{reference_id}")
 def delete_reference(pid: str, reference_id: str, db: Session = Depends(get_db)):
     """Delete only one reference video's data; never touches project assets."""
-    doc = _document(db, pid); state = _state(doc); _archive_active(state)
+    doc = _document(db, pid); state = _state(doc); _ensure_analysis_idle(state); _archive_active(state)
     refs = list(state.get("references") or [])
     reference = next((item for item in refs if str(item.get("id")) == reference_id), None)
     if not reference:
@@ -123,13 +154,25 @@ def delete_reference(pid: str, reference_id: str, db: Session = Depends(get_db))
 @router.get("")
 def get_blueprint(pid: str, db: Session = Depends(get_db)):
     doc = _document(db, pid)
-    return {"data": _state(doc), "version": int(doc.version or 0) if doc else 0}
+    state = _state(doc)
+    if state.get("status") == "analyzing" and state.get("analysisJobId"):
+        job = db.query(Job).filter_by(id=state["analysisJobId"], project_id=pid, kind="video_blueprint_analyze").first()
+        if job and job.status in {"success", "failed", "canceled", "unknown", "resubmit_allowed"}:
+            uncertain = job.status == "unknown"
+            message = "分析任务状态待确认" if uncertain else (job.error or "分析任务已结束，但结果未保存")
+            hint = "参考视频已保留；请先在任务中心确认供应商状态，暂勿重复分析。" if uncertain else "参考视频已保留，请重新分析。"
+            if fail_interrupted_analysis(db, job, message, retry_hint=hint):
+                db.commit()
+                doc = _document(db, pid)
+                state = _state(doc)
+    return {"data": state, "version": int(doc.version or 0) if doc else 0}
 
 
 @router.post("/upload")
 async def upload_reference_video(pid: str, file: UploadFile = File(...), db: Session = Depends(get_db)):
     if not db.query(Project).filter_by(id=pid).first():
         raise HTTPException(404, "项目不存在")
+    _ensure_analysis_idle(_state(_document(db, pid)))
     suffix = Path(file.filename or "").suffix.lower()
     if suffix not in VIDEO_EXTENSIONS:
         raise HTTPException(400, "参考视频仅支持 MP4、MOV、WebM 或 MKV")
@@ -148,6 +191,11 @@ async def upload_reference_video(pid: str, file: UploadFile = File(...), db: Ses
         raise HTTPException(400, str(exc)) from exc
     doc = _document(db, pid)
     state = _state(doc)
+    try:
+        _ensure_analysis_idle(state)
+    except HTTPException:
+        path.unlink(missing_ok=True)
+        raise
     _archive_active(state)
     ref_id = f"ref_{secrets.token_hex(5)}"
     state.update({"status": "uploaded", "sourceVideo": {"path": relative, "name": file.filename or path.name, **metadata}, "blueprint": None, "generatedPrompt": "", "error": "", "analysisJobId": "", "activeReferenceId": ref_id})
@@ -170,6 +218,12 @@ async def analyze(pid: str, db: Session = Depends(get_db)):
     if state.get("status") == "analyzing":
         raise HTTPException(409, "该参考视频正在分析")
     job = Job(id=f"job_{secrets.token_hex(6)}", project_id=pid, kind="video_blueprint_analyze", status="running", result=json.dumps({"stage": "queued", "message": "准备读取视频元数据"}, ensure_ascii=False))
+    stamp_submission(
+        job,
+        fingerprint=request_fingerprint({"kind": "video_blueprint_analyze", "source_path": source["path"], "reference_id": state.get("activeReferenceId")}),
+        provider="vision_llm",
+        resume_data={"source_path": source["path"], "reference_id": state.get("activeReferenceId")},
+    )
     db.add(job)
     state["status"], state["error"], state["analysisJobId"] = "analyzing", "", job.id
     _save(db, pid, state, doc)
@@ -368,8 +422,10 @@ async def _verify_cut_candidates(
 
 async def _run_analysis(pid: str, job_id: str) -> None:
     db = SessionLocal()
+    source_path = ""
     try:
         doc = _document(db, pid); state = _state(doc); source = state["sourceVideo"]
+        source_path = str(source.get("path") or "")
         job = db.query(Job).filter_by(id=job_id).first()
         def stage(name: str, message: str, **detail: Any) -> None:
             if job:
@@ -429,13 +485,17 @@ async def _run_analysis(pid: str, job_id: str) -> None:
         blueprint = _normalise_blueprint(raw, metadata, candidates, verified_transitions)
         # A prompt compiled from an older Blueprint must never survive a new
         # analysis and appear current in the UI.
-        state.update({"status": "ready", "blueprint": blueprint, "generatedPrompt": "", "analysisFrames": {"global": global_frames, "motion": motion_frames, "temporal": temporal_frames, "verification": verify_frames}, "error": "", "analysisJobId": "", "updatedAt": datetime.now().isoformat(timespec="seconds")})
-        _archive_active(state); _save(db, pid, state, doc)
+        current_doc, current_state = _owned_analysis_state(db, pid, job_id, source_path)
+        current_state.update({"status": "ready", "blueprint": blueprint, "generatedPrompt": "", "analysisFrames": {"global": global_frames, "motion": motion_frames, "temporal": temporal_frames, "verification": verify_frames}, "error": "", "analysisJobId": "", "updatedAt": datetime.now().isoformat(timespec="seconds")})
+        _archive_active(current_state); _save(db, pid, current_state, current_doc)
         job.status, job.result = "success", json.dumps({"stage": "done", "message": "参考视频分析完成", "shot_count": len(blueprint["shots"])}, ensure_ascii=False)
         add_operation_log(db, project_id=pid, action="video_blueprint.analyze", message="参考视频分析完成", detail={"job_id": job_id, "shots": len(blueprint["shots"])})
         db.commit()
     except Exception as exc:
-        doc = _document(db, pid); state = _state(doc); state.update({"status": "failed", "error": str(exc)[:600]}); _save(db, pid, state, doc)
+        doc = _document(db, pid); state = _state(doc)
+        if state.get("analysisJobId") == job_id and (state.get("sourceVideo") or {}).get("path") == source_path:
+            state.update({"status": "failed", "error": str(exc)[:600], "analysisJobId": ""})
+            _archive_active(state); _save(db, pid, state, doc)
         job = db.query(Job).filter_by(id=job_id).first()
         if job: job.status, job.error, job.result = "failed", str(exc)[:600], json.dumps({"stage": "error"}, ensure_ascii=False)
         db.commit()

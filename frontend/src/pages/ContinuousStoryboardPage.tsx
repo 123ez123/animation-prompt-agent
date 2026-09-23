@@ -51,6 +51,7 @@ export default function ContinuousStoryboardPage() {
   const [loading, setLoading] = useState(true);
   const [planning, setPlanning] = useState(false);
   const [prompting, setPrompting] = useState(false);
+  const [confirming, setConfirming] = useState(false);
   const [saving, setSaving] = useState(false);
   const [activeGroupId, setActiveGroupId] = useState("");
   const [mode, setMode] = useState<ContinuousStoryboardMode>("bw");
@@ -84,6 +85,7 @@ export default function ContinuousStoryboardPage() {
   const totalGroups = state?.groups.length || 0;
   const renderedGroups = state?.groups.filter((group) => !!groupSheet(group, mode)).length || 0;
   const promptsReady = state?.image_prompt_status === "ready";
+  const planConfirmed = state?.planning_status === "confirmed";
   const hasPartialPrompts = Boolean(state?.groups.some((group) => group.image_prompt_versions?.length));
   const activePromptReady = Boolean(
     activeGroup?.image_prompt_versions?.some((item: any) => item?.mode === mode)
@@ -180,13 +182,16 @@ export default function ContinuousStoryboardPage() {
 
   const confirmPlan = async () => {
     if (!pid) return;
+    setConfirming(true);
     try {
       const result = await confirmContinuousStoryboardPlan(pid);
       setVersion(result.version);
       setState((previous) => previous ? { ...previous, planning_status: "confirmed" } : previous);
-      message.success("分镜规划已确认，可以开始出图");
+      message.success("分镜规划已确认，可以生成宫格提示词");
     } catch (error: any) {
       message.error(error?.response?.data?.detail || "确认规划失败");
+    } finally {
+      setConfirming(false);
     }
   };
 
@@ -272,19 +277,20 @@ export default function ContinuousStoryboardPage() {
       <PageHeader
         icon={<PictureOutlined />}
         title={`${project?.name || "项目"} · 连续分镜`}
-        subtitle="为单集生成一张完整的 4/9/16 格连续分镜板和配套视频提示词；不在此页面生成视频。"
+        subtitle="为单集生成 4/9/16 格连续分镜板和配套视频提示词；本页生成分镜图片，不生成视频。"
         breadcrumb={[{ label: "项目列表", path: "/" }, { label: project?.name || "项目" }]}
         extra={<Space wrap className="production-sequence-actions">
           <Button onClick={() => navigate(`/projects/${pid}/prompts`)}>返回提示词</Button>
           <Button type={!state?.groups.length ? "primary" : "default"} icon={<RobotOutlined />} loading={planning} onClick={createPlan}>① 自动规划本集</Button>
-          <Button type={state?.groups.length && !promptsReady ? "primary" : "default"} icon={<RobotOutlined />} loading={prompting} disabled={!state?.groups.length || !!job} onClick={compileImagePrompts}>② 生成全部宫格提示词</Button>
-          <Button type={promptsReady ? "primary" : "default"} icon={<PlayCircleOutlined />} disabled={!state?.groups.length || !promptsReady || !!job} onClick={renderAll}>③ 批量生成图片</Button>
+          <Button type={state?.groups.length && !planConfirmed ? "primary" : "default"} icon={<CheckCircleOutlined />} loading={confirming} disabled={!state?.groups.length || !!job || !!state?.source_stale} onClick={confirmPlan}>② {planConfirmed ? "规划已确认" : "确认规划"}</Button>
+          <Button type={planConfirmed && !promptsReady ? "primary" : "default"} icon={<RobotOutlined />} loading={prompting} disabled={!planConfirmed || !!job || !!state?.source_stale} onClick={compileImagePrompts}>③ 生成全部宫格提示词</Button>
+          <Button type={planConfirmed && promptsReady ? "primary" : "default"} icon={<PlayCircleOutlined />} disabled={!planConfirmed || !state?.groups.length || !promptsReady || !!job || !!state?.source_stale} onClick={renderAll}>④ 批量生成图片</Button>
         </Space>}
       />
 
       {job && <Alert type="info" showIcon message={job.label} description={<Space direction="vertical" style={{ width: "100%" }}><span>{job.message || `任务 ${job.id} 正在后台运行；刷新页面后可继续从任务列表恢复状态。`}</span>{typeof job.referenceCount === "number" && <Typography.Text type="secondary">已装载 {job.referenceCount} 张有效参考图</Typography.Text>}<Progress percent={Math.max(8, Math.round((renderedGroups / Math.max(totalGroups, 1)) * 100))} status="active" /></Space>} style={{ marginBottom: 16 }} />}
       {state?.source_stale && <Alert type="warning" showIcon message="上游内容已变化" description={`${state.source_stale_reason}。建议重新规划；旧的分镜图片不会被删除。`} style={{ marginBottom: 16 }} />}
-      {state?.groups.length ? <Alert className={promptsReady || hasPartialPrompts ? "compact-success-alert" : undefined} type={promptsReady || hasPartialPrompts ? "success" : "info"} showIcon message="先写提示词，再生成图片" description={promptsReady ? "本集宫格提示词已就绪：可在中间逐张查看；确认后选择黑白或彩色并生成图片。" : hasPartialPrompts ? "已完成的宫格提示词可先查看并逐张出图；其余宫格可稍后继续生成。" : "① 自动规划本集；② 点击“生成本集宫格提示词”，AI 会先通读本集再写完所有宫格提示词；③ 逐张查看后再出图。"} style={{ marginBottom: 16 }} /> : null}
+      {state?.groups.length ? <Alert className={planConfirmed && (promptsReady || hasPartialPrompts) ? "compact-success-alert" : undefined} type={!planConfirmed ? "warning" : promptsReady || hasPartialPrompts ? "success" : "info"} showIcon message={!planConfirmed ? "规划尚未确认" : "先写提示词，再生成图片"} description={!planConfirmed ? "请先查看各组镜头规划并点击“② 确认规划”。修改规划并保存后需要重新确认。" : promptsReady ? "本集宫格提示词已就绪：可在中间逐张查看，选择黑白或彩色并生成图片。" : hasPartialPrompts ? "已完成的宫格提示词可先查看并逐张出图；其余宫格可稍后继续生成。" : "点击“③ 生成全部宫格提示词”，逐张查看后再出图。"} style={{ marginBottom: 16 }} /> : null}
 
       {!state?.groups.length ? (
         <Card style={{ textAlign: "center", padding: 48 }}>
@@ -303,7 +309,7 @@ export default function ContinuousStoryboardPage() {
           </Card>
 
           {activeGroup && <Space className="continuous-storyboard-main" direction="vertical" size={16} style={{ width: "100%" }}>
-            <Card className="continuous-storyboard-main-card" size="small" title={<Space wrap><Typography.Text strong>{activeGroup.group_id} · {activeGroup.title}</Typography.Text><Tag>{activeGroup.layout}</Tag></Space>} extra={<Space wrap><Segmented size="small" value={mode} onChange={(value) => setMode(value as ContinuousStoryboardMode)} options={[{ label: "黑白", value: "bw" }, { label: "彩色", value: "color" }]} /><Button type="primary" icon={<ReloadOutlined />} disabled={!!job || !activePromptReady} onClick={() => renderGroup(activeGroup.group_id)}>生成此宫格</Button><Tooltip title="下载宫格、视频提示词和镜头 JSON"><Button icon={<DownloadOutlined />} onClick={exportGroup}>导出</Button></Tooltip></Space>}>
+            <Card className="continuous-storyboard-main-card" size="small" title={<Space wrap><Typography.Text strong>{activeGroup.group_id} · {activeGroup.title}</Typography.Text><Tag>{activeGroup.layout}</Tag></Space>} extra={<Space wrap><Segmented size="small" value={mode} onChange={(value) => setMode(value as ContinuousStoryboardMode)} options={[{ label: "黑白", value: "bw" }, { label: "彩色", value: "color" }]} /><Button type="primary" icon={<ReloadOutlined />} disabled={!!job || !planConfirmed || !activePromptReady || !!state?.source_stale} onClick={() => renderGroup(activeGroup.group_id)}>生成此宫格</Button><Tooltip title="下载宫格、视频提示词和镜头 JSON"><Button icon={<DownloadOutlined />} onClick={exportGroup}>导出</Button></Tooltip></Space>}>
               <Alert type="info" showIcon message="一组即一张宫格图" description="模型直接生成一张完整的 4/9/16 格分镜板；每一格均为 16:9。不会先生成散格再作为主要产物拼接。跨场景接续时，下一张板的首格会由上一张板末格强制回填。" style={{ marginBottom: 12 }} />
               <div className={`continuous-storyboard-sheet${activeGroupGenerating ? " continuous-storyboard-sheet--generating" : ""}`}>
                 {groupSheet(activeGroup, mode) ? <img src={resolveUrl(groupSheet(activeGroup, mode), pid || "")} alt={`${activeGroup.group_id} 连续多宫格分镜板`} /> : <div className="continuous-storyboard-sheet-placeholder">待生成一张 {activeGroup.panel_capacity} 格连续分镜板</div>}
@@ -312,7 +318,7 @@ export default function ContinuousStoryboardPage() {
             </Card>
 
             <Card size="small" title="本张宫格的生成提示词">
-              <Typography.Paragraph type="secondary" style={{ fontSize: 12 }}>这是点击“生成此宫格”时实际发送给图片模型的提示词。生成前可完整查看，但不能在此页直接出图。</Typography.Paragraph>
+              <Typography.Paragraph type="secondary" style={{ fontSize: 12 }}>这是点击“生成此宫格”时实际发送给图片模型的提示词。确认规划后可在本页查看并出图。</Typography.Paragraph>
               <TextArea aria-label="本张宫格的生成提示词" value={imagePrompt} readOnly autoSize={{ minRows: 8, maxRows: 18 }} placeholder="请先点击“生成本集宫格提示词”…" style={{ fontFamily: "inherit", lineHeight: 1.65 }} />
             </Card>
 

@@ -1295,6 +1295,10 @@ async def compile_image_prompts(pid: str, db: Session = Depends(get_db)):
     doc, state = _read_doc(db, pid, KIND)
     if not doc or not state.get("groups"):
         raise HTTPException(400, "请先生成连续分镜规划")
+    if state.get("planning_status") != "confirmed":
+        raise HTTPException(400, "请先检查并确认连续分镜规划，再生成宫格提示词")
+    if _source_is_stale(db, pid, state):
+        raise HTTPException(409, "上游内容已变化，请重新规划并确认后再生成宫格提示词")
     fingerprint = request_fingerprint({"kind": "continuous_storyboard_compile_image_prompts", "document_version": int(doc.version or 0), "source_fingerprint": state.get("episode_source_fingerprint")})
     existing = find_active_duplicate(db, pid, "continuous_storyboard_compile_image_prompts", fingerprint)
     if existing:
@@ -1322,14 +1326,29 @@ def save_plan(pid: str, body: dict, db: Session = Depends(get_db)):
         if not isinstance(group, dict) or len(group.get("panels", [])) > MAX_PANELS_PER_GROUP:
             raise HTTPException(400, f"每个分镜组最多 {MAX_PANELS_PER_GROUP} 格")
     _normalize_scale_relations(incoming)
-    # A changed height/scale plan makes previously compiled image prompts stale.
-    incoming["image_prompt_status"] = "stale"
-    for group in incoming["groups"]:
-        group["current_image_prompt_version"] = {}
     with _lock(pid):
-        doc, _state = _read_doc(db, pid, KIND)
+        doc, previous = _read_doc(db, pid, KIND)
         if doc and expected_version is not None and int(expected_version) != int(doc.version or 0):
             raise HTTPException(409, "连续分镜规划已被其他页面修改，请刷新后重试")
+        # The page also saves the image provider here. A provider-only change
+        # must not silently revoke an approved plan or invalidate prompts.
+        def plan_shape(value: dict) -> dict:
+            return {
+                "groups": [{key: item for key, item in group.items() if key != "source_stale"} for group in value.get("groups", [])],
+                "character_scale_specs": value.get("character_scale_specs", []),
+                "scene_continuity_specs": value.get("scene_continuity_specs", []),
+            }
+
+        if stable_fingerprint(plan_shape(incoming)) != stable_fingerprint(plan_shape(previous)):
+            incoming["planning_status"] = "draft"
+            incoming.pop("confirmed_at", None)
+            incoming["image_prompt_status"] = "stale"
+            for group in incoming["groups"]:
+                group["current_image_prompt_version"] = {}
+        else:
+            incoming["planning_status"] = previous.get("planning_status", "draft")
+            incoming["confirmed_at"] = previous.get("confirmed_at")
+            incoming["image_prompt_status"] = previous.get("image_prompt_status", "not_generated")
         incoming["updated_at"] = _now()
         saved = _write_doc(db, pid, incoming, doc)
         add_operation_log(db, project_id=pid, action="continuous_storyboard.plan.save", message="保存连续分镜规划", detail={"group_count": len(incoming["groups"])})
@@ -1344,6 +1363,8 @@ def confirm_plan(pid: str, db: Session = Depends(get_db)):
         doc, state = _read_doc(db, pid, KIND)
         if not doc or not state.get("groups"):
             raise HTTPException(400, "请先生成连续分镜规划")
+        if _source_is_stale(db, pid, state):
+            raise HTTPException(409, "上游内容已变化，请重新规划后再确认")
         state["planning_status"] = "confirmed"
         state["confirmed_at"] = _now()
         saved = _write_doc(db, pid, state, doc)
@@ -1360,7 +1381,7 @@ async def render_group(pid: str, group_id: str, body: dict, db: Session = Depend
     if mode not in VALID_MODES:
         raise HTTPException(400, "mode 只能是 bw 或 color")
     doc, state = _read_doc(db, pid, KIND)
-    if not doc or state.get("planning_status") not in {"confirmed", "draft"}:
+    if not doc or state.get("planning_status") != "confirmed":
         raise HTTPException(400, "请先生成并确认连续分镜规划")
     if _source_is_stale(db, pid, state):
         raise HTTPException(409, "剧本、导演、资产或场景锚图已变化；请重新规划并生成宫格提示词后再出图")
@@ -1460,6 +1481,10 @@ async def render_panel(pid: str, panel_id: str, body: dict, db: Session = Depend
     if mode not in VALID_MODES:
         raise HTTPException(400, "mode 只能是 bw 或 color")
     _doc, state = _read_doc(db, pid, KIND)
+    if state.get("planning_status") != "confirmed":
+        raise HTTPException(400, "请先确认连续分镜规划")
+    if _source_is_stale(db, pid, state):
+        raise HTTPException(409, "上游内容已变化，请重新规划并确认后再出图")
     group, _panel = _find_panel(state, panel_id)
     fingerprint = request_fingerprint({"target": panel_id, "kind": "continuous_storyboard_render_panel", "mode": mode, "provider": provider})
     existing = find_active_duplicate(db, pid, "continuous_storyboard_render_panel", fingerprint, str(body.get("client_request_id") or ""))
@@ -1594,6 +1619,8 @@ async def batch_render(pid: str, body: dict, db: Session = Depends(get_db)):
     if mode not in VALID_MODES:
         raise HTTPException(400, "mode 只能是 bw 或 color")
     _doc, state = _read_doc(db, pid, KIND)
+    if state.get("planning_status") != "confirmed":
+        raise HTTPException(400, "请先确认连续分镜规划")
     if not state or _source_is_stale(db, pid, state):
         raise HTTPException(409, "剧本、导演、资产或场景锚图已变化；请重新规划并生成宫格提示词后再批量出图")
     group_ids = [str(item.get("group_id")) for item in state.get("groups", []) if item.get("status") != "approved"]

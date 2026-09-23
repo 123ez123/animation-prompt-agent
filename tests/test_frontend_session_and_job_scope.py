@@ -134,7 +134,8 @@ def test_phase_one_workspace_polish_preserves_readability_and_action_hierarchy()
     assert ".page-header-left {\n    flex-basis: auto;" in styles
     assert "grid-template-columns: 240px minmax(0, 1fr)" in styles
     assert 'className="production-sequence-actions"' in continuous
-    assert 'type={promptsReady ? "primary" : "default"}' in continuous
+    assert 'type={planConfirmed && promptsReady ? "primary" : "default"}' in continuous
+    assert 'disabled={!planConfirmed || !state?.groups.length || !promptsReady || !!job || !!state?.source_stale}' in continuous
     assert 'aria-label="选择连续分镜剧情段"' in continuous
     assert 'className="compact-success-alert"' in music
     assert 'className="compact-success-alert"' in art

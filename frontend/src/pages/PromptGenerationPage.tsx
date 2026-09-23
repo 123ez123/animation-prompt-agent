@@ -6,6 +6,7 @@ import {
   Button,
   Tag,
   Progress,
+  Alert,
   App,
   Spin,
   Space,
@@ -18,12 +19,16 @@ import {
   Input,
   Pagination,
 } from "antd";
-import { RobotOutlined, CopyOutlined, CheckCircleOutlined, DeleteOutlined, LoadingOutlined, FormOutlined, ReloadOutlined, StopOutlined, PictureOutlined, CommentOutlined } from "@ant-design/icons";
+import { RobotOutlined, CopyOutlined, CheckCircleOutlined, DeleteOutlined, LoadingOutlined, FormOutlined, ReloadOutlined, StopOutlined, PictureOutlined, NodeIndexOutlined, CommentOutlined } from "@ant-design/icons";
 import {
   getProject,
   getDocument,
   saveDocument,
   generatePrompts,
+  getPromptGenerationPreflight,
+  type PromptGenerationPreflight,
+  getPromptInputStatus,
+  type PromptInputStatus,
   regeneratePrompt,
   rewriteVideoPromptByFeedback,
   deletePromptCard,
@@ -76,6 +81,8 @@ export default function PromptGenerationPage() {
   const promptRevisionRef = useRef(0);
   const saveInFlightRef = useRef(false);
   const [loading, setLoading] = useState(true);
+  const [preflight, setPreflight] = useState<PromptGenerationPreflight | null>(null);
+  const [inputStatus, setInputStatus] = useState<PromptInputStatus | null>(null);
   const [saving, setSaving] = useState(false);
   const [isDirty, setIsDirty] = useState(false);
   const [copiedId, setCopiedId] = useState<string | null>(null);
@@ -133,13 +140,17 @@ export default function PromptGenerationPage() {
     if (!pid) return;
     setLoading(true);
     try {
-      const [proj, doc, skillDoc, skills] = await Promise.all([
+      const [proj, doc, skillDoc, skills, prerequisiteStatus, promptInputs] = await Promise.all([
         getProject(pid),
         getDocument(pid, "prompts"),
         getDocument(pid, "video_prompt_skill"),
         listVideoPromptSkills(),
+        getPromptGenerationPreflight(pid).catch(() => ({ ready: false, blockers: [{ code: "preflight_unavailable", message: "无法核对生成前置条件，请刷新页面后重试", path: "analyze" }] } as PromptGenerationPreflight)),
+        getPromptInputStatus(pid).catch(() => null),
       ]);
       setProject(proj);
+      setPreflight(prerequisiteStatus);
+      setInputStatus(promptInputs);
       const data = doc.data || { prompts: [] };
       setPrompts(data.prompts || []);
       setDocVersion(doc.version || 0);
@@ -149,7 +160,9 @@ export default function PromptGenerationPage() {
       setVideoPromptSkillId(skillDoc.data?.skill_id || "animation");
       setVideoPromptSkillVersion(skillDoc.version || 0);
       setIsDirty(false);
-    } catch {}
+    } catch {
+      setPreflight({ ready: false, blockers: [{ code: "preflight_unavailable", message: "无法核对生成前置条件，请刷新页面后重试", path: "analyze" }] });
+    }
     setLoading(false);
   }, [pid]);
 
@@ -187,6 +200,9 @@ export default function PromptGenerationPage() {
   const handleGenerate = async () => {
     if (!pid) return;
     try {
+      const currentPreflight = await getPromptGenerationPreflight(pid);
+      setPreflight(currentPreflight);
+      if (!currentPreflight.ready) return;
       const res = await generatePrompts(pid);
       startTracking(res.job_id, "generate_prompts", pid);
       void taskStatus.refresh();
@@ -294,6 +310,7 @@ export default function PromptGenerationPage() {
         setDocVersion(res.version);
       }
       setIsDirty(false);
+      void getPromptInputStatus(pid).then(setInputStatus).catch(() => undefined);
       operationReceipt.recordSuccess(`${segId} 提示词已重新生成`, "新提示词已经写入并保存");
       message.success(`${segId} 已重新生成`);
     } catch (e: any) {
@@ -336,6 +353,7 @@ export default function PromptGenerationPage() {
         setDocVersion(result.version);
       }
       setIsDirty(false);
+      void getPromptInputStatus(pid).then(setInputStatus).catch(() => undefined);
       setFeedbackPrompt(null);
       setFeedbackText("");
       operationReceipt.recordSuccess(
@@ -411,7 +429,7 @@ export default function PromptGenerationPage() {
                 options={videoPromptSkills.map((skill) => ({ value: skill.id, label: skill.name }))}
               />
             </Tooltip>
-            <Button icon={<RobotOutlined />} onClick={handleGenerate} loading={jobRunning} disabled={jobRunning}>
+            <Button icon={<RobotOutlined />} onClick={handleGenerate} loading={jobRunning} disabled={jobRunning || !preflight?.ready}>
               {jobRunning ? "AI 生成中..." : "生成提示词"}
             </Button>
             {jobRunning && (
@@ -429,14 +447,46 @@ export default function PromptGenerationPage() {
             >
               {saving ? "保存中…" : isDirty ? "立即保存 *" : "已保存"}
             </Button>
+            <Button icon={<NodeIndexOutlined />} disabled={jobRunning} onClick={() => navigate(`/projects/${pid}/storyboard`)}>
+              无限画布（主线）
+            </Button>
             <Button icon={<PictureOutlined />} disabled={jobRunning} onClick={() => navigate(`/projects/${pid}/continuous-storyboard`)}>
-              连续分镜
+              连续分镜（可选）
             </Button>
           </Space>
         }
       />
 
       <PersistentOperationReceipt receipt={operationReceipt.receipt} onClose={operationReceipt.clear} />
+
+      {preflight && !preflight.ready && !jobRunning && (
+        <Alert
+          type="warning"
+          showIcon
+          message="生成提示词前还需完成"
+          description={
+            <Space direction="vertical" size={6}>
+              {preflight.blockers.map((blocker) => <span key={blocker.code}>{blocker.message}</span>)}
+              {preflight.blockers[0]?.code !== "preflight_unavailable" && (
+                <Button size="small" onClick={() => navigate(`/projects/${pid}/${preflight.blockers[0].path}`)}>
+                  前往{preflight.blockers[0].path === "director" ? "导演阐述" : "剧本分析"}
+                </Button>
+              )}
+            </Space>
+          }
+          style={{ marginBottom: 16 }}
+        />
+      )}
+
+      {!!inputStatus?.outdated_count && !jobRunning && (
+        <Alert
+          type="warning"
+          showIcon
+          message={`${inputStatus.outdated_count} 段提示词的上游内容已变化`}
+          description="导演阐述、剧本、资产或视觉定调与生成时不同。旧提示词仍可查看和编辑；进入画布制作前请核对并重新生成相关段落。"
+          style={{ marginBottom: 16 }}
+        />
+      )}
 
       {/* AI running banner */}
       {jobRunning && (
@@ -507,8 +557,8 @@ export default function PromptGenerationPage() {
           textAlign: "center", padding: 40,
           border: "1px solid var(--border-default)", background: "var(--bg-card)",
         }}>
-          <Empty description="尚未生成提示词。请先完成剧本分析，再点击「生成提示词」。">
-            <Button type="primary" icon={<RobotOutlined />} onClick={handleGenerate} loading={jobRunning}>
+          <Empty description={preflight?.ready ? "尚未生成提示词。点击「生成提示词」开始制作。" : "请先完成上方提示的前置步骤。"}>
+            <Button type="primary" icon={<RobotOutlined />} onClick={handleGenerate} loading={jobRunning} disabled={!preflight?.ready}>
               生成提示词
             </Button>
           </Empty>
@@ -584,6 +634,7 @@ export default function PromptGenerationPage() {
                     <Space size={8}>
                       <Badge status={isCurrent ? "processing" : (wasJustDone ? "success" : "default")} />
                       <Tag color="blue">{item.segment_id}</Tag>
+                      {inputStatus?.items.find((status) => status.segment_id === item.segment_id)?.input_outdated && <Tag color="orange">来源已变化</Tag>}
                       <Tag color="gold">{item.duration}s</Tag>
                       <Typography.Text style={{ color: "var(--text-secondary)", fontSize: 13 }}>
                         {item.scene}

@@ -898,12 +898,19 @@ def _require_video_prompt_skill(db: Session, pid: str) -> tuple[str, str]:
 def _video_prompt_provenance(
     *, skill_id: str, skill_text: str, visual_style: str,
     segment: dict, asset_map: dict[str, dict], art_anchors: dict[str, dict],
+    director_overview: str = "", global_visual_text: str = "", full_script: str = "",
 ) -> dict:
     assets = []
     for asset_id in segment.get("asset_ids", []):
         asset = asset_map.get(asset_id) or {}
         assets.append({
             "asset_id": asset_id,
+            "type": asset.get("type", ""),
+            "name": asset.get("name", ""),
+            "notes": asset.get("notes", ""),
+            "gen_prompt": asset.get("gen_prompt", ""),
+            "voice_profile": asset.get("voice_profile", ""),
+            "sample_text": asset.get("sample_text", ""),
             "path": asset.get("path", ""),
             "status": asset.get("status", ""),
             "canonical_height_m": canonical_height_m(asset, asset_map),
@@ -917,6 +924,10 @@ def _video_prompt_provenance(
         "video_prompt_skill_id": skill_id,
         "video_prompt_skill_hash": stable_fingerprint(skill_text),
         "project_visual_style_hash": stable_fingerprint(visual_style),
+        "director_overview_hash": stable_fingerprint(director_overview),
+        "global_visual_direction_hash": stable_fingerprint(global_visual_text),
+        "full_script_hash": stable_fingerprint(full_script),
+        "prompt_detail_mode_hash": stable_fingerprint(settings.prompt_detail_mode or "auto"),
         "assets": assets,
         "assets_fingerprint": stable_fingerprint(assets),
         "art_direction_prompt_hash": stable_fingerprint(str(anchor.get("prompt") or "")),
@@ -928,6 +939,82 @@ def _video_prompt_provenance(
             "state_transitions": segment.get("state_transitions", []),
         }),
     }
+
+
+def _published_global_visual_prompt_text(db: Session, pid: str) -> str:
+    from ..routers.global_visual_direction import published_visual_direction
+
+    snapshot = published_visual_direction(db, pid)
+    if not snapshot:
+        return ""
+    return json.dumps({
+        "visual_bible": snapshot.get("visual_bible") or {},
+        "cards": [
+            {"title": item.get("title"), "prompt": item.get("prompt")}
+            for item in snapshot.get("cards", []) if item.get("prompt")
+        ],
+    }, ensure_ascii=False)
+
+
+@router.get("/projects/{pid}/ai/prompt-input-status")
+def get_prompt_input_status(pid: str, db: Session = Depends(get_db)):
+    prompt_doc = db.query(Document).filter_by(project_id=pid, kind="prompts").first()
+    if not prompt_doc:
+        return {"outdated_count": 0, "items": []}
+    episode_doc = db.query(Document).filter_by(project_id=pid, kind="episode").first()
+    episode_data = json.loads(episode_doc.data) if episode_doc else {}
+    segment_by_id = {str(item.get("segment_id") or ""): item for item in episode_data.get("segments", [])}
+    asset_map = {str(item.get("id") or ""): item for item in episode_data.get("assets", [])}
+    anchors = _load_art_direction_anchors(db, pid)
+    project = db.query(Project).filter_by(id=pid).first()
+    overview = str((episode_data.get("episode") or {}).get("director_overview") or "")
+    visual_style = get_project_visual_style(db, pid)
+    global_visual_text = _published_global_visual_prompt_text(db, pid)
+    try:
+        skill_id, skill_text = _require_video_prompt_skill(db, pid)
+        skill_error = ""
+    except HTTPException as exc:
+        skill_id, skill_text = "", ""
+        skill_error = str(exc.detail)
+
+    labels = {
+        "video_prompt_skill_id": "视频提示词 Skill 已切换",
+        "video_prompt_skill_hash": "视频提示词 Skill 内容已变化",
+        "project_visual_style_hash": "项目视觉风格已变化",
+        "director_overview_hash": "总导演阐述已变化",
+        "global_visual_direction_hash": "全局视觉定调已变化",
+        "full_script_hash": "完整剧本已变化",
+        "prompt_detail_mode_hash": "提示词详细度设置已变化",
+        "assets_fingerprint": "关联资产已变化",
+        "art_direction_prompt_hash": "场景美术定调已变化",
+        "segment_source_hash": "剧本分段或分段导演阐述已变化",
+    }
+    items = []
+    for item in json.loads(prompt_doc.data).get("prompts", []):
+        if not isinstance(item, dict):
+            continue
+        segment_id = str(item.get("segment_id") or "")
+        if not item.get("prompt"):
+            continue
+        reasons = []
+        segment = segment_by_id.get(segment_id)
+        old = item.get("provenance") if isinstance(item.get("provenance"), dict) else {}
+        if not segment:
+            reasons.append("对应剧本分段已删除")
+        elif not old:
+            reasons.append("此提示词没有可校验的生成来源")
+        elif skill_error:
+            reasons.append(skill_error)
+        else:
+            current = _video_prompt_provenance(
+                skill_id=skill_id, skill_text=skill_text, visual_style=visual_style,
+                segment=segment, asset_map=asset_map, art_anchors=anchors,
+                director_overview=overview, global_visual_text=global_visual_text,
+                full_script=project.script_text if project else "",
+            )
+            reasons = [label for key, label in labels.items() if old.get(key) != current.get(key)]
+        items.append({"segment_id": segment_id, "input_outdated": bool(reasons), "reasons": reasons})
+    return {"outdated_count": sum(bool(item["input_outdated"]) for item in items), "items": items}
 
 
 def _normalize_state_asset_bases(assets: list[dict]) -> None:
@@ -1664,6 +1751,7 @@ def _build_single_multimodal_prompt(
     seg_asset_ids: list[str],
     pid: str,
     art_anchors: dict[str, dict] | None = None,
+    global_visual_text: str = "",
 ) -> list[dict[str, Any]]:
     """构建单段多模态消息 — 给 regenerate 接口用。"""
 
@@ -1761,6 +1849,9 @@ def _build_single_multimodal_prompt(
 
 ## 视觉风格
 {visual_style}
+
+## 已发布全局视觉定调
+{global_visual_text or '暂无已发布全局视觉定调；仅按项目视觉风格执行'}
 
 ## 关联资产清单
 {asset_text_block}
@@ -2443,12 +2534,53 @@ async def analyze_script(pid: str, db: Session = Depends(get_db)):
     return {"job_id": job.id}
 
 
+def _prompt_generation_blockers(episode_data: dict | None, *, target_segment_id: str | None = None) -> list[dict]:
+    if not episode_data:
+        return [{"code": "analysis_missing", "message": "请先完成剧本分析", "path": "analyze"}]
+
+    blockers: list[dict] = []
+    overview_error = _director_overview_confirmation_error(episode_data)
+    if overview_error:
+        blockers.append({"code": "director_overview_unconfirmed", "message": overview_error, "path": "director"})
+
+    segments = episode_data.get("segments") or []
+    if not segments:
+        blockers.append({"code": "segments_missing", "message": "剧本分析没有可生成的分段，请重新检查分析结果", "path": "analyze"})
+    else:
+        missing_ids = [
+            str(segment.get("segment_id") or f"第 {index + 1} 段")
+            for index, segment in enumerate(segments)
+            if (target_segment_id is None or str(segment.get("segment_id") or "") == target_segment_id)
+            and not str(segment.get("director_description") or "").strip()
+        ]
+        if missing_ids:
+            preview = "、".join(missing_ids[:5])
+            suffix = f" 等 {len(missing_ids)} 段" if len(missing_ids) > 5 else ""
+            blockers.append({
+                "code": "director_segments_missing",
+                "message": f"分段导演阐述未完成：{preview}{suffix}",
+                "path": "director",
+                "segment_ids": missing_ids,
+            })
+    return blockers
+
+
+@router.get("/projects/{pid}/ai/generate-prompts/preflight")
+def get_prompt_generation_preflight(pid: str, db: Session = Depends(get_db)):
+    doc = db.query(Document).filter_by(project_id=pid, kind="episode").first()
+    episode_data = json.loads(doc.data) if doc else None
+    blockers = _prompt_generation_blockers(episode_data)
+    return {"ready": not blockers, "blockers": blockers}
+
+
 @router.post("/projects/{pid}/ai/generate-prompts")
 async def generate_prompts(pid: str, db: Session = Depends(get_db)):
     """启动提示词生成 Job。"""
     doc = db.query(Document).filter_by(project_id=pid, kind="episode").first()
-    if not doc:
-        raise HTTPException(400, "请先完成剧本分析")
+    episode_data = json.loads(doc.data) if doc else None
+    blockers = _prompt_generation_blockers(episode_data)
+    if blockers:
+        raise HTTPException(400, "；".join(item["message"] for item in blockers))
 
     selected_skill_id, _ = _require_video_prompt_skill(db, pid)
     project_visual_style = get_project_visual_style(db, pid)
@@ -2473,7 +2605,6 @@ async def generate_prompts(pid: str, db: Session = Depends(get_db)):
     )
     db.commit()
 
-    episode_data = json.loads(doc.data)
     asyncio.create_task(_run_prompt_generation(pid, job.id, episode_data))
     return {"job_id": job.id}
 
@@ -2492,6 +2623,9 @@ async def regenerate_single_prompt(pid: str, body: dict, db: Session = Depends(g
         raise HTTPException(400, "请先完成剧本分析")
 
     episode_data = json.loads(ep_doc.data)
+    blockers = _prompt_generation_blockers(episode_data, target_segment_id=segment_id)
+    if blockers:
+        raise HTTPException(400, "；".join(item["message"] for item in blockers))
     segments = episode_data.get("segments", [])
     overview = episode_data.get("episode", {}).get("director_overview", "")
     visual_style = get_project_visual_style(db, pid)
@@ -2513,6 +2647,7 @@ async def regenerate_single_prompt(pid: str, body: dict, db: Session = Depends(g
 
     # ── 构建多模态消息（文本 + 资产图片）──
     anchors = _load_art_direction_anchors(db, pid)
+    global_visual_text = _published_global_visual_prompt_text(db, pid)
     messages = _build_single_multimodal_prompt(
         skill_text=skill_text,
         full_script=full_script,
@@ -2525,6 +2660,7 @@ async def regenerate_single_prompt(pid: str, body: dict, db: Session = Depends(g
         seg_asset_ids=seg.get("asset_ids", []),
         pid=pid,
         art_anchors=anchors,
+        global_visual_text=global_visual_text,
     )
 
     fallback_text_only = False
@@ -2601,6 +2737,9 @@ async def regenerate_single_prompt(pid: str, body: dict, db: Session = Depends(g
         segment=seg,
         asset_map={a.get("id", ""): a for a in assets},
         art_anchors=anchors,
+        director_overview=overview,
+        global_visual_text=global_visual_text,
+        full_script=full_script,
     )
     prompt_provenance["prompt_hash"] = stable_fingerprint(new_prompt)
 
@@ -2710,6 +2849,7 @@ async def rewrite_single_prompt_by_feedback(pid: str, body: dict, db: Session = 
     asset_map = {item.get("id", ""): item for item in assets}
     visual_style = get_project_visual_style(db, pid)
     anchors = _load_art_direction_anchors(db, pid)
+    global_visual_text = _published_global_visual_prompt_text(db, pid)
     base_messages = _build_single_multimodal_prompt(
         skill_text=skill_text,
         full_script=project.script_text if project else "",
@@ -2722,6 +2862,7 @@ async def rewrite_single_prompt_by_feedback(pid: str, body: dict, db: Session = 
         seg_asset_ids=segment.get("asset_ids", []),
         pid=pid,
         art_anchors=anchors,
+        global_visual_text=global_visual_text,
     )
     messages = _build_video_prompt_feedback_messages(
         base_messages,
@@ -2784,6 +2925,14 @@ async def rewrite_single_prompt_by_feedback(pid: str, body: dict, db: Session = 
         raise HTTPException(409, "该提示词在修改期间已被删除，请刷新后重试")
     previous_saved_prompt = str(latest_item.get("prompt") or "")
     latest_item["prompt"] = revised
+    latest_item["provenance"] = _video_prompt_provenance(
+        skill_id=selected_skill_id, skill_text=skill_text, visual_style=visual_style,
+        segment=segment, asset_map=asset_map, art_anchors=anchors,
+        director_overview=str((episode_data.get("episode") or {}).get("director_overview") or ""),
+        global_visual_text=global_visual_text,
+        full_script=project.script_text if project else "",
+    )
+    latest_item["provenance"]["prompt_hash"] = stable_fingerprint(revised)
     history = latest_item.get("feedback_history") if isinstance(latest_item.get("feedback_history"), list) else []
     latest_item["feedback_history"] = [
         *history[-19:],
@@ -3612,17 +3761,7 @@ async def _run_prompt_generation(pid: str, job_id: str, episode_data: dict):
 
         # 美术定调锚点图（可选）：无文档/无 ready 锚点时为空 dict，本函数行为与改造前一致。
         anchors = _load_art_direction_anchors(db, pid)
-        from ..routers.global_visual_direction import published_visual_direction
-        published_visual = published_visual_direction(db, pid)
-        global_visual_text = ""
-        if published_visual:
-            global_visual_text = json.dumps({
-                "visual_bible": published_visual.get("visual_bible") or {},
-                "cards": [
-                    {"title": item.get("title"), "prompt": item.get("prompt")}
-                    for item in published_visual.get("cards", []) if item.get("prompt")
-                ],
-            }, ensure_ascii=False)
+        global_visual_text = _published_global_visual_prompt_text(db, pid)
 
         # ── 更新进度 ──
         job = db.query(Job).filter_by(id=job_id).first()
@@ -3730,6 +3869,9 @@ async def _run_prompt_generation(pid: str, job_id: str, episode_data: dict):
                     segment=seg,
                     asset_map=asset_map,
                     art_anchors=anchors,
+                    director_overview=overview,
+                    global_visual_text=global_visual_text,
+                    full_script=full_script,
                 )
                 provenance["prompt_hash"] = stable_fingerprint(prompt)
                 results.append({

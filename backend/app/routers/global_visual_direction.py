@@ -18,7 +18,7 @@ from ..database import SessionLocal, get_db
 from ..models import Document, Job, Project
 from ..services.ai_clients import image_gen_client, llm_client
 from ..services.operation_logs import add_operation_log
-from ..services.job_submission import find_active_duplicate, find_active_target, request_fingerprint, stamp_submission
+from ..services.job_submission import ACTIVE_STATUSES, find_active_duplicate, find_active_target, request_fingerprint, stamp_submission
 from ..services.project_context import get_project_visual_style, resolve_asset_style_skill_id
 from ..services.provenance import stable_fingerprint
 from ..routers.settings import load_asset_style_skill
@@ -227,7 +227,7 @@ def _active_card_job(db: Session, pid: str, kind: str, card_id: str) -> Job | No
     rows = db.query(Job).filter(
         Job.project_id == pid,
         Job.kind == kind,
-        Job.status.in_(["pending", "running"]),
+        Job.status.in_(sorted(ACTIVE_STATUSES)),
     ).order_by(Job.created_at.desc(), Job.id.desc()).all()
     for job in rows:
         try:
@@ -763,7 +763,7 @@ def publish(pid: str, db: Session = Depends(get_db)):
         active_jobs = db.query(Job).filter(
             Job.project_id == pid,
             Job.kind.in_(["global_visual_direction_draft", "global_visual_direction_prompt_rewrite", "global_visual_direction_image"]),
-            Job.status.in_(["pending", "running"]),
+            Job.status.in_(sorted(ACTIVE_STATUSES)),
         ).count()
         if active_jobs:
             raise HTTPException(409, f"当前还有 {active_jobs} 个视觉定调任务运行中，请等待完成后再发布")

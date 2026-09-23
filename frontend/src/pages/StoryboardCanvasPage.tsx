@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
-import { useParams } from "react-router-dom";
+import { useNavigate, useParams } from "react-router-dom";
 import {
   Button,
   Spin,
@@ -11,6 +11,7 @@ import {
   Dropdown,
   Input,
   Select,
+  Alert,
 } from "antd";
 import {
   SaveOutlined,
@@ -63,6 +64,8 @@ import "@xyflow/react/dist/style.css";
 import {
   getProject,
   getDocument,
+  getPromptInputStatus,
+  type PromptInputStatus,
   getStoryboard,
   saveStoryboard,
   renderStoryboard,
@@ -3571,7 +3574,9 @@ const MAX_HISTORY = 30;
 
 export default function StoryboardCanvasPage() {
   const { pid } = useParams<{ pid: string }>();
+  const navigate = useNavigate();
   const [project, setProject] = useState<any>(null);
+  const [promptInputStatus, setPromptInputStatus] = useState<PromptInputStatus | null>(null);
   const [frames, setFrames] = useState<FrameData[]>([]);
   const [loading, setLoading] = useState(true);
   const [renderingJobs, setRenderingJobs] = useState<Set<string>>(new Set());
@@ -3709,14 +3714,16 @@ export default function StoryboardCanvasPage() {
     if (!pid) return;
     setLoading(true);
     try {
-      const [proj, epDoc, promptDoc, sbData] = await Promise.all([
+      const [proj, epDoc, promptDoc, sbData, inputStatus] = await Promise.all([
         getProject(pid),
         getDocument(pid, "episode"),
         getDocument(pid, "prompts").catch(() => ({ data: { prompts: [] }, version: 0 })),
         getStoryboard(pid),
+        getPromptInputStatus(pid).catch(() => null),
       ]);
       primeCanvasSaveVersion(pid, Number(sbData._version || 0));
       setProject(proj);
+      setPromptInputStatus(inputStatus);
       const serverViewport = sbData.viewport && typeof sbData.viewport.zoom === "number"
         ? {
             x: Number(sbData.viewport.x || 0),
@@ -5430,6 +5437,16 @@ export default function StoryboardCanvasPage() {
         </div>
       ) : (
         <>
+          {!!promptInputStatus?.outdated_count && (
+            <Alert
+              type="warning"
+              showIcon
+              message={`${promptInputStatus.outdated_count} 段提示词的上游内容已变化`}
+              description="生成构图或视频前请核对这些分段。"
+              action={<Button size="small" onClick={() => navigate(`/projects/${pid}/prompts`)}>查看提示词</Button>}
+              style={{ position: "absolute", top: 12, right: 16, zIndex: 70, maxWidth: 390, boxShadow: "0 10px 28px rgba(0,0,0,.32)" }}
+            />
+          )}
           {/* ── Full-screen canvas ── */}
           <div
             style={{

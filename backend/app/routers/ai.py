@@ -28,6 +28,7 @@ from ..services.asset_library import (
     merge_assets_with_reuse,
     normalize_asset_name,
     project_series_id,
+    reconcile_asset_relations,
     reusable_assets_summary,
     save_assets_to_series_library,
 )
@@ -987,7 +988,13 @@ def _split_text_by_natural_units(text: str, pieces: int) -> list[str]:
         if buf:
             merged.append(buf)
     if len(merged) < pieces:
-        return [text]
+        # A long action paragraph may contain no sentence punctuation. Preserve
+        # every source character and still honor the video model's hard limit
+        # by falling back to deterministic contiguous slices.
+        if not text:
+            return [text]
+        width = max(1, math.ceil(len(text) / pieces))
+        return [text[index:index + width] for index in range(0, len(text), width)]
 
     total_len = max(1, sum(len(u) for u in merged))
     target = total_len / pieces
@@ -1007,11 +1014,17 @@ def _split_text_by_natural_units(text: str, pieces: int) -> list[str]:
     return [c for c in chunks if c]
 
 
-def _scaled_timing_breakdown(source: dict, duration: int) -> dict:
+def _scaled_timing_breakdown(source: dict, duration: float) -> dict:
     """把原 timing_breakdown 按新时长缩放，保证五项合计等于 duration。"""
     keys = ("dialogue_sec", "pause_reaction_sec", "action_sec", "camera_transition_sec", "safety_buffer_sec")
     tb = source.get("timing_breakdown") or {}
-    values = [float(tb.get(k) or 0) for k in keys]
+    values = []
+    for key in keys:
+        try:
+            value = float(tb.get(key) or 0)
+        except (TypeError, ValueError):
+            value = 0
+        values.append(max(0, value))
     total = sum(values)
     if total <= 0:
         values = [0, max(duration - 2, 0), 1 if duration >= 3 else 0, 1 if duration >= 4 else 0, 0]
@@ -1023,13 +1036,40 @@ def _scaled_timing_breakdown(source: dict, duration: int) -> dict:
 
 
 def _enforce_segment_duration_limit(segments: list[dict], hard_max: int) -> list[dict]:
-    """模型输出后再硬校正时长，避免 15s/30s 上限被模型忽略。"""
+    """模型输出后硬校正 4s 下限、模型上限与时长拆解。"""
     if hard_max <= 0:
         return segments
     result: list[dict] = []
     for seg in segments:
-        duration = int(float(seg.get("duration") or 0))
+        try:
+            duration = float(seg.get("duration") or 0)
+        except (TypeError, ValueError):
+            duration = 0
+        if duration < 4:
+            previous = duration
+            duration = 4.0
+            seg["duration"] = 4
+            seg["timing_breakdown"] = _scaled_timing_breakdown(seg, duration)
+            seg["timing_method"] = (
+                f"原分析时长 {previous:g} 秒低于模型最小 4 秒，保留完整对白与动作，"
+                "补足停顿反应、镜头建立和安全余量至 4 秒。"
+            )
+            seg["timing_confidence"] = str(seg.get("timing_confidence") or "medium")
+            seg["duration_repaired"] = True
         if duration <= hard_max:
+            timing = seg.get("timing_breakdown") if isinstance(seg.get("timing_breakdown"), dict) else {}
+            try:
+                timing_values = [float(timing.get(key)) for key in (
+                    "dialogue_sec", "pause_reaction_sec", "action_sec", "camera_transition_sec", "safety_buffer_sec"
+                )]
+                timing_valid = all(value >= 0 for value in timing_values) and abs(sum(timing_values) - duration) <= 0.25
+            except (TypeError, ValueError):
+                timing_valid = False
+            if not timing_valid:
+                seg["timing_breakdown"] = _scaled_timing_breakdown(seg, duration)
+                seg["timing_breakdown_repaired"] = True
+            if seg.get("timing_confidence") not in {"low", "medium", "high"}:
+                seg["timing_confidence"] = "medium"
             result.append(seg)
             continue
         pieces = max(2, math.ceil(duration / hard_max))
@@ -1037,7 +1077,7 @@ def _enforce_segment_duration_limit(segments: list[dict], hard_max: int) -> list
         if len(chunks) < pieces:
             result.append(seg)
             continue
-        per_duration = max(3, math.ceil(duration / len(chunks)))
+        per_duration = max(4, math.ceil(duration / len(chunks)))
         for idx, chunk in enumerate(chunks, start=1):
             new_seg = dict(seg)
             new_seg["segment_id"] = f"{seg.get('segment_id', 'S')}-{idx}"
@@ -3258,6 +3298,18 @@ async def _run_analysis(pid: str, job_id: str, script_text: str):
         _classify_analysis_state_scales({"assets": merged_assets, "segments": parsed.get("segments", [])})
         _repair_segment_character_and_voice_refs(merged_assets, parsed.get("segments", []))
         _normalize_segment_state_asset_refs(merged_assets, parsed.get("segments", []))
+        relation_meta = reconcile_asset_relations(
+            merged_assets,
+            parsed.get("segments", []),
+            reusable_assets,
+            series_id,
+        )
+        reuse_meta["reused_asset_count"] = int(reuse_meta.get("reused_asset_count") or 0) + int(
+            relation_meta.get("reused_asset_count") or 0
+        )
+        reuse_meta["repaired_relation_count"] = int(relation_meta.get("repaired_relation_count") or 0)
+        _repair_segment_character_and_voice_refs(merged_assets, parsed.get("segments", []))
+        _normalize_segment_state_asset_refs(merged_assets, parsed.get("segments", []))
         total_duration = sum(s.get("duration", 0) for s in parsed.get("segments", []))
         validation_payload = {
             **current,
@@ -3295,8 +3347,28 @@ async def _run_analysis(pid: str, job_id: str, script_text: str):
 
         def normalize_candidate(payload):
             _repair_analysis_asset_schema(payload)
-            _repair_analysis_voice_scopes(payload.get("assets", []))
-            _repair_analysis_variant_types(payload.get("assets", []))
+            candidate_assets = payload.get("assets", [])
+            candidate_segments = payload.get("segments", [])
+            _repair_analysis_voice_scopes(candidate_assets)
+            relation_meta = reconcile_asset_relations(
+                candidate_assets,
+                candidate_segments,
+                reusable_assets,
+                series_id,
+            )
+            _repair_analysis_variant_lineage(candidate_assets)
+            _repair_analysis_variant_types(candidate_assets)
+            _classify_analysis_state_scales(payload)
+            _repair_segment_character_and_voice_refs(candidate_assets, candidate_segments)
+            _normalize_segment_state_asset_refs(candidate_assets, candidate_segments)
+            _repair_analysis_timing_methods(payload)
+            asset_reuse = payload.setdefault("asset_reuse", {"series_id": series_id})
+            asset_reuse["repaired_relation_count"] = int(asset_reuse.get("repaired_relation_count") or 0) + int(
+                relation_meta.get("repaired_relation_count") or 0
+            )
+            asset_reuse["reused_asset_count"] = int(asset_reuse.get("reused_asset_count") or 0) + int(
+                relation_meta.get("reused_asset_count") or 0
+            )
 
         def repair_progress(payload, history, attempt, errors):
             pending_job = db.query(Job).filter_by(id=job_id).first()

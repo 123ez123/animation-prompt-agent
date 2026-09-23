@@ -299,7 +299,7 @@ def test_blocking_analysis_validation_preserves_previous_episode(tmp_path, monke
                     "segment_id": "S01",
                     "order": 1,
                     "duration": 20,
-                    "scene": "测试空间 内 日",
+                    "scene": "???",
                     "source_anchor": script[:12],
                     "beat_goal": "角色从迟疑转为行动",
                     "starting_state": "角色仍在观察",
@@ -338,4 +338,4 @@ def test_blocking_analysis_validation_preserves_previous_episode(tmp_path, monke
         assert result["preserved_previous_result"] is True
         assert result["candidate"]["segments"]
         assert result["candidate"]["segments"][0]["segment_id"] != "OLD-S01"
-        assert any("超出 Seedance 2.0" in item for item in result["blocking_errors"])
+        assert result["blocking_errors"]

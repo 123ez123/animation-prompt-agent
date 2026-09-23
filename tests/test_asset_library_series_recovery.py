@@ -6,6 +6,7 @@ from backend.app.services.asset_library import (
     merge_assets_with_reuse,
     normalize_series_id,
     project_series_id,
+    reconcile_asset_relations,
 )
 
 
@@ -219,3 +220,77 @@ def test_reused_voice_with_stale_owner_binds_unique_current_form_root() -> None:
     assert voice["character_asset_id"] == "C12"
     assert voice["schema_repair"] == "unique_current_entity_name_binding"
     assert segments[0]["asset_ids"] == ["C12", "V05"]
+
+
+def test_relation_reconciliation_is_idempotent_after_stale_links_are_fixed() -> None:
+    assets = [
+        {"id": "C03", "type": "character", "name": "炎狮", "status": "ready", "path": "/yanshi.png"},
+        {"id": "C12", "type": "character", "name": "金刚 兽形态", "status": "none", "path": ""},
+        {
+            "id": "C09_damaged", "type": "character", "name": "炎狮 迷你战损状态",
+            "state_variant": True, "base_asset_id": "C09", "state_name": "迷你战损",
+            "state_changes": "胸甲裂痕", "status": "none", "path": "",
+        },
+        {
+            "id": "V05", "type": "sound", "name": "金刚 音色", "sound_kind": "voice",
+            "voice_scope": "entity", "character_asset_id": "C07_B4", "status": "ready", "path": "",
+        },
+    ]
+    segments = [{"segment_id": "S01", "asset_ids": ["C09_damaged", "V05"]}]
+
+    first = reconcile_asset_relations(assets, segments, [], "ks4")
+    second = reconcile_asset_relations(assets, segments, [], "ks4")
+
+    state = next(asset for asset in assets if asset["id"] == "C09_damaged")
+    voice = next(asset for asset in assets if asset["id"] == "V05")
+    assert state["base_asset_id"] == "C03"
+    assert voice["character_asset_id"] == "C12"
+    assert segments[0]["asset_ids"] == ["C09_damaged", "C12", "V05"]
+    assert first["repaired_relation_count"] == 3
+    assert second == {"repaired_relation_count": 0, "reused_asset_count": 0}
+
+
+def test_voice_owner_root_is_not_inserted_when_segment_has_owner_state() -> None:
+    assets = [
+        {"id": "C12", "type": "character", "name": "金刚 兽形态", "status": "none"},
+        {
+            "id": "C12_mini", "type": "character", "name": "金刚 迷你形态",
+            "state_variant": True, "base_asset_id": "C12", "state_name": "迷你形态",
+            "state_changes": "缩小为迷你形态", "status": "none",
+        },
+        {
+            "id": "V05", "type": "sound", "name": "金刚 音色", "sound_kind": "voice",
+            "voice_scope": "entity", "character_asset_id": "C07_B4", "status": "ready",
+        },
+    ]
+    segments = [{"segment_id": "S01", "asset_ids": ["C12_mini", "V05"]}]
+
+    first = reconcile_asset_relations(assets, segments, [], "ks4")
+    second = reconcile_asset_relations(assets, segments, [], "ks4")
+
+    assert next(item for item in assets if item["id"] == "V05")["character_asset_id"] == "C12"
+    assert segments[0]["asset_ids"] == ["C12_mini", "V05"]
+    assert first["repaired_relation_count"] == 1
+    assert second == {"repaired_relation_count": 0, "reused_asset_count": 0}
+
+
+def test_stale_voice_owner_requires_matching_id_and_subject_name() -> None:
+    assets = [{
+        "id": "V05", "type": "sound", "name": "金刚 音色", "sound_kind": "voice",
+        "voice_scope": "entity", "character_asset_id": "C07_B4", "status": "ready",
+    }]
+    reusable_assets = [
+        {"id": "C07_B4", "type": "character", "name": "木奇灵（迷你）", "status": "ready", "path": "/mu.png"},
+        {"id": "C07_B4", "type": "character", "name": "金刚 迷你形态", "status": "ready", "path": "/jingang.png"},
+        {"id": "C07_B4", "type": "character", "name": "裂空（迷你）", "status": "ready", "path": "/liekong.png"},
+    ]
+    segments = [{"segment_id": "S01", "asset_ids": ["V05"]}]
+
+    result = reconcile_asset_relations(assets, segments, reusable_assets, "ks4")
+
+    voice = next(item for item in assets if item["id"] == "V05")
+    owner = next(item for item in assets if item["id"] == voice["character_asset_id"])
+    assert owner["name"] == "金刚 迷你形态"
+    assert voice["schema_repair"] == "stale_owner_id_and_name_binding"
+    assert segments[0]["asset_ids"] == ["C07_B4", "V05"]
+    assert result == {"repaired_relation_count": 2, "reused_asset_count": 1}

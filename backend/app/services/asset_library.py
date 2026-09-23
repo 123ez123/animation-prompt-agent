@@ -207,6 +207,318 @@ def _state_match_key(asset: dict, id_map: dict[str, str] | None = None) -> tuple
     return (str(asset.get("type", "")).strip(), base_id, state_name)
 
 
+def reconcile_asset_relations(
+    assets: list[dict],
+    segments: list[dict],
+    reusable_assets: list[dict],
+    series_id: str,
+    _depth: int = 0,
+) -> dict:
+    """Deterministically close asset relationships before final validation.
+
+    The analysis model works in batches and older episodes use episode-local
+    IDs.  Consequently a state or voice can retain an ID that is valid in a
+    previous episode but absent in the current candidate.  This function only
+    applies unique, name-supported repairs; ambiguous relationships remain for
+    validation instead of being guessed.  It is safe to call repeatedly after
+    bounded model metadata patches.
+    """
+    asset_ids = {str(item.get("id") or "") for item in assets if str(item.get("id") or "")}
+    repaired = 0
+    reused = 0
+
+    def entity_name(item: dict) -> str:
+        return normalize_asset_name(str(item.get("name") or ""))
+
+    def current_roots(asset_type: str) -> list[dict]:
+        return [
+            item for item in assets
+            if str(item.get("type") or "") == asset_type
+            and not item.get("base_asset_id")
+            and not item.get("state_variant")
+        ]
+
+    def unique_current_parent(dependents: list[dict]) -> dict | None:
+        types = {str(item.get("type") or "") for item in dependents}
+        if len(types) != 1:
+            return None
+        names = [entity_name(item) for item in dependents]
+        matches = [
+            item for item in current_roots(next(iter(types)))
+            if len(entity_name(item)) >= 2
+            and names
+            and all(name.startswith(entity_name(item)) for name in names)
+        ]
+        return matches[0] if len(matches) == 1 else None
+
+    def unique_reusable_by_id(asset_id: str, expected_types: set[str], dependents: list[dict]) -> dict | None:
+        candidates = [
+            item for item in reusable_assets
+            if str(item.get("id") or "") == asset_id
+            and str(item.get("type") or "") in expected_types
+        ]
+        if not candidates:
+            return None
+        preferred_projects = {
+            str(item.get("source_project_id") or item.get("reused_from_project_id") or "")
+            for item in dependents
+            if str(item.get("source_project_id") or item.get("reused_from_project_id") or "")
+        }
+        same_source = [
+            item for item in candidates
+            if str(item.get("source_project_id") or "") in preferred_projects
+        ]
+        if same_source:
+            candidates = same_source
+        names = [entity_name(item) for item in dependents]
+        named = [
+            item for item in candidates
+            if entity_name(item) and any(name.startswith(entity_name(item)) for name in names)
+        ]
+        if named:
+            candidates = named
+        semantic_keys = {
+            (str(item.get("type") or ""), entity_name(item), str(item.get("base_asset_id") or ""))
+            for item in candidates
+        }
+        if len(semantic_keys) != 1:
+            return None
+        return max(candidates, key=lambda item: (
+            bool(item.get("status") == "ready" and item.get("path")),
+            bool(item.get("path")),
+        ))
+
+    # Repair missing direct segment references when the historical ID has one
+    # unambiguous semantic meaning in this series.
+    for segment in segments:
+        for asset_id in [str(value) for value in segment.get("asset_ids", [])]:
+            if asset_id in asset_ids:
+                continue
+            source = unique_reusable_by_id(
+                asset_id, {"character", "location", "prop", "vehicle", "sound"}, []
+            )
+            if source is None:
+                continue
+            copied = {
+                **source,
+                "id": asset_id,
+                "reuse_status": "reused",
+                "reused_from_asset_id": source.get("id", ""),
+                "reused_from_project_id": source.get("source_project_id", ""),
+                "series_id": series_id,
+            }
+            copied["library_asset_id"] = asset_library_id(series_id, copied)
+            assets.append(copied)
+            asset_ids.add(asset_id)
+            reused += 1
+
+    # Resolve missing state parents. Repeat because a restored parent can itself
+    # be a state in a cumulative chain.
+    for _ in range(4):
+        missing: dict[str, list[dict]] = {}
+        for item in assets:
+            base_id = str(item.get("base_asset_id") or "").strip()
+            if base_id and base_id not in asset_ids:
+                missing.setdefault(base_id, []).append(item)
+        if not missing:
+            break
+        progress = False
+        for base_id, dependents in missing.items():
+            parent = unique_current_parent(dependents)
+            if parent is not None:
+                parent_id = str(parent.get("id") or "")
+                for item in dependents:
+                    item["base_asset_id"] = parent_id
+                    item["schema_repair"] = "unique_current_entity_name_binding"
+                    repaired += 1
+                progress = True
+                continue
+            expected_types = {str(item.get("type") or "") for item in dependents}
+            source = unique_reusable_by_id(base_id, expected_types, dependents)
+            if source is None:
+                continue
+            copied = {
+                **source,
+                "id": base_id,
+                "reuse_status": "reused",
+                "reused_from_asset_id": source.get("id", ""),
+                "reused_from_project_id": source.get("source_project_id", ""),
+                "series_id": series_id,
+            }
+            copied["library_asset_id"] = asset_library_id(series_id, copied)
+            assets.append(copied)
+            asset_ids.add(base_id)
+            reused += 1
+            progress = True
+        if not progress:
+            break
+
+    reusable_entities: dict[str, list[dict]] = {}
+    for item in reusable_assets:
+        if item.get("type") not in {"character", "vehicle", "prop"} or item.get("base_asset_id"):
+            continue
+        key = entity_name(item)
+        if key:
+            reusable_entities.setdefault(key, []).append(item)
+
+    def allocate_entity_id(asset_type: str) -> str:
+        prefix = {"character": "C", "vehicle": "VHC", "prop": "P"}.get(asset_type, "A")
+        numbers = [
+            int(match.group(1)) for asset_id in asset_ids
+            if (match := re.fullmatch(rf"{re.escape(prefix)}(\d+)", asset_id, re.I))
+        ]
+        number = max(numbers, default=0) + 1
+        candidate = f"{prefix}{number:02d}"
+        while candidate in asset_ids:
+            number += 1
+            candidate = f"{prefix}{number:02d}"
+        return candidate
+
+    def root_id(asset_id: str) -> str:
+        by_id = {str(item.get("id") or ""): item for item in assets if item.get("id")}
+        cursor = asset_id
+        visited: set[str] = set()
+        while cursor and cursor not in visited:
+            visited.add(cursor)
+            parent = by_id.get(cursor)
+            base_id = str((parent or {}).get("base_asset_id") or "").strip()
+            if not base_id:
+                return cursor
+            cursor = base_id
+        return asset_id
+
+    # Repair entity voices using an exact current entity, a unique current form,
+    # or an unambiguous exact-name entity from the series library.
+    for voice in list(assets):
+        if voice.get("type") != "sound" or str(voice.get("voice_scope") or "entity").lower() == "global":
+            continue
+        voice_name = normalize_asset_name(re.sub(r"\s*音色\s*$", "", str(voice.get("name") or "")))
+        if not voice_name:
+            continue
+        owner_id = str(voice.get("character_asset_id") or "").strip()
+        owner = next((item for item in assets if str(item.get("id") or "") == owner_id), None)
+        owner_valid = bool(owner and owner.get("type") in {"character", "vehicle", "prop"} and not owner.get("base_asset_id"))
+        if owner_valid and entity_name(owner) == voice_name:
+            continue
+        roots = [
+            item for item in assets
+            if item.get("type") in {"character", "vehicle", "prop"}
+            and not item.get("base_asset_id")
+            and not item.get("state_variant")
+        ]
+        exact = [item for item in roots if entity_name(item) == voice_name]
+        chosen = exact[0] if len(exact) == 1 else None
+        reason = "current_entity_name_binding" if chosen else ""
+        if chosen is None and not exact and len(voice_name) >= 2:
+            forms = [item for item in roots if entity_name(item).startswith(voice_name)]
+            if len(forms) == 1:
+                chosen = forms[0]
+                reason = "unique_current_entity_name_binding"
+        if chosen is None and not exact and owner_id and len(voice_name) >= 2:
+            # Episode-local IDs collide across the series, so an old owner ID
+            # alone is unsafe. Require the stale ID and the voice subject name
+            # to identify exactly one historical entity together.
+            stale_matches = [
+                item for item in reusable_assets
+                if str(item.get("id") or "") == owner_id
+                and item.get("type") in {"character", "vehicle", "prop"}
+                and not item.get("base_asset_id")
+                and entity_name(item).startswith(voice_name)
+            ]
+            stale_semantics = {
+                (str(item.get("type") or ""), entity_name(item)) for item in stale_matches
+            }
+            if stale_matches and len(stale_semantics) == 1:
+                source = max(stale_matches, key=lambda item: (
+                    bool(item.get("status") == "ready" and item.get("path")),
+                    bool(item.get("path")),
+                ))
+                source_id = owner_id
+                collision = next((item for item in assets if str(item.get("id") or "") == source_id), None)
+                collision_matches = bool(
+                    collision
+                    and str(collision.get("type") or "") == str(source.get("type") or "")
+                    and entity_name(collision) == entity_name(source)
+                )
+                if collision_matches:
+                    chosen = collision
+                else:
+                    if collision:
+                        source_id = allocate_entity_id(str(source.get("type") or ""))
+                    chosen = {
+                        **source,
+                        "id": source_id,
+                        "reuse_status": "reused",
+                        "reused_from_asset_id": source.get("id", ""),
+                        "reused_from_project_id": source.get("source_project_id", ""),
+                        "series_id": series_id,
+                    }
+                    chosen["library_asset_id"] = asset_library_id(series_id, chosen)
+                    assets.append(chosen)
+                    asset_ids.add(source_id)
+                    reused += 1
+                reason = "stale_owner_id_and_name_binding"
+        if chosen is None and not exact:
+            candidates = reusable_entities.get(voice_name, [])
+            types = {str(item.get("type") or "") for item in candidates}
+            semantic_names = {entity_name(item) for item in candidates}
+            if candidates and len(types) == 1 and len(semantic_names) == 1:
+                source = max(candidates, key=lambda item: (
+                    bool(item.get("status") == "ready" and item.get("path")),
+                    bool(item.get("path")),
+                ))
+                source_id = str(source.get("id") or "")
+                collision = next((item for item in assets if str(item.get("id") or "") == source_id), None)
+                collision_matches = bool(
+                    collision
+                    and str(collision.get("type") or "") == str(source.get("type") or "")
+                    and entity_name(collision) == voice_name
+                )
+                if collision_matches:
+                    chosen = collision
+                else:
+                    if collision:
+                        source_id = allocate_entity_id(str(source.get("type") or ""))
+                    chosen = {
+                        **source,
+                        "id": source_id,
+                        "reuse_status": "reused",
+                        "reused_from_asset_id": source.get("id", ""),
+                        "reused_from_project_id": source.get("source_project_id", ""),
+                        "series_id": series_id,
+                    }
+                    chosen["library_asset_id"] = asset_library_id(series_id, chosen)
+                    assets.append(chosen)
+                    asset_ids.add(source_id)
+                    reused += 1
+                reason = "reused_entity_name_binding"
+        if chosen is None:
+            if owner_valid:
+                continue
+            continue
+        chosen_id = str(chosen.get("id") or "")
+        if owner_id != chosen_id or not owner_valid:
+            voice["character_asset_id"] = chosen_id
+            voice["voice_scope"] = "entity"
+            voice["schema_repair"] = reason
+            repaired += 1
+        voice_id = str(voice.get("id") or "")
+        for segment in segments:
+            ids = [str(value) for value in segment.get("asset_ids", [])]
+            owner_already_represented = any(root_id(asset_id) == chosen_id for asset_id in ids)
+            if voice_id in ids and not owner_already_represented:
+                ids.insert(ids.index(voice_id), chosen_id)
+                segment["asset_ids"] = ids
+                segment["asset_refs_repaired"] = True
+                repaired += 1
+
+    if _depth < 2 and (repaired or reused):
+        followup = reconcile_asset_relations(assets, segments, reusable_assets, series_id, _depth + 1)
+        repaired += int(followup.get("repaired_relation_count") or 0)
+        reused += int(followup.get("reused_asset_count") or 0)
+    return {"repaired_relation_count": repaired, "reused_asset_count": reused}
+
+
 def merge_assets_with_reuse(parsed_assets: list[dict], segments: list[dict], reusable_assets: list[dict], series_id: str) -> tuple[list[dict], dict]:
     """把 AI 新拆出来的资产与已有资产合并。
 

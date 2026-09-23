@@ -5,7 +5,7 @@ import json
 import pytest
 
 from backend.app.services.analysis_validation import repair_analysis_validation, _apply_metadata_patch
-from backend.app.routers.ai import _repair_analysis_voice_scopes
+from backend.app.routers.ai import _normalize_segment_state_asset_refs, _repair_analysis_voice_scopes
 from backend.app.validators import preproduction_errors, partition_analysis_validation_errors
 
 
@@ -53,6 +53,38 @@ def test_unknown_reference_is_repaired_without_rewriting_episode():
     assert result["segments"][0]["original_script_text"] == before["segments"][0]["original_script_text"]
     assert result["segments"][0]["duration"] == 6
     assert history[0]["accepted"] and llm.calls == 1
+
+
+def test_local_normalization_closes_new_state_conflict_after_model_patch():
+    data = candidate()
+    data["assets"] += [
+        {
+            "id": "C01_race", "type": "character", "name": "阿澈 赛车服状态",
+            "state_variant": True, "base_asset_id": "C01", "state_name": "赛车服",
+            "state_changes": "换成赛车服", "status": "none",
+        },
+        {"id": "P01", "type": "prop", "name": "遥控器", "status": "none"},
+    ]
+    data["segments"][0]["asset_ids"] = ["C01_race", "PROP_REMOTE"]
+    llm = FakeLLM({
+        "segment_updates": [{
+            "id": "S01",
+            "changes": {"asset_ids": ["C01", "C01_race", "P01"]},
+        }]
+    })
+
+    def normalize(payload):
+        _repair_analysis_voice_scopes(payload["assets"])
+        _normalize_segment_state_asset_refs(payload["assets"], payload["segments"])
+
+    result, history = asyncio.run(repair_analysis_validation(
+        data, "△阿澈放下杯子。", llm, normalize, lambda *_: None, lambda: False
+    ))
+
+    assert result["segments"][0]["asset_ids"] == ["C01_race", "P01"]
+    assert history[0]["accepted"] is True
+    assert llm.calls == 1
+    assert not partition_analysis_validation_errors(preproduction_errors(result, "△阿澈放下杯子。"))[0]
 
 
 @pytest.mark.parametrize("patch", [

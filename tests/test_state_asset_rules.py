@@ -285,6 +285,55 @@ def test_overlong_seedance_segment_is_split_on_natural_boundaries() -> None:
     assert all(seg["forced_split"] is True for seg in split)
 
 
+def test_short_segment_and_invalid_timing_are_normalized_locally() -> None:
+    segments = [{
+        "segment_id": "S01",
+        "duration": 2.5,
+        "original_script_text": "阿呜抬头。",
+        "timing_breakdown": {
+            "dialogue_sec": -1,
+            "pause_reaction_sec": "bad",
+            "action_sec": 1,
+            "camera_transition_sec": 0,
+            "safety_buffer_sec": 0,
+        },
+        "timing_confidence": "",
+    }]
+
+    normalized = _enforce_segment_duration_limit(segments, 15)
+
+    assert normalized[0]["duration"] == 4
+    assert sum(normalized[0]["timing_breakdown"].values()) == 4
+    assert all(value >= 0 for value in normalized[0]["timing_breakdown"].values())
+    assert normalized[0]["timing_confidence"] == "medium"
+    assert normalized[0]["duration_repaired"] is True
+
+
+def test_unpunctuated_overlong_segment_is_split_without_losing_source_text() -> None:
+    text = "阿呜持续向前奔跑并举起守护剑抵挡迎面而来的连续冲击" * 8
+    segments = [{
+        "segment_id": "S01",
+        "duration": 40,
+        "original_script_text": text,
+        "timing_breakdown": {
+            "dialogue_sec": 0,
+            "pause_reaction_sec": 5,
+            "action_sec": 30,
+            "camera_transition_sec": 4,
+            "safety_buffer_sec": 1,
+        },
+        "timing_confidence": "medium",
+        "beat_goal": "持续突围",
+    }]
+
+    normalized = _enforce_segment_duration_limit(segments, 15)
+
+    assert len(normalized) == 3
+    assert "".join(segment["original_script_text"] for segment in normalized) == text
+    assert all(4 <= segment["duration"] <= 15 for segment in normalized)
+    assert all(abs(sum(segment["timing_breakdown"].values()) - segment["duration"]) <= 0.25 for segment in normalized)
+
+
 def test_costume_state_names_still_match_base_identity() -> None:
     assert normalize_asset_name("林夏 病号服状态") == "林夏"
     assert normalize_asset_name("林夏 泳衣状态") == "林夏"
